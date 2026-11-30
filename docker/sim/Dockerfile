@@ -61,10 +61,13 @@ RUN cp -r /opt/graphapi_ws/config /opt/graphapi_ws/src/config && \
     find /opt/graphapi_ws/src/lost3dsg -type l -exec sh -c 'for link; do cp -L "$link" "$link.copy" && mv "$link.copy" "$link"; done' sh {} + && \
     source /opt/ros/humble/setup.bash && cd /opt/graphapi_ws && \
     colcon build --packages-select lost3dsg --cmake-args -DCMAKE_BUILD_TYPE=Release
-# Runtime dependency used by perception_2. Keep this final layer independent of
+# ROS runtime packages. Keep this final layer independent of
 # the expensive Habitat/RTAB-Map source builds when updating ROS dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ros-humble-tf-transformations && rm -rf /var/lib/apt/lists/*
+    ros-humble-tf-transformations ros-humble-nav2-common ros-humble-nav2-controller \
+    ros-humble-nav2-regulated-pure-pursuit-controller ros-humble-nav2-lifecycle-manager \
+    ros-humble-nav2-planner ros-humble-nav2-navfn-planner ros-humble-nav2-behaviors ros-humble-nav2-bt-navigator \
+    && rm -rf /var/lib/apt/lists/*
 # Some NVIDIA container runtimes inject libEGL_nvidia but omit its GLVND manifest.
 # Without the manifest Habitat picks Mesa and cannot match CUDA device 0 to EGL.
 RUN printf '%s\n' '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \

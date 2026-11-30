@@ -80,6 +80,51 @@ def _record_process_exit(event, context):
     return []
 
 
+def _nav2_nodes():
+    config_path = os.environ.get("GRAPH_API_CONFIG")
+    if not config_path:
+        return []
+    import yaml
+    with open(config_path, encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream) or {}
+    task = cfg.get("task") or {}
+    if (task.get("executor") or "nav2") != "nav2" or task.get("mode", "Building") == "Building":
+        return []
+    from nav2_common.launch import RewrittenYaml
+
+    exploration = cfg.get("exploration") or {}
+    goal_tol = float((exploration.get("auto") or {}).get("goal_tol_m", 0.3))
+    bev = cfg.get("bev") or {}
+    params = RewrittenYaml(
+        source_file=str(Path(get_package_share_directory("lost3dsg")) / "launch" / "nav2_habitat.yaml"),
+        root_key=None, convert_types=True,
+        param_rewrites={
+            "global_frame": (cfg.get("tf") or {}).get("world_frame", "map"),
+            "robot_base_frame": bev.get("base_frame", "base_link"),
+            "robot_radius": str((exploration.get("frontier") or {}).get("robot_radius_m", 0.2)),
+            "lethal_cost_threshold": str((exploration.get("frontier") or {}).get("occ_thresh", 65)),
+            # Leave room for both the planner's endpoint offset and the controller's stop distance.
+            "xy_goal_tolerance": str(0.6 * goal_tol),
+            "planner_server.ros__parameters.GridBased.tolerance": str(0.25 * goal_tol),
+        })
+    return [
+        Node(package="nav2_controller", executable="controller_server",
+             parameters=[params], output="screen",
+             remappings=[("cmd_vel", "/graphapi/nav2_cmd_vel")]),
+        Node(package="nav2_planner", executable="planner_server", parameters=[params], output="screen"),
+        Node(package="nav2_behaviors", executable="behavior_server",
+             parameters=[params], output="screen",
+             remappings=[("cmd_vel", "/graphapi/nav2_cmd_vel")]),
+        Node(package="nav2_bt_navigator", executable="bt_navigator", parameters=[params, {
+            "default_nav_to_pose_bt_xml": str(Path(get_package_share_directory("lost3dsg"))
+                                              / "launch" / "nav2_habitat_to_pose.xml"),
+        }], output="screen"),
+        Node(package="nav2_lifecycle_manager", executable="lifecycle_manager", name="nav2_lifecycle_manager",
+             parameters=[{"autostart": True, "node_names": [
+                 "controller_server", "planner_server", "behavior_server", "bt_navigator"]}], output="screen"),
+    ]
+
+
 def generate_launch_description():
 
     # ------------------------------------------------------------
@@ -446,6 +491,7 @@ def generate_launch_description():
         RegisterEventHandler(OnProcessExit(on_exit=_record_process_exit)),
         metrics_collector,
         rtabmap_launch,
+        *_nav2_nodes(),
         delayed_perception,
         delayed_bridge,
         rviz_node,

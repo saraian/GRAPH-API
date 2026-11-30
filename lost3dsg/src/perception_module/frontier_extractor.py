@@ -193,6 +193,16 @@ def frontier_mask(grid, info, params=None, visited_xy=None):
     return traversable & near_unknown, traversable
 
 
+def navigation_grid(grid, traversable, info=None, contacts=()):
+    """Build the navigation map from repaired unknown cells and recent local contacts."""
+    data = np.array(grid, dtype=np.int8, copy=True)
+    data[(data < 0) & traversable] = 0
+    for x, y in contacts:
+        row, col = world_to_cell(x, y, info)
+        cv2.circle(data, (col, row), max(1, round(0.05 / info.resolution)), 100, thickness=-1)
+    return data
+
+
 def _split_cluster(rows, cols, max_cells):
     """Split one cluster into equal parts along its principal axis."""
     n = len(rows)
@@ -241,15 +251,17 @@ def _geodesic_from(traversable, start_rc, p, res):
 # Remark: visited_xy (poses the robot stood at, map-frame metres) feeds the blind-zone clearing; the current
 #         robot pose is always included.
 # *****
-def extract_frontiers(grid, info, robot_xy=None, params=None, visited_xy=None):
+def extract_frontiers(grid, info, robot_xy=None, params=None, visited_xy=None, *, masks=None):
     """Steps 1-8. `grid` is an (H, W) int array, `info` a GridInfo, `robot_xy` map-frame metres."""
     p = _params(params)
     res = float(info.resolution)
     grid = np.asarray(grid, dtype=np.int16)
-    poses = list(visited_xy or [])
-    if robot_xy is not None:
-        poses.append(tuple(robot_xy))
-    fmask, traversable = frontier_mask(grid, info, p, poses)
+    if masks is None:
+        poses = list(visited_xy or [])
+        if robot_xy is not None:
+            poses.append(tuple(robot_xy))
+        masks = frontier_mask(grid, info, p, poses)
+    fmask, traversable = masks
 
     _, labels = cv2.connectedComponents(fmask.astype(np.uint8), connectivity=8)
     min_cells = max(1, int(round(p["min_frontier_size_m"] / res)))

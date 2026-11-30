@@ -20,16 +20,21 @@ Like frontier_node, it never exits on its own (a required component exiting shut
 stays idle in Building mode.
 """
 
+import importlib
 import json
 import math
+import os
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from frontier_extractor import GridInfo
-from info_gain import (DEFAULT_GAIN_PARAMS, SemanticGain, evaluate_candidates,
-                       objects_in_camera_view)
+from info_gain import (DEFAULT_GAIN_PARAMS, OBJECT_NAV_OBSERVATION_MAX_AGE_S,
+                       SemanticGain, evaluate_candidates, cached_ontology_alignment,
+                       recent_observation, room_type_for_candidate, sample_viewpoint_candidates,
+                       SUNRGBDRoomPrior)
 
 FRONTIERS_TOPIC = "/exploration/frontiers"
 CANDIDATES_TOPIC = "/exploration/candidates"
@@ -65,6 +70,8 @@ def _node_class():
     from std_msgs.msg import ColorRGBA, String
     from visualization_msgs.msg import Marker, MarkerArray
     from lost3dsg.srv import QueryObjects
+    from rtabmap_msgs.msg import MapGraph
+    from rtabmap_topology import snapshot_from_msg, viewpoint_candidates
 
     class InfoGainNode(Node):
         def __init__(self):
@@ -79,6 +86,10 @@ def _node_class():
             objectnav_cfg = ((self.task.get("objectnav") or {})
                              if self.task_mode == "ObjectNav" else {})
             self.objectnav_target = str(objectnav_cfg.get("target") or "").strip()
+            self.found_threshold = float(objectnav_cfg.get("found_threshold", 0.80))
+            self.found_label_threshold = float(objectnav_cfg.get("found_label_threshold", 0.75))
+            self.observation_max_age = float(objectnav_cfg.get(
+                "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
             if self.task_mode == "ObjectNav" and self.objectnav_target:
                 self.params["w_sem"] = float(objectnav_cfg.get("semantic_weight", 5.0))
             elif self.task_mode == "ObjectNav":
@@ -99,7 +110,9 @@ def _node_class():
             # Remark: ObjectNav semantic score compares visible scene-graph objects with the parsed target
             #         through LOST similarity. Target parsing and embedding warm-up run in a worker thread.
             # *****
-            self.semantic = SemanticGain(icfg.get("semantic") or {})
+            semantic_params = dict(icfg.get("semantic") or {})
+            semantic_params.setdefault("label_threshold", self.found_label_threshold)
+            self.semantic = SemanticGain(semantic_params)
             habitat = cfg.get("habitat") or {}
             perception = cfg.get("perception") or {}
             hfov = float(habitat.get("hfov", 90.0))
@@ -109,7 +122,14 @@ def _node_class():
             self.sem_context = {
                 "target": (self.task.get("objectnav") or {}).get("target", ""),
                 "target_fields": None,
+                "target_parse_status": "pending",
                 "objects": None,
+                "rooms": [],
+                "room_prior": None,
+                "ontology_aligner": None,
+                "ontology_alignment_cache": {},
+                "ontology_alignment_lock": threading.RLock(),
+                "ontology_alignment_status": "disabled",
                 "camera": {
                     "hfov_deg": hfov,
                     "vfov_deg": vfov,
@@ -129,7 +149,6 @@ def _node_class():
                 if self.objectnav_target:
                     fallback_target = {"label": self.objectnav_target,
                                        "color": None, "material": None, "description": None}
-                    self.semantic.set_target(fallback_target)
                     self.sem_context["target_fields"] = fallback_target
                     self.target_parse_thread = threading.Thread(
                         target=self.prepare_objectnav_semantics, daemon=True,
@@ -143,9 +162,15 @@ def _node_class():
             self.pub_json = self.create_publisher(String, CANDIDATES_TOPIC, latched)
             self.pub_markers = self.create_publisher(MarkerArray, MARKERS_TOPIC, latched)
             self.map = None
+            self.navigation_map = None
+            self.viewpoint_request = None
+            self.skipped_viewpoints = ()
+            self.viewpoint_skip_radius = 0.5
             self.frontiers = None
+            self.rtabmap_graph = None
             self.done_stamp = None
             self.last_run = 0.0
+            self.last_room_refresh = 0.0
             # *****
             # Date: 2026-11-23
             # Editor: WangZX
@@ -158,17 +183,81 @@ def _node_class():
             else:
                 self.create_subscription(OccupancyGrid, self.map_topic, self.on_map, latched)
             self.create_subscription(String, FRONTIERS_TOPIC, self.on_frontiers, latched)
+            if (self.task.get("executor") or "nav2") == "nav2":
+                self.create_subscription(String, "/exploration/status", self.on_exploration_status, latched)
+                self.create_subscription(OccupancyGrid, "/graphapi/nav2_map", self.on_navigation_map, latched)
+            planner_cfg = ((cfg.get("exploration") or {}).get("planner") or {})
+            self.planner_cfg = dict(planner_cfg)
+            self.frontier_cfg = dict((cfg.get("exploration") or {}).get("frontier") or {})
+            self.topology_enabled = bool(planner_cfg.get("topology_enabled", True))
+            self.topology_start_snap_m = float(planner_cfg.get("topology_start_snap_m", 1.0))
+            if self.topology_enabled:
+                self.create_subscription(MapGraph, str(planner_cfg.get(
+                    "topology_topic", "/rtabmap/mapGraph")), self.on_rtabmap_graph, latched)
             self.create_timer(0.25, self.tick)
             self.get_logger().info(f"information gain active (task={self.task_mode}) params={self.params}")
 
         def prepare_objectnav_semantics(self):
             """Load LOST once and extract explicitly stated target attributes once per run."""
+            aligner_path = os.environ.get("EXT_INFO_GAIN_ONTOLOGY_PATH", "").strip()
+            if aligner_path and aligner_path not in sys.path:
+                sys.path.insert(0, aligner_path)
+            aligner_spec = (os.environ.get("EXT_INFO_GAIN_ONTOLOGY_ALIGNER")
+                            or os.environ.get("INFO_GAIN_ONTOLOGY_ALIGNER", "")).strip()
+            if aligner_spec:
+                try:
+                    module_name, class_name = aligner_spec.rsplit(":", 1)
+                    aligner_class = getattr(importlib.import_module(module_name), class_name)
+                    self.sem_context["ontology_aligner"] = aligner_class()
+                    self.sem_context["ontology_alignment_status"] = "ready"
+                    self.get_logger().info(
+                        f"ObjectNav ontology aligner ready ({aligner_spec}); alignment cache enabled")
+                except Exception as exc:
+                    self.sem_context["ontology_alignment_status"] = "unavailable"
+                    self.get_logger().warn(
+                        f"ObjectNav ontology aligner unavailable: {type(exc).__name__}: {exc}")
+
+            # FOUND's SUN RGB-D table is the measured object-category x room-type prior.
+            # Locate it beside the configured FOUND checkout (or use an explicit path); do
+            # not duplicate or regenerate the corpus in GRAPH-API.
+            compat_path = os.environ.get("FOUND_SUNRGBD_COMPAT_PATH", "").strip()
+            candidates = [Path(compat_path)] if compat_path else []
+            data_root = os.environ.get("FOUND_DATA_DIR", "").strip()
+            if data_root:
+                candidates.append(Path(data_root) / "sunrgbd" / "compat.json")
+            if aligner_spec:
+                try:
+                    module_name = aligner_spec.rsplit(":", 1)[0]
+                    module = importlib.import_module(module_name)
+                    source = Path(__import__("inspect").getfile(module)).resolve()
+                    candidates.extend((source.parent.parent / "data" / "sunrgbd" / "compat.json",
+                                       source.parent.parent.parent / "data" / "sunrgbd" / "compat.json"))
+                except Exception:
+                    pass
+            candidates.append(Path("/found/data/sunrgbd/compat.json"))
+            for path in candidates:
+                try:
+                    if path.is_file():
+                        table = json.loads(path.read_text(encoding="utf-8"))
+                        try:
+                            found_room_types = importlib.import_module("found.room_type").ROOM_TYPES
+                        except Exception:
+                            found_room_types = ()
+                        self.sem_context["room_prior"] = SUNRGBDRoomPrior(
+                            table, room_types=found_room_types)
+                        self.sem_context["room_prior_path"] = str(path)
+                        self.get_logger().info(f"ObjectNav SUN RGB-D room prior ready ({path})")
+                        break
+                except Exception as exc:
+                    self.get_logger().warn(
+                        f"SUN RGB-D room prior unavailable at {path}: {type(exc).__name__}: {exc}")
+            if self.sem_context.get("room_prior") is None:
+                self.get_logger().warn("ObjectNav SUN RGB-D room prior unavailable; room gain is neutral")
+
             try:
-                from nlp_utils import (get_embedding, lost_similarity_detailed,
-                                       semantic_similarity, world2vec)
+                from nlp_utils import get_embedding, lost_similarity_detailed, world2vec
                 self.sem_context.update({"get_embedding": get_embedding,
                                          "lost_similarity_detailed": lost_similarity_detailed,
-                                         "semantic_similarity": semantic_similarity,
                                          "embedding_model": world2vec,
                                          "object_embeddings": {}})
                 self.object_generation += 1
@@ -178,7 +267,6 @@ def _node_class():
                     f"Word2Vec={bool(getattr(world2vec, 'w2v_model', None))})")
             except Exception as exc:
                 self.get_logger().error(f"ObjectNav LOST similarity unavailable: {type(exc).__name__}: {exc}")
-                return
 
             prompt = ("Extract only attributes explicitly stated in this ObjectNav target. Do not infer "
                       "typical colors, materials, or properties. Return JSON with required non-empty "
@@ -191,19 +279,30 @@ def _node_class():
                 raw = vlm_call(prompt, timeout=30.0, response_format={"type": "json_object"},
                                request_kind="objectnav_target_fields")
                 parsed = json.loads(raw)
-                fields = {"label": str(parsed.get("label") or "").strip() or self.objectnav_target,
+                label = self._known_target_field(parsed.get("label"))
+                if not label:
+                    raise ValueError("target parser returned no category")
+                fields = {"label": label,
                           "color": self._known_target_field(parsed.get("color")),
                           "material": self._known_target_field(parsed.get("material")),
                           "description": self._known_target_field(parsed.get("description"))}
-                self.semantic.set_target(fields)
-                self.sem_context["target_fields"] = fields
+                self.sem_context.update(target_fields=fields, target_parse_status="parsed")
                 self.object_generation += 1
                 self.get_logger().info(
                     "ObjectNav target attributes parsed: " + json.dumps(fields, ensure_ascii=False))
             except Exception as exc:
+                self.sem_context["target_parse_status"] = "fallback"
+                self.object_generation += 1
                 self.get_logger().warn(
                     f"ObjectNav target attribute extraction failed; using label only: "
                     f"{type(exc).__name__}: {exc}", throttle_duration_sec=10.0)
+
+            target_fields = self.sem_context.get("target_fields") or {}
+            alignment, _ = cached_ontology_alignment(target_fields.get("label"), self.sem_context)
+            if alignment is not None:
+                self.get_logger().info(
+                    "ObjectNav target ontology alignment: "
+                    + json.dumps(alignment, ensure_ascii=False))
 
         @staticmethod
         def _known_target_field(value):
@@ -215,18 +314,38 @@ def _node_class():
         def on_map(self, msg):
             self.map = msg
 
+        def on_navigation_map(self, msg):
+            self.navigation_map = msg
+
+        def on_exploration_status(self, msg):
+            try:
+                status = json.loads(msg.data)
+                self.viewpoint_request = status.get("viewpoint_request")
+                self.skipped_viewpoints = tuple(tuple(xy[:2]) for xy in status.get("skipped", []))
+                self.viewpoint_skip_radius = float(status.get("skip_radius_m", 0.5))
+            except (TypeError, ValueError):
+                self.get_logger().warn("malformed exploration status ignored", throttle_duration_sec=10.0)
+
         def on_frontiers(self, msg):
             try:
                 self.frontiers = json.loads(msg.data)
             except ValueError:
                 self.get_logger().warn("malformed frontier JSON ignored", throttle_duration_sec=10.0)
 
+        def on_rtabmap_graph(self, msg):
+            try:
+                self.rtabmap_graph = snapshot_from_msg(msg)
+            except Exception as exc:
+                self.get_logger().warn(f"could not read RTAB-Map pose graph: {exc}",
+                                       throttle_duration_sec=10.0)
+
         def tick(self):
             fr, msg = self.frontiers, self.map
             self.refresh_scene_objects()
+            self.refresh_room_regions()
             if fr is None or msg is None:
                 return
-            work_stamp = (fr.get("stamp"), self.object_generation)
+            work_stamp = (fr.get("stamp"), self.object_generation, self.viewpoint_request)
             if work_stamp == self.done_stamp or time.monotonic() - self.last_run < self.min_period:
                 return
             self.last_run = time.monotonic()
@@ -259,6 +378,13 @@ def _node_class():
                     if response.success:
                         objects = json.loads(response.serialized_json or "[]")
                         objects = [o for o in objects if isinstance(o, dict)]
+                        for obj in objects:
+                            label = obj.get("label") or obj.get("name") or ""
+                            alignment, created = cached_ontology_alignment(label, self.sem_context)
+                            if created and alignment is not None:
+                                self.get_logger().info(
+                                    "Scene object ontology alignment: "
+                                    + json.dumps(alignment, ensure_ascii=False))
                         if objects != self.sem_context.get("objects"):
                             self.sem_context["objects"] = objects
                             self.object_generation += 1
@@ -267,6 +393,52 @@ def _node_class():
                                            throttle_duration_sec=10.0)
             future.add_done_callback(on_done)
 
+        def refresh_room_regions(self):
+            """Read live room polygons and FOUND's per-room SUN vocabulary types."""
+            now = time.monotonic()
+            if now - self.last_room_refresh < 1.0:
+                return
+            self.last_room_refresh = now
+            output_dir = (os.environ.get("GRAPH_API_OUTPUT_DIR")
+                          or os.environ.get("LOST3DSG_OUTPUT_DIR") or "output")
+            room_path = Path(output_dir) / "room.json"
+            try:
+                document = json.loads(room_path.read_text(encoding="utf-8"))
+                rooms = (document if isinstance(document, list) else
+                         document.get("rooms") or (document.get("building") or {}).get("rooms") or [])
+                type_paths = []
+                configured_types = os.environ.get("FOUND_ROOM_TYPES_PATH", "").strip()
+                if configured_types:
+                    type_paths.append(Path(configured_types))
+                type_paths.extend((Path(output_dir) / "room_types.json",
+                                   Path("/found/output/room_types.json")))
+                typed = {}
+                for type_path in type_paths:
+                    if type_path.is_file():
+                        payload = json.loads(type_path.read_text(encoding="utf-8"))
+                        if isinstance(payload, dict):
+                            typed.update(payload)
+                        break
+                enriched = []
+                for room in rooms:
+                    if not isinstance(room, dict) or room.get("active") is False:
+                        continue
+                    room = dict(room)
+                    rec = typed.get(str(room.get("room_id") or ""), {})
+                    if isinstance(rec, dict) and rec.get("room_type"):
+                        room["room_type"] = rec["room_type"]
+                    enriched.append(room)
+                if enriched != self.sem_context["rooms"]:
+                    self.sem_context["rooms"] = enriched
+                    self.object_generation += 1
+            except FileNotFoundError:
+                if self.sem_context["rooms"]:
+                    self.sem_context["rooms"] = []
+                    self.object_generation += 1
+            except Exception as exc:
+                self.get_logger().warn(f"room polygons/types unavailable: {exc}",
+                                       throttle_duration_sec=15.0)
+
         def process(self, fr, msg):
             info = msg.info
             if info.width <= 0 or info.height <= 0 or len(msg.data) != info.width * info.height:
@@ -274,45 +446,82 @@ def _node_class():
             grid = np.asarray(msg.data, dtype=np.int16).reshape(info.height, info.width)
             gi = GridInfo(info.resolution, info.origin.position.x, info.origin.position.y,
                           _yaw(info.origin.orientation))
-            out = evaluate_candidates(grid, gi, fr, self.params, self.semantic, self.sem_context)
-            target_fields = self.sem_context.get("target_fields") or {}
+            scored_fr = dict(fr)
+            scored_fr["frontiers"] = [dict(frontier) for frontier in fr.get("frontiers") or []]
+            if self.viewpoint_request is not None and fr.get("robot") and self.navigation_map is not None:
+                nav = self.navigation_map
+                meta = nav.info
+                if meta.width > 0 and meta.height > 0 and len(nav.data) == meta.width * meta.height:
+                    nav_grid = np.asarray(nav.data, dtype=np.int16).reshape(meta.height, meta.width)
+                    nav_info = GridInfo(meta.resolution, meta.origin.position.x, meta.origin.position.y,
+                                        _yaw(meta.origin.orientation))
+                    scored_fr["frontiers"].extend(sample_viewpoint_candidates(
+                        nav_grid, nav_info, fr["robot"][:2], self.rtabmap_graph,
+                        self.planner_cfg, self.frontier_cfg, skipped=self.skipped_viewpoints,
+                        skip_radius_m=self.viewpoint_skip_radius))
+            # With no unknown boundary left, score spatially distinct, reachable RTAB-Map poses
+            # exactly like ordinary frontier viewpoints. This keeps CRMI and ObjectNav semantics
+            # active while the controller searches for a useful new viewing position.
+            if (not scored_fr["frontiers"] and self.topology_enabled and self.rtabmap_graph
+                    and fr.get("robot")):
+                scored_fr["frontiers"] = sample_viewpoint_candidates(
+                    grid, gi, fr["robot"][:2], self.rtabmap_graph,
+                    self.planner_cfg, self.frontier_cfg)
+                if not scored_fr["frontiers"]:
+                    # Retain a safe fallback to known graph poses when the free-space map has
+                    # no novel sampled cell with enough clearance.
+                    scored_fr["frontiers"] = viewpoint_candidates(
+                        self.rtabmap_graph, fr["robot"][:2], self.topology_start_snap_m)
+            context = self.sem_context.copy()
+            rooms = context["rooms"]
+            for frontier in scored_fr["frontiers"]:
+                room_id, room_type = room_type_for_candidate(frontier["viewpoint"], rooms)
+                if room_id:
+                    frontier.update(room_id=room_id, room_type=room_type)
+            out = evaluate_candidates(grid, gi, scored_fr, self.params, self.semantic, context)
+            if self.viewpoint_request is not None:
+                out["viewpoint_request"] = self.viewpoint_request
+            target_fields = context.get("target_fields") or {}
+            room_prior = context.get("room_prior")
             out.update({"stamp": time.time(), "frame_id": self.world,
                         "task": self.task_mode,
                         "target": self.objectnav_target or None,
+                        "ontology_alignment_status": context.get(
+                            "ontology_alignment_status", "disabled"),
+                        "target_ontology_alignment": cached_ontology_alignment(
+                            target_fields.get("label"), context)[0],
+                        "room_prior_status": ("ready" if room_prior
+                                              is not None else "unavailable"),
+                        "room_prior_path": context.get("room_prior_path"),
+                        "target_room_alignment": (room_prior.distribution(context)
+                                                  if room_prior is not None else None),
                         "target_fields": {k: target_fields.get(k) for k in
                                           ("label", "color", "material", "description")}
                         if self.task_mode == "ObjectNav" and target_fields else None})
-            # Object detection at the robot's current pose is separate from the predicted visibility
-            # at frontier viewpoints. Only this current-pose check may complete ObjectNav.
-            if self.task_mode == "ObjectNav" and self.objectnav_target and fr.get("robot"):
-                camera = dict(self.sem_context.get("camera") or {})
-                camera["grid"], camera["grid_info"] = grid, gi
-                current_visible = objects_in_camera_view(
-                    fr["robot"], self.sem_context.get("objects"), camera, include_nodes=True)
-                _, current_matches = self.semantic.score_visible_objects(current_visible, self.sem_context)
-                target = self.sem_context.get("target_fields") or {}
-                required_fields = ["label"] + [
-                    key for key in ("color", "material", "description") if target.get(key)]
-                threshold = float(((self.task.get("objectnav") or {}).get("found_threshold", 0.80)))
-                label_threshold = float(((self.task.get("objectnav") or {}).get(
-                    "found_label_threshold", 0.75)))
-                found = next((row for row in sorted(
-                    current_matches, key=lambda item: item.get("lost_similarity", 0.0), reverse=True)
-                    if row.get("lost_similarity", 0.0) >= threshold
-                    and row.get("label_similarity", 0.0) >= label_threshold
-                    and all((row.get("evidence") or {}).get(key) for key in required_fields)), None)
-                out["target_found"] = found is not None
-                if found is not None:
-                    node = next(row["_node"] for row in current_visible
-                                if row["object_id"] == found["object_id"])
-                    found["bbox"] = node["bbox"]
-                out["found_object"] = found
+            if self.task_mode == "ObjectNav" and self.objectnav_target:
+                objects = context.get("objects") or []
+                status = context["target_parse_status"]
+                if status == "pending":
+                    objects = []
+                elif status == "fallback":
+                    label = self.objectnav_target.casefold()
+                    objects = [obj for obj in objects
+                               if str(obj.get("label") or "").split("#", 1)[0].strip().casefold() == label]
+                matches = self.semantic.matching_objects(
+                    objects, context, self.found_threshold, self.found_label_threshold)
+                now = self.get_clock().now().nanoseconds * 1e-9
+                confirmed = [obj for obj in matches if recent_observation(
+                    obj.get("observation_stamp"), now, self.observation_max_age)]
+                out.update(target_found=bool(confirmed), found_object=confirmed[0] if confirmed else None,
+                           matching_objects=matches)
             best = out["candidates"][0] if out["candidates"] else None
             if best and self.params.get("w_sem", 0.0):
-                best_text = (f"F{best['id']} G={best['geo_gain_bits']:.2f}b "
+                best_label = "V" if best.get("source") in {"pose_graph_view", "sampled_view"} else "F"
+                best_text = (f"{best_label}{best['id']} G={best['geo_gain_bits']:.2f}b "
                              f"S={best['sem_gain']:.2f} U={best['utility']:.3f}")
             elif best:
-                best_text = f"F{best['id']} G={best['geo_gain_bits']:.2f}b U={best['utility']:.3f}"
+                best_label = "V" if best.get("source") in {"pose_graph_view", "sampled_view"} else "F"
+                best_text = f"{best_label}{best['id']} G={best['geo_gain_bits']:.2f}b U={best['utility']:.3f}"
             else:
                 best_text = "-"
             self.get_logger().info(
@@ -338,7 +547,9 @@ def _node_class():
                 t.scale.z = 0.22 if best else 0.16
                 t.color = gold if best else white
                 sem_text = f" S={c.get('sem_gain', 0.0):.2f}" if self.params.get("w_sem", 0.0) else ""
-                t.text = f"F{c['id']} G={c['geo_gain_bits']:.1f}b{sem_text} U={c['utility']:.2f}"
+                label = "V" if c.get("source") in {"pose_graph_view", "sampled_view"} else "F"
+                room_text = f" (room {c.get('room_gain', 0.0):.2f})"
+                t.text = f"{label}{c['id']} G={c['geo_gain_bits']:.1f}b{sem_text}{room_text} U={c['utility']:.2f}"
                 arr.markers.append(t)
                 if best:
                     ring = Marker()

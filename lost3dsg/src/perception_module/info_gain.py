@@ -37,6 +37,7 @@ Geometric gain (CRMI with SCM), per candidate viewpoint:
 """
 
 import math
+import re
 import time
 
 import numpy as np
@@ -51,6 +52,7 @@ DEFAULT_GAIN_PARAMS = {
     # utility
     "w_geo": 1.0,
     "w_sem": 0.0,                  # off by default; ObjectNav supplies task.objectnav.semantic_weight
+    "room_min_target_samples": 30, # match FOUND's evidence floor; rare classes provide no room bonus
     "distance_decay_per_m": 0.2,  # utility *= exp(-decay * distance)
     "unreachable_factor": 0.5,     # utility *= factor for a frontier not yet reachable
     # sensor (virtual 360 deg scan, beam mixture model)
@@ -73,6 +75,14 @@ DEFAULT_GAIN_PARAMS = {
     "dedup_cells": True,
     "beam_batch": 30,
 }
+
+OBJECT_NAV_OBSERVATION_MAX_AGE_S = 20.0
+
+
+def recent_observation(stamp, now, max_age_s):
+    """Check the capture timestamp in the ROS clock domain."""
+    return (isinstance(stamp, (int, float)) and 0.0 < stamp <= now
+            and now - stamp <= max_age_s)
 
 UNKNOWN_ROW = 101                  # belief table row for unknown cells (rows 0..100 = occupancy %)
 
@@ -297,17 +307,18 @@ class SemanticGain:
         target = self.target or context.get("target_fields") or {}
         target_label = str(target.get("label") or "").strip()
         compare = context.get("lost_similarity_detailed")
-        label_compare = context.get("semantic_similarity")
         embed = context.get("get_embedding")
         model = context.get("embedding_model")
         if not target_label or compare is None or embed is None or model is None:
             return 0.0, []
 
+        required = tuple(key for key in ("color", "material", "description") if target.get(key))
         target_description = target.get("description")
         target_embedding = target.get("description_embedding")
         if target_embedding is None and target_description:
             target_embedding = embed(model, target_description)
             target["description_embedding"] = target_embedding
+        target_alignment = cached_ontology_alignment(target_label, context)[0]
 
         scored, best = [], 0.0
         for row in visible or []:
@@ -328,26 +339,96 @@ class SemanticGain:
                 target.get("color"), obj.get("color"),
                 target.get("material"), obj.get("material"),
                 target_embedding, cache[cache_key],
+                required_attributes=required,
             )
-            score = float(score)
-            label_score = (float(label_compare(model, target_label, object_label))
-                           if label_compare is not None else 0.0)
+            raw_score = float(score)
+            label_score = evidence["component_scores"].get("label", 0.0)
+            # Attribute agreement cannot compensate for an unrelated object category.
+            label_threshold = float(self.p.get("label_threshold", 0.75))
+            score = evidence["target_score"] if label_score >= label_threshold else 0.0
+            object_alignment = cached_ontology_alignment(object_label, context)[0]
             best = max(best, score)
             scored.append({"object_id": obj.get("object_id"), "label": object_label,
                            "bbox": obj.get("bbox"),
                            "color": obj.get("color"), "material": obj.get("material"),
                            "description": description,
+                           "observation_stamp": obj.get("last_perception_timestamp"),
                            "room_id": obj.get("room_id", "unknown"),
                            "distance_m": row.get("distance_m"),
                            "lost_similarity": round(score, 4),
-                           "label_similarity": round(label_score, 4), "evidence": evidence})
+                           "raw_lost_similarity": round(raw_score, 4),
+                           "label_threshold": label_threshold,
+                           "label_similarity": round(label_score, 4), "evidence": evidence,
+                           "ontology_alignment": object_alignment,
+                           "target_ontology_alignment": target_alignment})
         return best, scored
+
+    def matching_objects(self, objects, context, threshold, label_threshold):
+        """Return map objects that meet each requested constraint and have a usable position."""
+        target = self.target or context.get("target_fields") or {}
+        required = [key for key in ("color", "material", "description") if target.get(key)]
+        rows = []
+        for obj in objects or ():
+            if not obj.get("object_id"):
+                continue
+            box = obj.get("bbox")
+            if isinstance(box, dict) and all(
+                    isinstance(box.get(key), (int, float)) and math.isfinite(box[key])
+                    for key in ("x_min", "x_max", "y_min", "y_max")):
+                rows.append({"_node": obj})
+        if not rows:
+            return []
+        _, scores = self.score_visible_objects(rows, context)
+        matches = []
+        for row in scores:
+            evidence = row["evidence"]
+            components = evidence["component_scores"]
+            if (components.get("label", 0.0) >= max(label_threshold, row["label_threshold"])
+                    and evidence["target_score"] >= threshold
+                    and all(key in components and components[key] >= threshold for key in required)):
+                matches.append(row)
+        return sorted(matches, key=lambda row: row["evidence"]["target_score"], reverse=True)
 
     def evaluate(self, candidate, context=None):
         context = context or {}
         rows = objects_in_camera_view(candidate.get("viewpoint", ()), context.get("objects"),
                                       context.get("camera"), include_nodes=True)
         return self.score_visible_objects(rows, context)[0]
+
+
+def cached_ontology_alignment(label, context):
+    """Align a label once per context and return a JSON-safe audit record and cache status."""
+    aligner = context.get("ontology_aligner")
+    if aligner is None:
+        return None, False
+    label = str(label or "").strip()
+    if not label:
+        return None, False
+    key = re.sub(r"\s+", " ", re.sub(r"\d+", " ",
+                    re.sub(r"[#_]", " ", label.casefold()))).strip()
+    cache = context.setdefault("ontology_alignment_cache", {})
+    lock = context.get("ontology_alignment_lock")
+    if lock is not None:
+        lock.acquire()
+    try:
+        if key in cache:
+            return cache[key], False
+        try:
+            result = aligner.align(label)
+            aligned = getattr(result, "aligned", None)
+            record = {"input_label": label, "canonical_class": aligned,
+                      "score": float(getattr(result, "score", 0.0)),
+                      "evidence": str(getattr(result, "evidence", "")),
+                      "status": "aligned" if aligned else "abstained"}
+        except Exception as exc:
+            record = {"input_label": label, "canonical_class": None, "score": 0.0,
+                      "evidence": f"alignment error: {type(exc).__name__}: {exc}",
+                      "status": "error"}
+        cache[key] = record
+        return record, True
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def _ray_box_hit(origin, target, box, eps=1e-6):
@@ -549,9 +630,191 @@ def candidate_distance(frontier, robot_xy):
     return float(math.hypot(vp[0] - robot_xy[0], vp[1] - robot_xy[1]))
 
 
+def _sun_key(value):
+    return re.sub(r"\s+", " ", re.sub(r"[#_\-]+", " ",
+                  re.sub(r"\d+", " ", str(value or "").casefold()))).strip()
+
+
+class SUNRGBDRoomPrior:
+    """Empirical P(room type | target class), loaded from FOUND's SUN RGB-D compat table."""
+
+    def __init__(self, table, room_types=None):
+        self.compat = {_sun_key(k): v for k, v in (table.get("compat") or {}).items()}
+        self.room_types = {_sun_key(name) for name in (room_types or [])}
+
+    def _target_counts(self, context):
+        target = context.get("target_fields") or {}
+        target_label = str(target.get("label") or context.get("target") or "").strip()
+        if not target_label:
+            return None
+        alignment, _ = cached_ontology_alignment(target_label, context)
+        classes = []
+        if alignment and alignment.get("canonical_class"):
+            canonical = alignment["canonical_class"]
+            classes.append(canonical)
+            aligner = context.get("ontology_aligner")
+            aliases = getattr(aligner, "envelope_candidates", None)
+            if callable(aliases):
+                try:
+                    classes.extend(aliases(canonical))
+                except Exception:
+                    pass
+        classes.append(target_label)
+        seen = set()
+        for cls in classes:
+            key = _sun_key(cls)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            counts = self.compat.get(key)
+            if not isinstance(counts, dict):
+                continue
+            total = sum(max(0, int(v)) for v in counts.values())
+            if total < max(1, int(context.get("room_min_target_samples", 30))):
+                continue
+            return key, counts, total
+        return None
+
+    def distribution(self, context, limit=3):
+        """Return the most likely FOUND room types for the aligned target class."""
+        match = self._target_counts(context)
+        if match is None:
+            return None
+        key, counts, total = match
+        rows = []
+        for name, raw_count in counts.items():
+            room = _sun_key(name)
+            count = max(0, int(raw_count))
+            if count and (not self.room_types or room in self.room_types):
+                rows.append({"room_type": room, "count": count, "total": total,
+                             "probability": round(count / total, 4)})
+        rows.sort(key=lambda row: (-row["count"], row["room_type"]))
+        if not rows:
+            return None
+        alignment, _ = cached_ontology_alignment(
+            (context.get("target_fields") or {}).get("label") or context.get("target"), context)
+        return {"status": "aligned" if alignment and alignment.get("canonical_class")
+                else "dataset_match",
+                "canonical_class": (alignment or {}).get("canonical_class"),
+                "sunrgbd_class": key, "source": "SUN RGB-D",
+                "rooms": rows[:max(1, int(limit))]}
+
+    def score(self, room_type, context):
+        if not room_type:
+            return 0.0, None
+        waypoint_key = _sun_key(room_type)
+        if waypoint_key in {"unknown", "unknown room", "unknownroom", "none", "n a", "null"}:
+            return 0.0, None
+        if self.room_types and waypoint_key not in self.room_types:
+            return 0.0, None
+        match = self._target_counts(context)
+        if match is None:
+            return 0.0, None
+        key, counts, total = match
+        count = sum(max(0, int(value)) for name, value in counts.items()
+                    if _sun_key(name) == waypoint_key)
+        probability = count / total
+        return probability, {"status": "scored", "class": key, "waypoint_room": waypoint_key,
+                             "count": count, "total": total, "probability": round(probability, 4),
+                             "source": "SUN RGB-D"}
+
+
+def room_type_for_candidate(point, rooms):
+    """Return (room_id, SUN vocabulary type) for a map-frame point, if known."""
+    x, y = float(point[0]), float(point[1])
+    matches = []
+    for room in rooms or []:
+        polygon = room.get("polygon") or []
+        if len(polygon) < 3:
+            continue
+        inside = False
+        j = len(polygon) - 1
+        try:
+            for i, vertex in enumerate(polygon):
+                xi, yi = float(vertex[0]), float(vertex[1])
+                xj, yj = float(polygon[j][0]), float(polygon[j][1])
+                if ((yi > y) != (yj > y)) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                    inside = not inside
+                j = i
+        except (TypeError, ValueError, IndexError):
+            continue
+        if inside:
+            room_type = room.get("room_type") or room.get("semantic_label")
+            if (_sun_key(room_type) not in {"unknown", "unknown room", "unknownroom", "none", "n a", "null"}
+                    and room.get("room_id") and room_type):
+                matches.append((float(room.get("area_m2") or math.inf),
+                                str(room["room_id"]), str(room_type)))
+    if not matches:
+        return None, None
+    _, room_id, room_type = min(matches)
+    return room_id, room_type
+
+
+def sample_viewpoint_candidates(grid, info, robot_xy, graph=None, planner=None,
+                                frontier=None, max_candidates=16, spacing_m=0.8,
+                                visited_separation_m=0.5, skipped=(), skip_radius_m=0.5):
+    """Sample new viewpoints in reachable known-free map cells, away from graph keyframes.
+
+    RTAB-Map poses are used as a compact record of already observed locations; candidate goals
+    themselves are sampled from the planner's traversable map, so they need not coincide with
+    a pose-graph node. Unknown cells are excluded here because these are alternate viewpoints,
+    not frontiers.
+    """
+    from frontier_extractor import DEFAULT_PARAMS as FRONTIER_DEFAULTS, cells_to_world, world_to_cell
+    from grid_planner import build_costmap, planner_params, _snap
+    from scipy.spatial import cKDTree
+    from skimage.graph import MCP_Geometric
+
+    robot_xy = tuple(map(float, robot_xy[:2]))
+    pp = planner_params(planner)
+    pp["allow_unknown"] = False
+    fp = dict(FRONTIER_DEFAULTS)
+    fp.update(frontier or {})
+    pp["robot_radius_m"] = float(fp.get("robot_radius_m", pp["robot_radius_m"]))
+    cost, _ = build_costmap(grid, info, pp, frontier_params=fp)
+    traversable = np.isfinite(cost)
+    radius_cells = int(math.ceil(float(pp["snap_radius_m"]) / float(info.resolution)))
+    start, _ = _snap(traversable, world_to_cell(*robot_xy, info), radius_cells)
+    if start is None:
+        return []
+    cumulative, _ = MCP_Geometric(cost).find_costs([start])
+    reachable = np.isfinite(cumulative)
+    step = max(1, int(round(float(spacing_m) / float(info.resolution))))
+    nodes = np.asarray(list(((graph or {}).get("poses") or {}).values()), dtype=np.float64)
+    node_tree = cKDTree(nodes) if nodes.size else None
+    pool = []
+    for row in range(step // 2, grid.shape[0], step):
+        for col in range(step // 2, grid.shape[1], step):
+            if not reachable[row, col]:
+                continue
+            xs, ys = cells_to_world([row], [col], info)
+            point = (float(xs[0]), float(ys[0]))
+            if math.dist(point, robot_xy) < float(visited_separation_m):
+                continue
+            if node_tree is not None and node_tree.query(point)[0] < float(visited_separation_m):
+                continue
+            if any(math.dist(point, xy) <= skip_radius_m for xy in skipped):
+                continue
+            path_m = float(cumulative[row, col]) * float(info.resolution)
+            pool.append((path_m, row, col, point))
+    pool.sort(key=lambda item: (item[0], item[1], item[2]))
+    selected = []
+    min_spacing = max(float(spacing_m), float(visited_separation_m))
+    for path_m, row, col, point in pool:
+        if any(math.dist(point, candidate["viewpoint"]) < min_spacing for candidate in selected):
+            continue
+        selected.append({"id": 200000 + len(selected), "viewpoint": list(point),
+                         "reachable": True, "path_dist_m": path_m,
+                         "source": "sampled_view"})
+        if len(selected) >= max(1, int(max_candidates)):
+            break
+    return selected
+
+
 def utility(geo, sem, distance_m, reachable, params=None):
     p = _params(params)
-    u = combine(geo, sem, p["w_geo"], p["w_sem"]) * math.exp(-p["distance_decay_per_m"] * distance_m)
+    u = combine(geo, sem, p["w_geo"], p["w_sem"])
+    u *= math.exp(-p["distance_decay_per_m"] * distance_m)
     return u if reachable else u * p["unreachable_factor"]
 
 
@@ -564,14 +827,27 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
     robot = frontier_payload.get("robot")
     use_sem = semantic is not None and p["w_sem"] != 0.0
     semantic_context = context or {}
+    semantic_context.setdefault("room_min_target_samples", p.get("room_min_target_samples", 30))
     out = []
     for fr in frontier_payload.get("frontiers") or []:
         g = geo.evaluate(fr["viewpoint"])
         s = 0.0
         d = candidate_distance(fr, robot)
+        room_gain, room_evidence = 0.0, None
+        room_prior = semantic_context.get("room_prior")
+        if room_prior is not None and p["w_sem"] != 0.0:
+            room_gain, room_evidence = room_prior.score(fr.get("room_type"), semantic_context)
         candidate = {"id": fr["id"], "viewpoint": fr["viewpoint"], "reachable": bool(fr.get("reachable")),
-                     "distance_m": round(d, 3), "geo_gain_bits": round(g, 3), "sem_gain": round(s, 3),
-                     "utility": round(utility(g, s, d, bool(fr.get("reachable")), p), 4)}
+                     "distance_m": round(d, 3), "geo_gain_bits": round(g, 3),
+                     "room_gain": round(room_gain, 4)}
+        if fr.get("room_id"):
+            candidate["room_id"] = fr["room_id"]
+        if fr.get("room_type"):
+            candidate["room_type"] = fr["room_type"]
+        if room_evidence is not None:
+            candidate["room_evidence"] = room_evidence
+        if fr.get("source"):
+            candidate["source"] = fr["source"]
         if semantic_context.get("objects") is not None:
             camera = dict(semantic_context.get("camera") or {})
             camera["grid"], camera["grid_info"] = grid, info
@@ -581,8 +857,10 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
                 s, candidate["visible_objects"] = semantic.score_visible_objects(visible, semantic_context)
             else:
                 candidate["visible_objects"] = visible
-        candidate["sem_gain"] = round(s, 4)
-        candidate["utility"] = round(utility(g, s, d, bool(fr.get("reachable")), p), 4)
+        semantic_gain = s + room_gain
+        candidate["sem_gain"] = round(semantic_gain, 4)
+        candidate["lost_sem_gain"] = round(s, 4)
+        candidate["utility"] = round(utility(g, semantic_gain, d, bool(fr.get("reachable")), p), 4)
         out.append(candidate)
     out.sort(key=lambda c: c["utility"], reverse=True)
     for rank, c in enumerate(out):
@@ -590,4 +868,5 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
     return {"candidates": out, "best_id": out[0]["id"] if out else None,
             "compute_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "frontier_stamp": frontier_payload.get("stamp"),
-            "weights": {"w_geo": p["w_geo"], "w_sem": p["w_sem"]}}
+            "weights": {"w_geo": p["w_geo"], "w_sem": p["w_sem"],
+                        "room_min_target_samples": p.get("room_min_target_samples", 30)}}

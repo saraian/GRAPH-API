@@ -34,9 +34,13 @@ import numpy as np
 
 from frontier_extractor import GridInfo, cells_to_world, world_to_cell
 from grid_planner import build_costmap, plan_partial, plan_path, planner_params
+from info_gain import OBJECT_NAV_OBSERVATION_MAX_AGE_S
+from rtabmap_topology import route as rtabmap_graph_route, snapshot_from_msg
 
 STATUS_TOPIC = "/exploration/status"
 CANDIDATES_TOPIC = "/exploration/candidates"
+NAV2_RETARGET_INTERVAL_S = 8.0
+NAV2_RETARGET_STABLE_S = 3.0
 
 
 def _load_cfg():
@@ -57,9 +61,16 @@ def feed_url(cfg):
     return os.environ.get("FEED_HOST") or f"http://{svc.get('feed_host', '127.0.0.1')}:{svc.get('feed_port', 7790)}"
 
 
-def choose_candidate(candidates, blacklist, radius_m):
-    """Highest-utility candidate whose viewpoint is not within radius_m of a blacklisted point."""
-    for c in sorted(candidates or [], key=lambda c: -float(c.get("utility", 0.0))):
+def choose_candidate(candidates, blacklist, radius_m, min_utility=0.0, require_reachable=False):
+    """Prefer reachable candidates, then rank by combined geometric/semantic utility."""
+    ranked = sorted(candidates or [], key=lambda c: (
+        not bool(c.get("reachable", False)), -float(c.get("utility", 0.0))))
+    for c in ranked:
+        if require_reachable and not c.get("reachable"):
+            continue
+        if (float(c.get("utility", 0.0)) <= min_utility
+                and c.get("source") not in {"pose_graph_view", "sampled_view"}):
+            continue
         vp = c.get("viewpoint") or []
         if len(vp) < 2:
             continue
@@ -67,6 +78,37 @@ def choose_candidate(candidates, blacklist, radius_m):
             continue
         return c
     return None
+
+
+def replacement_candidate(candidates, active_xy, blacklist, radius_m, goal_tol, min_utility):
+    """Choose a materially better destination using map coordinates across rankings."""
+    best = choose_candidate(candidates, blacklist, radius_m, min_utility)
+    if (best is None or not best.get("reachable")
+            or math.dist(best["viewpoint"][:2], active_xy) <= max(radius_m, goal_tol)):
+        return None
+    nearby = [candidate for candidate in candidates if len(candidate.get("viewpoint") or []) >= 2
+              and math.dist(candidate["viewpoint"][:2], active_xy) <= goal_tol]
+    if not nearby:
+        return best
+    current = min(nearby, key=lambda candidate: math.dist(candidate["viewpoint"][:2], active_xy))
+    if bool(best.get("reachable")) != bool(current.get("reachable")):
+        return best if best.get("reachable") else None
+    utility = float(current.get("utility", 0.0))
+    return best if float(best.get("utility", 0.0)) > utility + 0.1 * abs(utility) else None
+
+
+def backtrack_viewpoint(visited, robot_xy, skipped, radius_m, goal_tol=0.3):
+    """Pick a recent pose on the actual trajectory, separated from failed recovery goals."""
+    nearby = None
+    for xy in reversed(visited):
+        distance = math.dist(robot_xy, xy)
+        if distance <= goal_tol or any(math.dist(xy, point) <= radius_m for point in skipped):
+            continue
+        if distance >= max(1.0, 2.0 * radius_m):
+            return xy
+        if nearby is None:
+            nearby = xy
+    return nearby
 
 
 def object_clearance(x, y, box):
@@ -119,6 +161,7 @@ def object_approach_goal(cost, grid, info, robot, box, radius, stand_off, exclud
 
 def _node_class():
     from nav_msgs.msg import OccupancyGrid
+    from rtabmap_msgs.msg import MapGraph
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.time import Time
@@ -132,23 +175,31 @@ def _node_class():
             task = cfg.get("task") or {}
             self.task_mode = str(task.get("mode") or "Building")
             # Named task_executor: rclpy.Node already has an `executor` property (assigning it raises).
-            self.task_executor = str(task.get("executor") or "primitive")
+            self.task_executor = str(task.get("executor") or "nav2")
             ecfg = cfg.get("exploration") or {}
             acfg = ecfg.get("auto") or {}
             self.pparams = planner_params(ecfg.get("planner") or {})
             self.fparams = dict(ecfg.get("frontier") or {})
             self.replan_period = float((ecfg.get("planner") or {}).get("replan_period_s", 1.0))
+            tcfg = ecfg.get("planner") or {}
+            self.topology_enabled = bool(tcfg.get("topology_enabled", True))
+            self.topology_topic = str(tcfg.get("topology_topic", "/rtabmap/mapGraph"))
+            self.topology_start_snap_m = float(tcfg.get("topology_start_snap_m", 1.0))
+            self.topology_goal_snap_m = float(tcfg.get("topology_goal_snap_m", 0.8))
+            self.max_duration_s = max(0.0, float(task.get("max_duration_s", 1800.0)))
             self.poll_period = 1.0 / max(0.5, float(acfg.get("poll_hz", 5.0)))
             self.max_failures = int(acfg.get("max_failures", 2))
             self.blacklist_radius = float(acfg.get("blacklist_radius_m", 0.5))
             self.goal_tol = float(acfg.get("goal_tol_m", 0.3))
             self.candidate_wait_s = float(acfg.get("candidate_wait_s", 8.0))
+            self.min_candidate_utility = float(acfg.get("min_candidate_utility", 0.0))
             self.world = (cfg.get("tf") or {}).get("world_frame", "map")
             bev = cfg.get("bev") or {}
             self.base = bev.get("base_frame", "base_link")
             self.map_topic = bev.get("map_topic", "/rtabmap/map")
             self.feed = feed_url(cfg)
             self.active = self.task_mode != "Building"
+            self.task_started = time.monotonic()
             if not self.active:
                 self.get_logger().info(f"exploration controller idle (task={self.task_mode})")
                 return
@@ -162,14 +213,18 @@ def _node_class():
             self.cost_key = None
             self.cost_info = None
             self.candidates = None            # (receive time, payload)
+            self.rtabmap_graph = None
             self.target_found_sent = False
             self.object_approach = None
             self.object_attempts = {}
             self.checked_match = None
-            self.object_standoff = float((task.get("objectnav") or {}).get("approach_distance_m", 0.6))
+            objectnav = task.get("objectnav") or {}
+            self.object_standoff = float(objectnav.get("approach_distance_m", 0.6))
+            self.observation_max_age = float(objectnav.get(
+                "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
             self.visited = []
             # Goto bookkeeping
-            self.planned_seq = None
+            self.planned_key = None
             self.last_plan = 0.0
             self.prev_seq = None
             self.goto_end = time.monotonic()
@@ -177,8 +232,16 @@ def _node_class():
             self.sent_at = None               # when that goto was sent, until the feed reports it
             self.bootstrapped = False         # the one scan-in-place used when nothing is ranked yet
             self.failures = {}                # rounded target -> count
+            self.topology_retry_targets = []  # ordered candidate targets whose grid/follower attempt failed
+            self.graph_goal_targets = set()    # graph-sweep goals: prefer graph routing over the local grid
             self.blacklist = []
             self.reached = []                 # targets of gotos that were reached (skipped like the blacklist)
+            self.nav2_idle_scan = None
+            self.nav2_backtrack_attempts = []
+            self.nav2_replacement = None
+            self.nav2_replaced_targets = []
+            self.nav2_retrace_needed = False
+            self.nav2_fallback_request = None
             self.state = {"auto": None, "phase": "idle", "target": None, "candidate_id": None,
                           "path_len_m": None, "plan_ms": None, "last_outcome": None, "message": "starting"}
             self.last_status_json = None
@@ -194,9 +257,16 @@ def _node_class():
             else:
                 self.create_subscription(OccupancyGrid, self.map_topic, self.on_map, latched)
             self.create_subscription(String, CANDIDATES_TOPIC, self.on_candidates, latched)
+            if self.topology_enabled:
+                self.create_subscription(MapGraph, self.topology_topic, self.on_rtabmap_graph, latched)
             self.create_timer(self.poll_period, self.tick)
+            self.nav2_follower = None
+            if self.task_executor == "nav2":
+                from nav2_follower import Nav2Follower
+                self.nav2_follower = Nav2Follower(self, self.world, self._http, self.goal_tol)
             self.get_logger().info(f"exploration controller active (task={self.task_mode}, executor="
-                                   f"{self.task_executor}, feed={self.feed}) planner={self.pparams}")
+                                   f"{self.task_executor}, feed={self.feed}) planner={self.pparams} "
+                                   f"rtabmap_topology={self.topology_enabled} topic={self.topology_topic}")
 
         # ---- inputs -------------------------------------------------------------------------------
         def on_map(self, msg):
@@ -207,6 +277,13 @@ def _node_class():
                 self.candidates = (time.monotonic(), json.loads(msg.data))
             except ValueError:
                 pass
+
+        def on_rtabmap_graph(self, msg):
+            try:
+                self.rtabmap_graph = snapshot_from_msg(msg)
+            except Exception as exc:
+                self.get_logger().warn(f"could not read RTAB-Map pose graph: {exc}",
+                                       throttle_duration_sec=10.0)
 
         def robot(self):
             try:
@@ -240,7 +317,44 @@ def _node_class():
                 self.cost_info, self.cost_key = gi, key
             return self.cost, self.cost_info
 
-        def plan_and_post(self, seq, target, robot, object_box=None):
+        def follow_active_goal(self, active, executor, robot, object_box=None):
+            if active.get("phase") != "travel" or active.get("retrace") or robot is None:
+                return
+            key = (active["seq"], active.get("partial_scan_count", 0))
+            if executor == "nav2" and self.nav2_follower is not None:
+                if key != self.planned_key:
+                    self.start_nav2_goal(key, active["target_ros"], robot)
+            elif executor == "primitive" and (
+                    key != self.planned_key or time.monotonic() - self.last_plan >= self.replan_period):
+                self.plan_and_post(key, active["target_ros"], robot, object_box)
+
+        def start_nav2_goal(self, key, target, robot):
+            stationary = math.dist(target[:2], robot[:2]) <= self.goal_tol
+            if not stationary and not self.nav2_follower.ready():
+                self.get_logger().warn("waiting for Nav2 /navigate_to_pose", throttle_duration_sec=5.0)
+                return
+            seq, segment = key
+            if not self.post_path({"seq": seq, "segment": segment, "stationary": stationary}):
+                return
+            self.planned_key, self.last_plan = key, time.monotonic()
+            if stationary:
+                self.nav2_follower.sync(None)
+                return
+            self.nav2_follower.navigate(key, target, robot[:2])
+            self.get_logger().info(f"goto #{seq}: Nav2 NavigateToPose ({target[0]:.2f}, {target[1]:.2f})")
+
+        def post_path(self, body):
+            try:
+                result = self._http("/goto_path", body)
+                if not result.get("success", False):
+                    raise ValueError(result.get("message") or "feed rejected path")
+            except (OSError, ValueError) as exc:
+                self.get_logger().warn(f"POST /goto_path failed: {exc}", throttle_duration_sec=10.0)
+                return False
+            return True
+
+        def plan_and_post(self, key, target, robot, object_box=None):
+            seq, segment = key
             t0 = time.perf_counter()
             if math.hypot(target[0] - robot[0], target[1] - robot[1]) <= self.goal_tol:
                 body = {"seq": seq, "points": [[robot[0], robot[1]], [target[0], target[1]]]}
@@ -252,7 +366,39 @@ def _node_class():
                 else:
                     if object_box is not None:
                         cost, _ = object_costmap(cost, info, object_box, self.pparams["robot_radius_m"])
-                    res, why = plan_path(cost, info, robot[:2], target[:2], self.pparams)
+                    target_key = (round(float(target[0]), 1), round(float(target[1]), 1))
+                    res, why = None, "no RTAB-Map graph route available"
+                    # After a grid/follower failure, retry along RTAB-Map's recorded trajectory
+                    # before asking the occupancy grid to produce the same route again.
+                    if (object_box is None and self.topology_enabled and self.rtabmap_graph
+                            and (target_key in self.topology_retry_targets
+                                 or target_key in self.graph_goal_targets)):
+                        res = rtabmap_graph_route(
+                            self.rtabmap_graph, robot[:2], target[:2],
+                            self.topology_start_snap_m, self.topology_goal_snap_m)
+                        if res is not None:
+                            self.get_logger().info(
+                                f"goto #{seq}: retry via RTAB-Map graph ({res['node_count']} nodes, "
+                                f"{res['length_m']:.2f} m)"
+                                + ("; scan at staging node" if res["partial"] else ""),
+                                throttle_duration_sec=3.0)
+                    if res is None:
+                        res, why = plan_path(cost, info, robot[:2], target[:2], self.pparams)
+                    # The occupancy grid can contain false barriers even where RTAB-Map's
+                    # sequential pose graph records that the robot previously travelled.
+                    # Use that graph as a recovery corridor when the local grid has no route.
+                    if (res is None and object_box is None and self.topology_enabled
+                            and self.rtabmap_graph):
+                        topo = rtabmap_graph_route(
+                            self.rtabmap_graph, robot[:2], target[:2],
+                            self.topology_start_snap_m, self.topology_goal_snap_m)
+                        if topo is not None:
+                            res = topo
+                            self.get_logger().info(
+                                f"goto #{seq}: RTAB-Map graph route {topo['node_count']} nodes, "
+                                f"{topo['length_m']:.2f} m, goal gap {topo['goal_gap_m']:.2f} m"
+                                + (" (staging scan)" if topo["partial"] else ""),
+                                throttle_duration_sec=3.0)
                     # *****
                     # Date: 2026-11-23
                     # Editor: WangZX
@@ -271,14 +417,14 @@ def _node_class():
                     if res is None:
                         body, length = {"seq": seq, "error": why}, None
                     else:
-                        body, length = {"seq": seq, "points": res["points"]}, res["length_m"]
+                        body = {"seq": seq, "points": res["points"],
+                                "partial": bool(res.get("partial", False))}
+                        length = res["length_m"]
             ms = (time.perf_counter() - t0) * 1000.0
-            try:
-                self._http("/goto_path", body)
-            except Exception as exc:
-                self.get_logger().warn(f"POST /goto_path failed: {exc}", throttle_duration_sec=10.0)
+            body["segment"] = segment
+            if not self.post_path(body):
                 return
-            self.planned_seq, self.last_plan = seq, time.monotonic()
+            self.planned_key, self.last_plan = key, time.monotonic()
             self.state.update(path_len_m=length, plan_ms=round(ms, 1))
             if body.get("error"):
                 self.get_logger().warn(f"goto #{seq}: no grid path ({body['error']})")
@@ -308,6 +454,8 @@ def _node_class():
                 return
             auto = bool(st.get("auto_mode"))
             active = st.get("active")
+            if self.nav2_follower is not None:
+                self.nav2_follower.sync(None if active and active.get("retrace") else active)
             self.state["auto"] = auto
             if self.target_found_sent:
                 return
@@ -316,7 +464,8 @@ def _node_class():
                     if self.object_approach is not None:
                         self.goto_end = time.monotonic()
                     self.object_approach = None
-                elif self.object_step(robot, active, st):
+                elif (not self.nav2_retrace_needed and not (active and active.get("retrace"))
+                      and self.object_step(robot, active, st)):
                     return
             seq = active.get("seq") if active else None
             # A goto ended (or was replaced): remember when, and count failures of this node's own gotos.
@@ -328,23 +477,42 @@ def _node_class():
                                               if outcome else None)
                 # A reached target is skipped from now on: a stale ranking (or a frontier that stays after the
                 # scan) must not send the robot back to a place it has already scanned from.
-                if outcome == "reached" and last.get("target_ros"):
+                if outcome == "reached" and last.get("seq") == self.prev_seq and last.get("target_ros"):
                     self.reached.append(list(last["target_ros"][:2]))
+                    if self.sent_at is None and self.state.get("candidate_id") is not None:
+                        self.nav2_backtrack_attempts.clear()
+                        self.nav2_idle_scan = None
+                    key = (round(float(last["target_ros"][0]), 1),
+                           round(float(last["target_ros"][1]), 1))
+                    self.graph_goal_targets.discard(key)
+                    if key in self.topology_retry_targets:
+                        self.topology_retry_targets.remove(key)
                 # Only a goto that ended counts; one replaced by a newer goto (a manual click) did not fail.
-                if self.auto_target is not None and seq is None and outcome and outcome != "reached":
+                if (self.sent_at is None and self.auto_target is not None and seq is None
+                        and last.get("seq") == self.prev_seq and outcome and outcome != "reached"):
+                    if last.get("blocked_motion"):
+                        self.nav2_retrace_needed = True
                     key = (round(self.auto_target[0], 1), round(self.auto_target[1], 1))
                     self.failures[key] = self.failures.get(key, 0) + 1
-                    if self.failures[key] >= self.max_failures:
+                    if key in self.topology_retry_targets:
+                        self.topology_retry_targets.remove(key)
+                    self.topology_retry_targets.append(key)
+                    if last.get("blocked_motion") or self.failures[key] >= self.max_failures:
                         self.blacklist.append(list(self.auto_target))
+                        self.topology_retry_targets.remove(key)
+                        reason = "after blocked Habitat motion" if last.get("blocked_motion") else (
+                            f"after {self.failures[key]} failures")
                         self.get_logger().warn(f"candidate at ({self.auto_target[0]:.2f}, "
-                                               f"{self.auto_target[1]:.2f}) blacklisted after "
-                                               f"{self.failures[key]} failures")
-                self.auto_target = None
+                                               f"{self.auto_target[1]:.2f}) blacklisted {reason}")
+                if self.sent_at is None:
+                    self.auto_target = None
+                    self.nav2_replaced_targets.clear()
             self.prev_seq = seq
             # A goto this node sent but the feed never started (refused: off navmesh, off storey): count it as
             # ended once the feed has had time to report it.
             if self.sent_at is not None:
-                if seq is not None:
+                if seq is not None and self.auto_target is not None and math.dist(
+                        active["target_ros"][:2], self.auto_target) < 0.002:
                     self.sent_at = None
                 elif time.monotonic() - self.sent_at > 3.0:
                     self.sent_at = None
@@ -352,93 +520,156 @@ def _node_class():
                     last = st.get("last") or {}
                     self.state["last_outcome"] = f"{last.get('outcome', 'refused')}: {last.get('detail', '')}"
                     if self.auto_target is not None:
-                        self.blacklist.append(list(self.auto_target))
-                        self.get_logger().warn(f"auto goto to ({self.auto_target[0]:.2f}, "
-                                               f"{self.auto_target[1]:.2f}) was not started by the feed; "
-                                               "blacklisted")
+                        key = (round(self.auto_target[0], 1), round(self.auto_target[1], 1))
+                        if key not in self.topology_retry_targets:
+                            self.topology_retry_targets.append(key)
+                            self.get_logger().warn(f"auto goto to ({self.auto_target[0]:.2f}, "
+                                                   f"{self.auto_target[1]:.2f}) refused; retrying")
+                        else:
+                            self.blacklist.append(list(self.auto_target))
+                            self.topology_retry_targets.remove(key)
+                            self.get_logger().warn(f"auto goto to ({self.auto_target[0]:.2f}, "
+                                                   f"{self.auto_target[1]:.2f}) refused again; blacklisted")
                     self.auto_target = None
 
             if active:
                 target = active.get("target_ros") or [0.0, 0.0, 0.0]
                 self.state.update(phase=active.get("phase"), target=[round(target[0], 2), round(target[1], 2)])
                 executor = st.get("executor") or self.task_executor
-                if (active.get("phase") == "travel" and executor == "primitive" and robot is not None
-                        and (seq != self.planned_seq or time.monotonic() - self.last_plan >= self.replan_period)):
-                    self.plan_and_post(seq, target, robot)
+                if auto and executor == "nav2" and self.retarget_frontier(robot, active):
+                    return
+                self.follow_active_goal(active, executor, robot)
                 self.state["message"] = ("AUTO" if auto else "MANUAL") + f" goto #{seq} {active.get('phase')}"
                 return
 
             self.state.update(phase="idle", target=None, path_len_m=None)
             if not auto:
+                self.nav2_fallback_request = None
                 self.state.update(candidate_id=None, message="MANUAL: waiting for a BEV click or AUTO")
                 return
             self.auto_step(robot)
 
+        def retarget_frontier(self, robot, active):
+            now = time.monotonic()
+            if (robot is None or active.get("phase") != "travel" or self.sent_at is not None
+                    or self.auto_target is None or self.state.get("candidate_id") is None
+                    or self.planned_key is None or self.planned_key[0] != active["seq"]
+                    or not self.candidates or self.candidates[0] <= self.last_plan):
+                return False
+            target = active["target_ros"][:2]
+            if (math.dist(target, self.auto_target) >= 0.002
+                    or math.dist(robot[:2], target) <= max(self.blacklist_radius, self.goal_tol)):
+                self.nav2_replacement = None
+                return False
+            received = self.candidates[0]
+            candidates = self.candidates[1].get("candidates") or []
+            skipped = self.blacklist + self.reached + self.nav2_replaced_targets
+            best = replacement_candidate(candidates, target, skipped,
+                                         self.blacklist_radius, self.goal_tol, self.min_candidate_utility)
+            if best is None:
+                self.nav2_replacement = None
+                return False
+            proposal = self.nav2_replacement
+            if proposal is None or math.dist(best["viewpoint"][:2], proposal[0]) > self.goal_tol:
+                self.nav2_replacement = (tuple(best["viewpoint"][:2]), received)
+                return False
+            if (now - self.last_plan >= NAV2_RETARGET_INTERVAL_S
+                    and received - proposal[1] >= NAV2_RETARGET_STABLE_S
+                    and self.send_goto(robot, best["viewpoint"], best["id"])):
+                self.nav2_replaced_targets.append(tuple(target))
+                self.nav2_follower.sync(None)
+                self.get_logger().info(f"goto #{active['seq']}: updating goal to frontier {best['id']}")
+                return True
+            return False
+
         def object_step(self, robot, active, status):
             approach = self.object_approach
+            received, payload = self.candidates or (None, {})
+            objects = payload.get("matching_objects") or []
             if approach is None:
-                if not self.candidates or robot is None or self.map is None:
-                    return False
-                received, payload = self.candidates
-                found = payload.get("found_object") if payload.get("target_found") else None
-                if not found or not found.get("bbox") or self.checked_match == received:
-                    return False
-                stamp = payload.get("frontier_stamp") or payload.get("stamp", 0)
-                if time.time() - stamp > max(3.0, self.candidate_wait_s):
+                if not objects or robot is None or self.map is None or self.checked_match == received:
                     return False
                 cost, info = self.costmap()
                 if cost is None:
                     return False
-                box = found["bbox"]
                 grid = np.asarray(self.map.data).reshape(cost.shape)
-                failed = self.object_attempts.setdefault(found["object_id"], [])
-                goal = object_approach_goal(cost, grid, info, robot, box, self.pparams["robot_radius_m"],
-                                            self.object_standoff, failed, self.goal_tol, self.fparams)
                 self.checked_match = received
-                if goal is None:
-                    return False
-                if not self.send_goto(robot, goal, None):
-                    return False
-                approach = {"goal": goal, "object": found, "sent": time.monotonic(), "seq": None}
-                self.object_approach = approach
-                # This goto supersedes the frontier goto and owns its own acknowledgement and retries.
-                self.auto_target = self.sent_at = self.prev_seq = None
-                self.state.update(phase="approach", message=f"ObjectNav: approaching {found['label']}")
-                return True
+                for found in objects:
+                    failed = self.object_attempts.setdefault(found["object_id"], [])
+                    goal = object_approach_goal(cost, grid, info, robot, found["bbox"],
+                                                self.pparams["robot_radius_m"], self.object_standoff,
+                                                failed, self.goal_tol, self.fparams)
+                    if goal is None:
+                        continue
+                    started_at = self.get_clock().now().nanoseconds * 1e-9
+                    if not self.send_goto(robot, goal, None):
+                        return False
+                    self.object_approach = {"goal": goal, "object": found, "sent": time.monotonic(),
+                                            "started_at": started_at, "seq": None,
+                                            "confirmation_deadline": None}
+                    self.auto_target = self.sent_at = self.prev_seq = None
+                    self.state.update(phase="approach", message=f"ObjectNav: approaching {found['label']}")
+                    self.get_logger().info(self.state["message"])
+                    return True
+                return False
 
             goal, found = approach["goal"], approach["object"]
-            xy = (active or {}).get("target_ros") or []
-            matches = len(xy) >= 2 and math.dist(xy[:2], goal) < 0.002
+            active = active or {}
+            xy = active.get("target_ros") or []
+            matches = (len(xy) >= 2 and math.dist(xy[:2], goal) < 0.002
+                       and approach["seq"] in (None, active["seq"]))
             if matches:
                 approach["seq"] = active["seq"]
-            if robot is not None and approach["seq"] is not None and self.map is not None:
-                box = found["bbox"]
-                cost, info = self.costmap()
-                tolerance = self.goal_tol
-                if (cost is not None and math.dist(robot[:2], goal) <= tolerance
-                        and self.pparams["robot_radius_m"] <= object_clearance(*robot[:2], box)
-                        <= self.object_standoff + tolerance
-                        and clear_to_object(np.asarray(self.map.data).reshape(cost.shape), info,
-                                            robot[:2], box, self.fparams.get("occ_thresh", 65))):
-                    result = self._http("/action?act=task_done")
-                    if result.get("success"):
-                        self.target_found_sent = True
-                        self.state.update(phase="target_found", target=None, candidate_id=None,
-                                          message=f"ObjectNav: reached {found['label']}")
-                    return True
+            last = status.get("last") or {}
+            reached = (not active and approach["seq"] is not None
+                       and last.get("seq") == approach["seq"] and last.get("outcome") == "reached")
+            if reached and approach["confirmation_deadline"] is None:
+                approach["confirmation_deadline"] = time.monotonic() + self.observation_max_age
+            awaiting_confirmation = reached and time.monotonic() < approach["confirmation_deadline"]
+            if matches or awaiting_confirmation:
+                now = self.get_clock().now().nanoseconds * 1e-9
+                # Perception may report a frame well after capture. Evidence from this
+                # approach stays valid while it is active and the current pose is safe.
+                for obj in objects:
+                    stamp = obj.get("observation_stamp")
+                    if (obj["object_id"] == found["object_id"]
+                            and isinstance(stamp, (int, float))
+                            and 0.0 < stamp <= now and stamp >= approach["started_at"]
+                            and self.at_observed_object(robot, obj["bbox"])):
+                        result = self._http("/action?act=task_done")
+                        if result.get("success"):
+                            self.target_found_sent = True
+                            self.state.update(phase="target_found", target=None, candidate_id=None,
+                                              message=f"ObjectNav: reached {obj['label']}")
+                            self.get_logger().info(self.state["message"])
+                        return True
+            if awaiting_confirmation or (matches and active.get("arrival_stamp") is not None):
+                self.state.update(phase="confirming_target",
+                                  message=f"ObjectNav: looking for {found['label']} at the goal")
+                return True
             if matches:
-                seq = active["seq"]
-                if (active.get("phase") == "travel" and robot is not None
-                        and (status.get("executor") or self.task_executor) == "primitive"
-                        and (seq != self.planned_seq or time.monotonic() - self.last_plan >= self.replan_period)):
-                    self.plan_and_post(seq, goal, robot, found["bbox"])
+                self.follow_active_goal(active, status.get("executor") or self.task_executor,
+                                        robot, found["bbox"])
                 return True
             if approach["seq"] is None and time.monotonic() - approach["sent"] < 3.0:
                 return True
             self.object_attempts[found["object_id"]].append(goal)
+            if approach["seq"] == last.get("seq") and last.get("blocked_motion"):
+                self.nav2_retrace_needed = True
             self.object_approach = None
             self.goto_end = time.monotonic()
             return False
+
+        def at_observed_object(self, robot, box):
+            if robot is None or self.map is None:
+                return False
+            clearance = object_clearance(*robot[:2], box)
+            if not self.pparams["robot_radius_m"] <= clearance <= self.object_standoff + self.goal_tol:
+                return False
+            cost, info = self.costmap()
+            return cost is not None and clear_to_object(
+                np.asarray(self.map.data).reshape(cost.shape), info,
+                robot[:2], box, self.fparams.get("occ_thresh", 65))
 
         def auto_step(self, robot):
             if robot is None:
@@ -460,21 +691,106 @@ def _node_class():
             since_end = time.monotonic() - self.goto_end
             got = self.candidates
             fresh = got is not None and got[0] > self.goto_end
+            if self.nav2_retrace_needed:
+                self.nav2_retrace_needed = False
+                if self.try_local_retrace(robot):
+                    return
             if not fresh and since_end < self.candidate_wait_s:
                 self.state["message"] = "AUTO: waiting for the candidate ranking after the scan"
                 return
-            cands = (got[1].get("candidates") if got else None) or []
-            pick = choose_candidate(cands, self.blacklist + self.reached, self.blacklist_radius)
+            ranking = got[1] if got else {}
+            cands = ranking.get("candidates") or []
+            nav2 = self.task_executor == "nav2"
+            # Retry the most recently failed frontier via RTAB-Map's recorded trajectory
+            # before the information-gain ranking sends us to another candidate.
+            pick = None
+            retries = self.topology_retry_targets if not nav2 else ()
+            for key in reversed(retries):
+                pick = next((c for c in cands
+                             if len(c.get("viewpoint") or []) >= 2
+                             and (round(float(c["viewpoint"][0]), 1),
+                                  round(float(c["viewpoint"][1]), 1)) == key
+                             and float(c.get("utility", 0.0)) > self.min_candidate_utility), None)
+                if pick is not None:
+                    break
             if pick is None:
-                self.state.update(candidate_id=None,
-                                  message="AUTO: exploration complete (no reachable candidate left)")
+                pick = choose_candidate(cands, self.blacklist + self.reached, self.blacklist_radius,
+                                        self.min_candidate_utility, require_reachable=nav2)
+            if pick is None:
+                remaining_gain = any(float(c.get("utility", 0.0)) > self.min_candidate_utility
+                                     for c in cands)
+                elapsed = time.monotonic() - self.task_started
+                time_left = self.max_duration_s <= 0.0 or elapsed < self.max_duration_s
+                if time_left:
+                    if nav2:
+                        now = time.monotonic()
+                        if self.nav2_fallback_request is None:
+                            self.nav2_fallback_request = now
+                        if (ranking.get("viewpoint_request") != self.nav2_fallback_request
+                                and now - self.nav2_fallback_request < self.candidate_wait_s):
+                            self.state.update(phase="waiting_viewpoints",
+                                              message="AUTO: scoring new viewpoints in reachable free space")
+                            return
+                        self.recover_nav2(robot)
+                        return
+                    # Pose-graph viewpoints are published by info_gain_node and pass through
+                    # the same geometric + semantic scoring as frontier candidates. If none
+                    # remain selectable, rescan here and wait for refreshed observations.
+                    if self.send_goto(robot, robot, None):
+                        self.state.update(message="AUTO: no selectable viewpoint; scanning here")
+                        self.get_logger().info(
+                            "no selectable gain viewpoint before task deadline; requesting an in-place scan",
+                            throttle_duration_sec=30.0)
+                    return
+                reason = ("gain candidates remain" if remaining_gain
+                          else "no frontier candidates remain")
+                self.state.update(phase="idle", candidate_id=None,
+                                  message=f"AUTO: task time budget expired; {reason}; waiting for feed timeout")
                 return
             vp = pick["viewpoint"]
+            if pick.get("source") == "pose_graph_view":
+                self.graph_goal_targets.add((round(float(vp[0]), 1), round(float(vp[1]), 1)))
             self.send_goto(robot, vp, pick.get("id"))
 
-        def send_goto(self, robot, xy, cid):
-            q = urllib.parse.urlencode({"act": "goto", "x": f"{xy[0]:.3f}", "y": f"{xy[1]:.3f}",
-                                        "z": f"{robot[2]:.3f}"})
+        def try_local_retrace(self, robot):
+            if len(self.nav2_backtrack_attempts) >= 3:
+                return False
+            retrace = next((xy for xy in reversed(self.visited)
+                            if 0.25 <= math.dist(xy, robot[:2]) <= 0.50
+                            and all(math.dist(xy, past) > 0.2 for past in self.nav2_backtrack_attempts)), None)
+            if retrace is None or not self.send_goto(robot, retrace, None, retrace=True):
+                return False
+            self.nav2_backtrack_attempts.append(tuple(retrace))
+            self.state["message"] = "AUTO: retracing to a nearby visited pose in Habitat"
+            return True
+
+        def try_backtrack_nav2(self, robot):
+            if len(self.nav2_backtrack_attempts) >= 3:
+                return False
+            retreat = backtrack_viewpoint(self.visited, robot[:2],
+                                          self.blacklist + self.nav2_backtrack_attempts,
+                                          self.blacklist_radius, self.goal_tol)
+            if retreat is None or not self.send_goto(robot, retreat, None):
+                return False
+            self.nav2_backtrack_attempts.append(tuple(retreat))
+            self.state.update(message="AUTO: backtracking to a visited pose")
+            return True
+
+        def recover_nav2(self, robot):
+            if self.try_backtrack_nav2(robot):
+                return
+            if self.nav2_idle_scan is None or math.dist(robot[:2], self.nav2_idle_scan) > self.goal_tol:
+                if self.send_goto(robot, robot, None):
+                    self.nav2_idle_scan = tuple(robot[:2])
+                    return
+            self.state.update(phase="blocked", candidate_id=None,
+                              message="AUTO: no selectable frontiers after recovery; waiting for new candidates")
+
+        def send_goto(self, robot, xy, cid, retrace=False):
+            params = {"act": "goto", "x": f"{xy[0]:.3f}", "y": f"{xy[1]:.3f}", "z": f"{robot[2]:.3f}"}
+            if retrace:
+                params["retrace"] = 1
+            q = urllib.parse.urlencode(params)
             try:
                 result = self._http("/action?" + q)
                 if not result.get("success", True):
@@ -483,12 +799,19 @@ def _node_class():
                 self.get_logger().warn(f"auto goto failed to send: {exc}", throttle_duration_sec=10.0)
                 return
             self.auto_target = [float(xy[0]), float(xy[1])]
+            self.nav2_replacement = None
+            self.nav2_fallback_request = None
             # Wait for the feed to report the new goto (or to refuse it) before sending another.
             self.sent_at = time.monotonic()
             self.goto_end = time.monotonic() + 1e6
             self.state.update(candidate_id=cid, target=[round(xy[0], 2), round(xy[1], 2)],
                               message=f"AUTO: goto {'F%s' % cid if cid is not None else 'here'}")
-            self.get_logger().info(f"auto goto -> {'F%s' % cid if cid is not None else 'scan in place'} "
+            description = f"F{cid}" if cid is not None else "recovery waypoint"
+            if retrace:
+                description = "local retrace"
+            elif cid is None and math.dist(robot[:2], xy[:2]) <= self.goal_tol:
+                description = "scan in place"
+            self.get_logger().info(f"auto goto -> {description} "
                                    f"({xy[0]:.2f}, {xy[1]:.2f})")
             return True
 
@@ -503,6 +826,8 @@ def _node_class():
             # *****
             out["skipped"] = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in self.blacklist + self.reached]
             out["skip_radius_m"] = self.blacklist_radius
+            if self.nav2_fallback_request is not None:
+                out["viewpoint_request"] = self.nav2_fallback_request
             text = json.dumps(out)
             self.pub_status.publish(String(data=text))
 

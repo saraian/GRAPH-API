@@ -24,6 +24,29 @@ def _wrap(a):
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def progress_timed_out(state, pose_xy, now, radius_m, allowance_s):
+    """Measure net displacement from the last progress pose across replans."""
+    anchor = state.get("progress_anchor")
+    if anchor is None or math.dist(anchor, pose_xy) >= radius_m:
+        state["progress_anchor"] = tuple(pose_xy)
+        state["progress_at"] = now
+    return now - state["progress_at"] >= allowance_s
+
+
+def blocked_motion_contact(start_xy, wanted_xy, actual_xy, robot_radius):
+    """Estimate a contact just beyond the footprint when a step is mostly clipped."""
+    dx, dy = (wanted_xy[i] - start_xy[i] for i in range(2))
+    distance = math.hypot(dx, dy)
+    if distance < 0.015:
+        return None
+    ux, uy = dx / distance, dy / distance
+    forward = (actual_xy[0] - start_xy[0]) * ux + (actual_xy[1] - start_xy[1]) * uy
+    if forward > 0.25 * distance:
+        return None
+    offset = robot_radius + 0.075
+    return actual_xy[0] + offset * ux, actual_xy[1] + offset * uy
+
+
 def follow_step(pose_xy, yaw, path, params=None):
     """Return (action, remaining_path).
 

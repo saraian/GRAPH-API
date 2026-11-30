@@ -330,13 +330,17 @@ task:
   # *****
   # Date: 2026-11-22
   # Editor: WangZX
-  # Remark: Default executor is now primitive (grid planner on the rtabmap map + forward/turn primitives).
+  # Remark: Nav2 plans and drives from the RTAB-Map grid by default.
   #         It applies to Exploration / ObjectNav only; Building is unaffected.
   # *****
-  executor: primitive     # primitive = goto planned on the rtabmap grid (exploration_controller_node); navmesh = ground-truth navmesh follower
+  executor: nav2          # nav2 plans from RTAB-Map; primitive uses our grid planner; navmesh uses Habitat ground truth
   max_duration_s: 1800    # timeout fallback for task modes (s); /action?act=task_done ends a task earlier
   objectnav:
     target: ''            # ObjectNav target category (overridden by --target)
+    semantic_weight: 5.0 # weight for target similarity and the room prior in ObjectNav
+    found_threshold: 0.80 # minimum overall score and minimum similarity for each requested attribute
+    found_label_threshold: 0.75 # minimum category match to prevent color/material alone completing ObjectNav
+    observation_max_age_s: 20.0 # freshness in the inspector and wait for delayed detections after arrival
 # *****
 # Date: 2026-11-19
 # Editor: WangZX
@@ -369,13 +373,14 @@ exploration:
   # *****
   # Date: 2026-11-22
   # Editor: WangZX
-  # Remark: CRMI geometric information gain (info_gain_node.py). Compute and display only; semantic weight 0.
+  # Remark: CRMI geometric gain plus optional ObjectNav LOST similarity (info_gain_node.py).
   # *****
   info_gain:
     enabled: true
     min_period_s: 2.0           # at most one evaluation per this many seconds
     w_geo: 1.0
-    w_sem: 0.0                  # semantic gain reserved, disabled
+    w_sem: 0.0                  # off by default; ObjectNav uses task.objectnav.semantic_weight
+    room_min_target_samples: 30 # below this SUN RGB-D support, the room prior is neutral
     distance_decay_per_m: 0.25  # utility *= exp(-decay * distance)
     unreachable_factor: 0.5     # utility *= factor for a frontier not yet reachable
     auto_goto: false            # reserved, not implemented
@@ -418,15 +423,22 @@ exploration:
     snap_radius_m: 1.5          # start / goal snapping to the nearest traversable cell
     simplify_tol_m: 0.10        # Douglas-Peucker tolerance of the published path
     replan_period_s: 1.0        # re-plan the travelling goto at most this often
+    topology_enabled: true      # use RTAB-Map's pose graph as recovery routing after local-grid failure
+    topology_topic: /rtabmap/mapGraph
+    topology_start_snap_m: 1.0  # robot pose must be this close to a recorded graph node
+    topology_goal_snap_m: 0.8   # farther frontier goals stop at a graph staging node and scan
   auto:
     start_enabled: true         # the run starts in auto mode; a manual command in the GUI switches to manual
     poll_hz: 5.0                # controller loop rate (feed status polling)
     candidate_wait_s: 8.0       # after a goto, wait at most this long for a fresh candidate ranking
+    min_candidate_utility: 0.0   # continue while a frontier has positive weighted geometric + semantic gain
     max_failures: 2             # a candidate failing this many times is blacklisted
     blacklist_radius_m: 0.5     # candidates this close to a blacklisted point are skipped
     lookahead_m: 0.4            # path follower pursuit distance
     goal_tol_m: 0.3             # path follower arrival distance
     stuck_frames: 5             # forward steps without motion before the goto counts as blocked
+    progress_radius_m: 0.2     # primitive displacement required to count progress across replans
+    progress_timeout_s: 12.0   # primitive travel budget without progress, excluding waypoint scans
     path_wait_s: 5.0            # a goto with no planned path after this long is unreachable
   # *****
   # Date: 2026-11-23

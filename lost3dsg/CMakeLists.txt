@@ -14,6 +14,7 @@ find_package(rclpy REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(rtabmap_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
@@ -99,6 +100,8 @@ install(PROGRAMS
   # *****
   src/perception_module/grid_planner.py
   src/perception_module/path_follower.py
+  src/perception_module/nav2_follower.py
+  src/perception_module/rtabmap_topology.py
   src/perception_module/exploration_controller_node.py
   # *****
   # Date: 2026-11-23

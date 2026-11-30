@@ -9,6 +9,7 @@ output/
 *.db3
 *.rviz
 *.yaml
+!launch/nav2_habitat.yaml
 # the runtime config and the test config are part of the package
 !src/perception_module/config.yaml
 !test/smoke_config.yaml

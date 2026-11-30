@@ -69,7 +69,7 @@ import hm3d_ground_truth_manifest as _gt_manifest  # noqa: E402
 # Remark: Executor "primitive": pure-pursuit path follower (ROS-free). The habitat quaternion helper is imported
 #         where it is used, so test_ctrl_server's habitat_sim stub keeps working.
 # *****
-from path_follower import follow_step  # noqa: E402
+from path_follower import blocked_motion_contact, follow_step, progress_timed_out  # noqa: E402
 # FullTurnDetector (scan_hook.py) counted a full turn for the SAMPLING tour, which turned in
 # 10-degree steps and had no idea when a circle closed. A schedule states its scan angle per
 # stop, so ScheduledTour fires the same hook from its own scan counter at :1597 and the
@@ -652,6 +652,8 @@ class Ctrl:
         #         read by the sim thread for executor "primitive".
         # *****
         self.goto_path = None
+        self.nav2_velocity = None
+        self.nav2_result = None
 
 
 CTRL = Ctrl()
@@ -693,15 +695,53 @@ class CtrlHandler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 if not isinstance(body, dict) or not isinstance(body.get("seq"), int):
                     raise ValueError("goto_path needs an integer seq")
+                segment = body.get("segment", 0)
+                if type(segment) is not int or segment < 0:
+                    raise ValueError("invalid path segment")
                 pts = body.get("points") or []
                 if not isinstance(pts, list) or not all(
                         isinstance(q, (list, tuple)) and len(q) >= 2 for q in pts):
                     raise ValueError("points must be a list of [x, y]")
-                CTRL.goto_path = {"seq": body["seq"], "error": str(body.get("error") or ""),
+                CTRL.goto_path = {"seq": body["seq"], "segment": segment, "error": str(body.get("error") or ""),
+                                  # Keep the planner's partial-route marker. Without it the feed treats a
+                                  # reachable staging waypoint as the final goal and reports unreachable
+                                  # whenever the actual frontier is still beyond that waypoint.
+                                  "partial": bool(body.get("partial", False)),
+                                  "stationary": bool(body.get("stationary", False)),
                                   "points": [[float(q[0]), float(q[1])] for q in pts],
                                   "received": time.monotonic()}
                 self._json({"success": True, "seq": body["seq"], "points": len(pts)})
             except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._json({"success": False, "message": str(exc)}, code=400)
+            return
+        if url.path == "/nav2_motion":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096:
+                    raise ValueError("invalid Nav2 message size")
+                body = json.loads(self.rfile.read(length))
+                snapshot = CTRL.revisit or {}
+                active = snapshot.get("active") or {}
+                key = (active.get("seq"), active.get("partial_scan_count", 0))
+                if (snapshot.get("executor") != "nav2"
+                        or active.get("phase") != "travel"
+                        or (body["seq"], body["segment"]) != key):
+                    self._json({"success": False, "message": "inactive Nav2 segment"}, code=409)
+                    return
+                now = time.monotonic()
+                if "result" in body:
+                    result = body["result"]
+                    if result not in ("reached", "failed"):
+                        raise ValueError("invalid Nav2 result")
+                    CTRL.nav2_result = (key, result, str(body.get("error") or ""))
+                else:
+                    linear, angular = float(body["linear"]), float(body["angular"])
+                    if not all(map(math.isfinite, (linear, angular))):
+                        raise ValueError("invalid Nav2 velocity")
+                    CTRL.nav2_velocity = (key, now, max(-0.35, min(linear, 0.35)),
+                                          max(-1.5, min(angular, 1.5)))
+                self._json({"success": True})
+            except (KeyError, TypeError, ValueError) as exc:
                 self._json({"success": False, "message": str(exc)}, code=400)
             return
         if url.path != "/object_command":
@@ -767,6 +807,8 @@ class CtrlHandler(BaseHTTPRequestHandler):
             # `resume` stays a string: it is a flag, and float("0") would make "false" raise.
             if q.get("resume") is not None:
                 params["resume"] = q["resume"]
+            if q.get("retrace") == "1":
+                params["retrace"] = True
             CTRL.actions.append((act, params))
             self._json({"success": True, "queued": act})
         elif path == "/set_config":
@@ -1238,7 +1280,7 @@ REVISIT_MAX_FRAMES = int(os.environ.get("FEED_REVISIT_MAX_FRAMES",
 # *****
 task_cfg = CFG.get("task", {}) if isinstance(CFG, dict) else {}
 TASK_MODE = str(task_cfg.get("mode") or "Building")
-TASK_EXECUTOR = str(task_cfg.get("executor") or "navmesh")
+TASK_EXECUTOR = str(task_cfg.get("executor") or "nav2")
 TASK_MAX_DURATION_S = float(task_cfg.get("max_duration_s") or 0.0)
 TASK_TARGET = str((task_cfg.get("objectnav") or {}).get("target") or "")
 UNKNOWN_SCENE_TASK = TASK_MODE != "Building"
@@ -1250,9 +1292,12 @@ UNKNOWN_SCENE_TASK = TASK_MODE != "Building"
 #         motion count as blocked, and the path follower parameters.
 # *****
 _auto_cfg = ((CFG.get("exploration") or {}).get("auto") or {}) if isinstance(CFG, dict) else {}
+_frontier_cfg = ((CFG.get("exploration") or {}).get("frontier") or {}) if isinstance(CFG, dict) else {}
 TASK_AUTO_START = bool(_auto_cfg.get("start_enabled", True))
 TASK_PATH_WAIT_S = float(_auto_cfg.get("path_wait_s", 5.0))
 TASK_STUCK_FRAMES = int(_auto_cfg.get("stuck_frames", 5))
+TASK_PROGRESS_RADIUS_M = float(_auto_cfg.get("progress_radius_m", 0.2))
+TASK_PROGRESS_TIMEOUT_S = float(_auto_cfg.get("progress_timeout_s", 12.0))
 TASK_FOLLOW_PARAMS = {"lookahead_m": float(_auto_cfg.get("lookahead_m", 0.4)),
                       "goal_tol_m": float(_auto_cfg.get("goal_tol_m", 0.3)),
                       "turn_step_deg": TURN_STEP_DEG}
@@ -2040,7 +2085,7 @@ class RevisitState:
     #         planned for an earlier goto is never applied to a later one.
     # *****
     def __init__(self, target_hab, target_ros, scan_frames, resume, saved_tour_i=None,
-                 snap_distance_m=0.0, seq=0):
+                 snap_distance_m=0.0, seq=0, partial_scan_count=0):
         self.target_hab = np.asarray(target_hab, dtype=np.float64)
         self.target_ros = tuple(float(v) for v in target_ros)
         self.scan_frames = int(scan_frames)
@@ -2048,6 +2093,10 @@ class RevisitState:
         self.saved_tour_i = saved_tour_i
         self.snap_distance_m = float(snap_distance_m)
         self.seq = int(seq)
+        self.partial_scan_count = int(partial_scan_count)
+        self.partial_resume = False
+        self.retrace = False
+        self.arrival_stamp = None
         self.phase = self.TRAVEL
         self.frames_travelled = 0
         self.scan_left = int(scan_frames)
@@ -2055,6 +2104,9 @@ class RevisitState:
     def status(self):
         return {"phase": self.phase, "target_ros": list(self.target_ros),
                 "frames_travelled": self.frames_travelled, "scan_left": self.scan_left,
+                "partial_scan_count": self.partial_scan_count,
+                "retrace": self.retrace,
+                "arrival_stamp": self.arrival_stamp,
                 "resume": self.resume, "snap_distance_m": round(self.snap_distance_m, 3),
                 "seq": self.seq}
 
@@ -2109,9 +2161,18 @@ class TaskExecutor:
         # *****
         self.goto_seq = 0
         self.path_ros = []
+        self.path_partial = False
         self.path_seen_at = None
         self.path_wait_since = None
         self.stuck = 0
+        self.nav2_step_at = None
+        if executor == "nav2":
+            self.nav2_twist = (0.0, 0.0)
+            self.nav2_contact = None
+            self.nav2_robot_radius = float(_frontier_cfg.get("robot_radius_m", 0.2))
+            self.nav2_control = habitat_sim.physics.VelocityControl()
+            self.nav2_control.controlling_lin_vel = self.nav2_control.lin_vel_is_local = True
+            self.nav2_control.controlling_ang_vel = self.nav2_control.ang_vel_is_local = True
         print(f"[feed] TASK {TASK_MODE}: no schedule, executor {executor}"
               f"{', target ' + repr(TASK_TARGET) if TASK_TARGET else ''}; waiting for /action commands",
               flush=True)
@@ -2137,17 +2198,19 @@ class TaskExecutor:
         # Remark: Executor "primitive" is implemented: the path comes from exploration_controller_node (grid
         #         planner on the rtabmap map) through POST /goto_path, and path_follower drives the agent.
         # *****
-        if self.executor not in ("navmesh", "primitive"):
+        if self.executor not in ("navmesh", "primitive", "nav2"):
             return self._refuse(target_ros, f"task.executor={self.executor} is not a known executor "
-                                            "(navmesh | primitive)")
+                                            "(navmesh | primitive | nav2)")
         self.revisits_requested += 1
         self.leg = {"frames": 0}
         self.scan_left = 0
         self.goto_seq += 1
         self.path_ros = []
+        self.path_partial = False
         self.path_seen_at = None
         self.path_wait_since = time.monotonic()
         self.stuck = 0
+        self.nav2_step_at = None
         self.revisit = RevisitState(target_hab, target_ros, scan_frames, resume, None, snap_distance_m,
                                     self.goto_seq)
         print(f"[feed] TASK goto #{self.goto_seq} ({target_ros[0]:.2f}, {target_ros[1]:.2f}, "
@@ -2166,12 +2229,14 @@ class TaskExecutor:
         if state["frames"] >= REVISIT_MAX_FRAMES:
             return "timeout"
         msg = CTRL.goto_path
-        if msg is not None and msg.get("seq") == r.seq and msg.get("received") != self.path_seen_at:
+        if (msg is not None and (msg["seq"], msg["segment"]) == (r.seq, r.partial_scan_count)
+                and msg["received"] != self.path_seen_at):
             self.path_seen_at = msg.get("received")
             if msg.get("error"):
                 state["why"] = f"planner: {msg['error']}"
                 return "unreachable"
             self.path_ros = [list(q[:2]) for q in (msg.get("points") or [])]
+            self.path_partial = bool(msg.get("partial", False))
         if not self.path_ros:
             if time.monotonic() - (self.path_wait_since or time.monotonic()) > TASK_PATH_WAIT_S:
                 state["why"] = f"planner gave no path within {TASK_PATH_WAIT_S:.0f} s"
@@ -2187,10 +2252,23 @@ class TaskExecutor:
         if action == "arrived":
             dist = math.hypot(pos_ros[0] - r.target_ros[0], pos_ros[1] - r.target_ros[1])
             state["distance"] = dist
+            if self.path_partial:
+                # The grid planner deliberately sent us to the reachable edge of known space.
+                # Scan there so RTABMap can extend the observed free space before replanning the
+                # original goal. Do not report this staging waypoint as a failed goto.
+                self.path_ros = []
+                self.path_partial = False
+                state["why"] = f"partial waypoint reached; {dist:.2f} m remain to goal"
+                return "partial"
             if dist > REVISIT_ARRIVAL_TOL_M:
                 state["why"] = f"path ended {dist:.2f} m from the target (tolerance {REVISIT_ARRIVAL_TOL_M:.2f} m)"
                 return "unreachable"
             return "arrived"
+        if progress_timed_out(state, pos_ros[:2], time.monotonic(),
+                              TASK_PROGRESS_RADIUS_M, TASK_PROGRESS_TIMEOUT_S):
+            state["why"] = (f"no progress: less than {TASK_PROGRESS_RADIUS_M:.2f} m net movement "
+                            f"in {TASK_PROGRESS_TIMEOUT_S:.0f} s")
+            return "unreachable"
         before = np.asarray(agent.get_state().position, dtype=np.float64)
         self.sim.step(action)
         state["frames"] += 1
@@ -2202,10 +2280,86 @@ class TaskExecutor:
                 return "unreachable"
         return None
 
+    def _travel_nav2(self, agent, revisit):
+        now = time.monotonic()
+        key = (revisit.seq, revisit.partial_scan_count)
+        msg = CTRL.goto_path
+        if msg is None or (msg["seq"], msg["segment"]) != key:
+            if now - self.path_wait_since > TASK_PATH_WAIT_S:
+                self.leg["why"] = "no path received for Nav2"
+                return "unreachable"
+            return None
+        if msg["error"]:
+            self.leg["why"] = msg["error"]
+            return "unreachable"
+        self.path_ros = msg["points"]
+        if msg.get("stationary"):
+            return "arrived"
+        result = CTRL.nav2_result
+        if result is not None and result[0] == key:
+            self.leg["why"] = result[2]
+            if result[1] == "failed":
+                return "unreachable"
+            return "arrived"
+        if self.leg["frames"] >= REVISIT_MAX_FRAMES:
+            self.leg["why"] = "Nav2 segment exhausted its motion budget"
+            return "timeout"
+        self.leg["frames"] += 1
+        dt = min(now - self.nav2_step_at, 0.4) if self.nav2_step_at is not None else 0.0
+        self.nav2_step_at = now
+        velocity = CTRL.nav2_velocity
+        if velocity is None or velocity[0] != key or now - velocity[1] > 0.5:
+            return None
+        _, _, linear, angular = velocity
+        if dt > 0.0 and (linear or angular):
+            from habitat_sim.utils.common import quat_from_magnum, quat_to_magnum
+            state = agent.get_state()
+            start = habitat_sim.RigidState(quat_to_magnum(state.rotation), state.position)
+            self.nav2_control.linear_velocity = np.array([0.0, 0.0, -linear], dtype=np.float32)
+            self.nav2_control.angular_velocity = np.array([0.0, angular, 0.0], dtype=np.float32)
+            desired = self.nav2_control.integrate_transform(dt, start)
+            state.position = self.sim.step_filter(start.translation, desired.translation)
+            state.rotation = quat_from_magnum(desired.rotation)
+            agent.set_state(state)
+            displacement = float(np.linalg.norm(state.position - start.translation))
+            self.nav2_twist = (math.copysign(displacement / dt, linear) if linear else 0.0, angular)
+            start_xy = (-start.translation[2], -start.translation[0])
+            wanted_xy = (-desired.translation[2], -desired.translation[0])
+            actual_xy = (-state.position[2], -state.position[0])
+            contact = blocked_motion_contact(start_xy, wanted_xy, actual_xy, self.nav2_robot_radius)
+            self.stuck = self.stuck + 1 if contact is not None else 0
+            if self.stuck >= max(1, TASK_STUCK_FRAMES):
+                self.nav2_contact = (*contact, float(state.position[1]))
+                self.leg.update(why="Habitat clipped consecutive Nav2 motion commands", blocked_motion=True)
+                return "unreachable"
+        return None
+
+    def _travel_retrace(self, agent, revisit):
+        from habitat_sim.utils.common import quat_rotate_vector
+        before = agent.get_state()
+        xy = (-before.position[2], -before.position[0])
+        fwd = quat_rotate_vector(before.rotation, np.array([0., 0., -1.]))
+        yaw = math.atan2(-float(fwd[0]), -float(fwd[2]))
+        params = dict(TASK_FOLLOW_PARAMS, goal_tol_m=0.12)
+        action, _ = follow_step(xy, yaw, [revisit.target_ros[:2]], params)
+        if action == "arrived":
+            return "arrived"
+        if self.leg["frames"] >= 26:
+            self.leg["why"] = "local retrace exhausted its motion budget"
+            return "unreachable"
+        self.sim.step(action)
+        self.leg["frames"] += 1
+        if action == "move_forward":
+            after = agent.get_state().position
+            if math.hypot(after[2] - before.position[2], after[0] - before.position[0]) < 0.03:
+                self.leg["why"] = "local retrace was blocked in Habitat"
+                return "unreachable"
+        return None
+
     def planned_path_ros(self, agent):
         """Remaining primitive path from the robot, as ROS [x, y, z] points; [] when not travelling."""
         r = self.revisit
-        if self.executor != "primitive" or r is None or r.phase != RevisitState.TRAVEL or not self.path_ros:
+        if self.executor not in ("primitive", "nav2") or r is None or r.phase != RevisitState.TRAVEL or not self.path_ros:
             return []
         pos = habitat_pose_to_ros(agent.get_state().position)[0]
         z = round(float(pos[2]), 3)
@@ -2214,6 +2368,8 @@ class TaskExecutor:
 
     def step(self, agent):
         r = self.revisit
+        if self.executor == "nav2":
+            self.nav2_twist = (0.0, 0.0)
         if self.house_done or r is None:
             return                      # idle: stand still, frames keep shipping
         if r.phase == RevisitState.TRAVEL:
@@ -2222,28 +2378,51 @@ class TaskExecutor:
             # Editor: WangZX
             # Remark: Executor "primitive" follows the grid-planned path; "navmesh" keeps the greedy follower.
             # *****
-            if self.executor == "primitive":
+            if getattr(r, "retrace", False):
+                verdict = self._travel_retrace(agent, r)
+            elif self.executor == "primitive":
                 verdict = self._travel_primitive(agent, r)
+            elif self.executor == "nav2":
+                verdict = self._travel_nav2(agent, r)
             else:
                 verdict = _move_navigate(self.sim, agent, r.target_hab, self.follower, self.leg)
             r.frames_travelled = self.leg["frames"]
             if verdict is None:
                 return
+            if verdict == "partial":
+                # A partial path ends at the current edge of mapped free space. Rotate in place
+                # there, then resume the same goto so the new depth frames can make the next
+                # segment plannable. Bound recovery scans to avoid endless scanning at one stop.
+                if r.partial_scan_count < 3 and r.scan_frames > 0:
+                    r.partial_scan_count += 1
+                    r.partial_resume = True
+                    r.phase = RevisitState.SCAN
+                    r.scan_left = r.scan_frames
+                    self.scan_left = r.scan_frames
+                    return
+                self.leg["why"] = "frontier still unreachable after partial-path recovery"
+                verdict = "unreachable"
             self.travel_frames += self.leg["frames"]
             if verdict != "arrived":
                 self.revisits_failed += 1
                 self.last_revisit = {"outcome": verdict, "detail": self.leg.get("why", ""),
                                      "target_ros": list(r.target_ros),
+                                     "seq": r.seq,
                                      "frames_travelled": self.leg["frames"], "resumed": False}
+                if self.leg.get("blocked_motion"):
+                    self.last_revisit["blocked_motion"] = True
                 print(f"[feed] TASK goto {verdict}: {self.leg.get('why', '')}", flush=True)
                 self.revisit = None
                 return
+            r.arrival_stamp = time.time()
             if r.scan_frames <= 0:
                 self._finish(r)
                 return
             scan = RevisitState(r.target_hab, r.target_ros, r.scan_frames, r.resume, None, r.snap_distance_m,
                                 r.seq)
             scan.phase = RevisitState.SCAN
+            scan.retrace = getattr(r, "retrace", False)
+            scan.arrival_stamp = r.arrival_stamp
             scan.frames_travelled = self.leg["frames"]
             self.scan_left = r.scan_frames
             self.revisit = scan
@@ -2252,7 +2431,21 @@ class TaskExecutor:
         self.scan_left -= 1
         r.scan_left = self.scan_left
         if self.scan_left <= 0:
-            self._finish(r)
+            if r.partial_resume:
+                resumed = RevisitState(r.target_hab, r.target_ros, r.scan_frames, r.resume,
+                                       r.saved_tour_i, r.snap_distance_m, r.seq,
+                                       r.partial_scan_count)
+                resumed.frames_travelled = r.frames_travelled
+                self.leg = {"frames": 0}
+                self.path_ros = []
+                self.path_partial = False
+                self.path_seen_at = None
+                self.path_wait_since = time.monotonic()
+                self.stuck = 0
+                self.nav2_step_at = None
+                self.revisit = resumed
+            else:
+                self._finish(r)
 
     def _finish(self, r):
         self.scans_done += 1
@@ -2263,6 +2456,7 @@ class TaskExecutor:
                          "observed_from": [float(v) for v in here],
                          "scans_done": self.scans_done})
         self.last_revisit = {"outcome": "reached", "detail": "", "target_ros": list(r.target_ros),
+                             "seq": r.seq, "arrival_stamp": r.arrival_stamp,
                              "frames_travelled": r.frames_travelled, "resumed": False}
         self.scan_left = 0
         self.revisit = None
@@ -2602,7 +2796,14 @@ def main(sim=None, session_context=None, runtime=None):
         requested = ros_to_habitat(ros)
         target = requested
         snap_distance = 0.0
-        if sim.pathfinder.is_loaded:
+        retrace = bool(p.get("retrace")) and isinstance(tour, TaskExecutor) and tour.executor == "nav2"
+        if retrace:
+            current = agent.get_state().position
+            if (os.environ.get("FEED_POSE_SOURCE", "simulator").strip().lower() != "simulator"
+                    or np.linalg.norm(requested - current) > 0.55):
+                tour._refuse(ros, "local retrace requires a nearby goal in simulator coordinates")
+                return
+        if sim.pathfinder.is_loaded and getattr(tour, "executor", None) != "nav2":
             snapped = np.asarray(sim.pathfinder.snap_point(requested), dtype=np.float64)
             if not np.all(np.isfinite(snapped)):
                 print(f"[feed] goto refused: ROS ({ros[0]:.2f}, {ros[1]:.2f}, {ros[2]:.2f}) "
@@ -2636,7 +2837,9 @@ def main(sim=None, session_context=None, runtime=None):
         amount = float(p.get("amount", 0) or 0)
         scan = int(amount) if amount > 0 else REVISIT_SCAN_FRAMES
         resume = str(p.get("resume", "1")).lower() not in ("0", "false", "no", "off")
-        tour.start_revisit(target, ros, scan, resume, snap_distance)
+        revisit = tour.start_revisit(target, ros, scan, resume, snap_distance)
+        if retrace and revisit is not None:
+            revisit.retrace = True
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2780,7 +2983,7 @@ def main(sim=None, session_context=None, runtime=None):
             # *****
             if UNKNOWN_SCENE_TASK:
                 CTRL.revisit["executor"] = tour.executor
-                CTRL.revisit["planned_path"] = (tour.planned_path_ros(agent) if tour.executor == "primitive"
+                CTRL.revisit["planned_path"] = (tour.planned_path_ros(agent) if tour.executor in ("primitive", "nav2")
                                                 else _goto_path_ros(sim, agent, tour.revisit))
 
         # OWNER RULING 20. Checked AFTER the motion and BEFORE the observation, so a frame is
@@ -2961,6 +3164,10 @@ def main(sim=None, session_context=None, runtime=None):
             "cam_quat": cam_quat,
             "base_pos": np.asarray(ag_state.position, dtype=np.float64),
             "base_quat": base_quat_hab,
+            **({"base_twist": tour.nav2_twist} if isinstance(tour, TaskExecutor)
+               and tour.executor == "nav2" else {}),
+            **({"nav2_contact": tour.nav2_contact} if isinstance(tour, TaskExecutor)
+               and tour.executor == "nav2" and tour.nav2_contact is not None else {}),
             "t": time.time(),
             # GA-121. THE IDENTITY OF THIS FRAME, so a detection can say which frame it came from.
             #
@@ -3109,6 +3316,8 @@ def main(sim=None, session_context=None, runtime=None):
         blob = pickle.dumps(frame, protocol=4)
         try:
             conn.sendall(struct.pack("!I", len(blob)) + blob)
+            if "nav2_contact" in frame:
+                tour.nav2_contact = None
             frames_sent_ok += 1
             gt_bbox_sent = True
             # GA-37. The viewpoint line is appended AFTER the send succeeds, so the series
