@@ -9,6 +9,14 @@
 #         human-readable names, so the class name is split into words and joined by the class's rdfs:label /
 #         skos:altLabel values and FOUND's envelope keys ("designed chair" -> "chair").
 # *****
+# *****
+# Date: 2026-12-02
+# Editor: WangZX
+# Remark: FOUND dev/ontology_materialization adopts Wikidata classes, whose local name is an id ("Q7857"),
+#         so the readable label is the class's rdfs:label ("toilet"), the local name only when there is none.
+#         Superclass names are dropped from the aliases: envelope_candidates walks up to "furniture" /
+#         "object", and such a name would match a template or a SUN RGB-D class of a different kind.
+# *****
 """Adapter: FOUND KGAlignerAdapter -> HyLR anchor aligner interface.
 
     task.objectnav.anchor.aligner: found_anchor_aligner:FoundAnchorAligner
@@ -36,6 +44,28 @@ class FoundAnchorAligner:
         self.inner = inner
         self._cache = {}
 
+    def _collapse(self, name):
+        return re.sub(r"[\s_\-]+", "", _words(name))
+
+    def _ancestor_names(self, iri):
+        """Collapsed local names and labels of every superclass of the class (not the class itself)."""
+        g = getattr(self.inner, "_g", None)
+        rdflib = getattr(self.inner, "_rdflib", None)
+        if g is None or rdflib is None or not iri:
+            return set()
+        node = rdflib.URIRef(iri)
+        out = set()
+        for sup in g.transitive_objects(node, rdflib.RDFS.subClassOf):
+            if sup == node:
+                continue
+            for name in [str(sup).rsplit("#", 1)[-1].rsplit("/", 1)[-1]] + [str(o) for o in
+                                                                           g.objects(sup, rdflib.RDFS.label)]:
+                out.add(self._collapse(name))
+                words = _words(name).split()
+                if words:
+                    out.add(words[-1])          # head token too: "designed furniture" -> "furniture"
+        return out
+
     def _graph_names(self, iri):
         """rdfs:label and skos:altLabel values of the class, when the adapter exposes its graph."""
         g = getattr(self.inner, "_g", None)
@@ -59,20 +89,24 @@ class FoundAnchorAligner:
             self._cache[key] = None                 # FOUND abstained: the label key is used as before
             return None
         iri = getattr(result, "iri", None)
-        aliases = [_words(cls)] + self._graph_names(iri)
+        names = self._graph_names(iri)
+        readable = str(names[0]).strip().lower() if names else _words(cls)
+        aliases = [readable, _words(cls)] + names
         envelope = getattr(self.inner, "envelope_candidates", None)
         if callable(envelope):
             try:
                 aliases.extend(envelope(cls))
             except Exception:                       # noqa: BLE001 - aliases are a bonus, never a failure
                 pass
-        seen, clean = {key}, []
+        ancestors = self._ancestor_names(iri)
+        seen, clean = {key, readable}, []
         for a in aliases:
             a = _words(a) if a and a[:1].isupper() and " " not in a else str(a or "").strip().lower()
-            if a and a not in seen:
-                seen.add(a)
-                clean.append(a)
-        out = {"class_iri": iri, "label": _words(cls), "aliases": clean, "ancestors": [],
+            if not a or a in seen or self._collapse(a) in ancestors or re.fullmatch(r"q\d+", a):
+                continue
+            seen.add(a)
+            clean.append(a)
+        out = {"class_iri": iri, "label": readable, "aliases": clean, "ancestors": sorted(ancestors),
                "align_score": round(float(getattr(result, "score", 0.0)), 4),
                "evidence": str(getattr(result, "evidence", ""))}
         self._cache[key] = out
