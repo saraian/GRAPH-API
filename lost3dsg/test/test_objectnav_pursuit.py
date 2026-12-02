@@ -35,9 +35,11 @@ def _controller():
 
 
 BED = {"object_id": "bed1", "label": "bed", "bbox": {"x_min": 9.0, "x_max": 10.0, "y_min": 0.0, "y_max": 1.0}}
-CANDS = [{"id": 1, "viewpoint": [1.0, 0.0], "reachable": True},
-         {"id": 2, "viewpoint": [6.0, 0.5], "reachable": True},
-         {"id": 3, "viewpoint": [8.0, 0.5], "reachable": False}]
+# 2026-12-02 WangZX: positive utilities -- since Sara's fbdb3d0, choose_candidate skips candidates whose
+# utility is not above exploration.auto.min_candidate_utility (0.0)
+CANDS = [{"id": 1, "viewpoint": [1.0, 0.0], "reachable": True, "utility": 0.9},
+         {"id": 2, "viewpoint": [6.0, 0.5], "reachable": True, "utility": 0.6},
+         {"id": 3, "viewpoint": [8.0, 0.5], "reachable": False, "utility": 0.3}]
 
 
 def test_pick_found_skips_given_up_objects():
@@ -134,6 +136,15 @@ def _held_controller(hold_s=60.0):
     c.anchor_hold_s, c.anchor_hold_t0, c.anchor_hold_done = hold_s, None, hold_s <= 0
     c.bootstrapped, c.goto_end = True, time.monotonic() - 1.0
     c.candidate_wait_s = 8.0
+    # *****
+    # Date: 2026-12-02
+    # Editor: WangZX
+    # Remark: Attributes auto_step reads since the merge of Sara's fbdb3d0 (topology retry, nav2 recovery,
+    #         candidate utility floor) and of the give-up timer; primitive executor so no nav2 path is taken.
+    # *****
+    c.nav2_retrace_needed, c.topology_retry_targets, c.task_executor = False, [], "primitive"
+    c.min_candidate_utility, c.graph_goal_targets = 0.0, set()
+    c.empty_since, c.gave_up, c.give_up_after_s, c.task_mode = None, False, 60.0, "ObjectNav"
     return c
 
 

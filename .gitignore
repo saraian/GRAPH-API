@@ -62,3 +62,6 @@ lost3dsg/src/perception_module/config.local.yaml
 /models/
 /.venv/
 *.egg-info/
+
+# 2026-12-02 WangZX: run workspace (results, maps, ws/, ~34 GB); never tracked
+/graphapi_workspace/

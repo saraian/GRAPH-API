@@ -28,10 +28,11 @@ import sys
 import time
 import traceback
 
-from frontier_extractor import DEFAULT_PARAMS, GridInfo, extract_frontiers
+from frontier_extractor import DEFAULT_PARAMS, GridInfo, extract_frontiers, frontier_mask, navigation_grid
 
 FRONTIERS_TOPIC = "/exploration/frontiers"
 MARKERS_TOPIC = "/exploration/frontier_markers"
+NAV2_MAP_TOPIC = "/graphapi/nav2_map"
 
 
 def _load_cfg():
@@ -50,7 +51,7 @@ def _yaw(q):
 def _node_class():
     import numpy as np
     import rclpy
-    from geometry_msgs.msg import Point
+    from geometry_msgs.msg import Point, PointStamped
     from nav_msgs.msg import OccupancyGrid
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -63,7 +64,8 @@ def _node_class():
         def __init__(self):
             super().__init__("frontier_node")
             cfg = _load_cfg()
-            self.task_mode = str((cfg.get("task") or {}).get("mode") or "Building")
+            task = cfg.get("task") or {}
+            self.task_mode = str(task.get("mode") or "Building")
             fcfg = ((cfg.get("exploration") or {}).get("frontier") or {})
             self.enabled = bool(fcfg.get("enabled", True))
             self.params = {k: fcfg.get(k, v) for k, v in DEFAULT_PARAMS.items()}
@@ -72,7 +74,8 @@ def _node_class():
             bev = cfg.get("bev") or {}
             self.base = bev.get("base_frame", "base_link")
             self.map_topic = bev.get("map_topic", "/rtabmap/map")
-            self.active = self.enabled and self.task_mode != "Building"
+            nav2 = (task.get("executor") or "nav2") == "nav2"
+            self.active = (self.enabled or nav2) and self.task_mode != "Building"
             if not self.active:
                 self.get_logger().info(
                     f"frontier extraction idle (task={self.task_mode}, enabled={self.enabled})")
@@ -82,8 +85,12 @@ def _node_class():
                                  reliability=ReliabilityPolicy.RELIABLE)
             self.pub_json = self.create_publisher(String, FRONTIERS_TOPIC, latched)
             self.pub_markers = self.create_publisher(MarkerArray, MARKERS_TOPIC, latched)
+            self.pub_nav2_map = self.create_publisher(OccupancyGrid, NAV2_MAP_TOPIC, latched) if nav2 else None
             self.buffer = Buffer()
             self.listener = TransformListener(self.buffer, self)
+            self.nav2_contacts = []
+            if nav2:
+                self.create_subscription(PointStamped, "/habitat/nav2_contact", self.on_nav2_contact, 10)
             self.latest = None
             self.processed_stamp = None
             self.last_run = 0.0
@@ -114,6 +121,21 @@ def _node_class():
 
         def on_map(self, msg):
             self.latest = msg
+
+        def on_nav2_contact(self, msg):
+            try:
+                tf = self.buffer.lookup_transform(self.world, msg.header.frame_id, Time()).transform
+            except TransformException:
+                self.get_logger().warn("Nav2 contact dropped because its map transform is unavailable",
+                                       throttle_duration_sec=5.0)
+                return
+            yaw = _yaw(tf.rotation)
+            c, s = math.cos(yaw), math.sin(yaw)
+            x = tf.translation.x + c * msg.point.x - s * msg.point.y
+            y = tf.translation.y + s * msg.point.x + c * msg.point.y
+            self.nav2_contacts.append((time.monotonic(), (x, y)))
+            del self.nav2_contacts[:-32]
+            self.last_run = 0.0
 
         def _robot_xy(self):
             try:
@@ -162,7 +184,22 @@ def _node_class():
             gi = GridInfo(info.resolution, info.origin.position.x, info.origin.position.y,
                           _yaw(info.origin.orientation))
             t0 = time.perf_counter()
-            frontiers = extract_frontiers(grid, gi, robot, self.params, self.visited)
+            masks = None
+            if self.pub_nav2_map is not None:
+                poses = self.visited if robot is None else [*self.visited, robot]
+                masks = frontier_mask(grid, gi, self.params, poses)
+                nav_map = OccupancyGrid()
+                nav_map.header.stamp = msg.header.stamp
+                nav_map.header.frame_id = self.world
+                nav_map.info = info
+                now = time.monotonic()
+                self.nav2_contacts = [(stamp, xy) for stamp, xy in self.nav2_contacts if now - stamp < 90.0]
+                contacts = [xy for _, xy in self.nav2_contacts]
+                nav_map.data = navigation_grid(grid, masks[1], gi, contacts).ravel().tolist()
+                self.pub_nav2_map.publish(nav_map)
+            if not self.enabled:
+                return
+            frontiers = extract_frontiers(grid, gi, robot, self.params, self.visited, masks=masks)
             ms = (time.perf_counter() - t0) * 1000.0
             n_reach = sum(1 for f in frontiers if f.reachable)
             self.get_logger().info(

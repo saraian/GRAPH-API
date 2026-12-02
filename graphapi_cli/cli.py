@@ -105,6 +105,8 @@ def parser():
                                   "Unknown-scene tasks have no fixed tour and no prior map; the agent waits for /action commands")
             sub.add_argument("--target", metavar="CATEGORY",
                              help="object category to search for with --task ObjectNav, for example chair (optional)")
+            sub.add_argument("--executor", choices=("primitive", "navmesh", "nav2"),
+                             help="motion executor for Exploration or ObjectNav (default: nav2)")
         else:
             sub.add_argument("--container", metavar="NAME", help="private PAL container name; otherwise use local settings")
             sub.add_argument("--resume", action="store_true", help="reuse the current TIAGO session and output; does not restart an old run ID")
@@ -350,6 +352,8 @@ def main(argv=None):
             task = request.get("task")
             if request.get("target") and task != "ObjectNav":
                 raise ConfigurationError("--target is only used with --task ObjectNav")
+            if request.get("executor") and task not in UNKNOWN_SCENE_TASKS:
+                raise ConfigurationError("--executor requires Exploration or ObjectNav")
             if task in UNKNOWN_SCENE_TASKS:
                 prior = [flag for flag, key in (("--map", "map"), ("--floors", "floors"), ("--visits", "visits"),
                                                 ("--transforms", "transforms"), ("--tour-schedule", "tour_schedule"))

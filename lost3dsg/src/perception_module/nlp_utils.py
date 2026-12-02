@@ -398,7 +398,7 @@ def lost_similarity(word2vec_model, label1, label2, color1, color2, material1, m
 
 
 def lost_similarity_detailed(word2vec_model, label1, label2, color1, color2,
-                             material1, material2, desc1, desc2):
+                             material1, material2, desc1, desc2, *, required_attributes=None):
     """As lost_similarity, but also reports WHAT WAS ACTUALLY MEASURED.
 
     GA-101. The renormalisation below is correct as far as it goes and its comment is
@@ -429,6 +429,8 @@ def lost_similarity_detailed(word2vec_model, label1, label2, color1, color2,
          "optional_count": 0..3}
         `label` is always True -- it is the one term with no evidence gate -- and
         `optional_count` counts only the three that can be absent.
+        ObjectNav passes required_attributes to also get per-component scores and
+        a target_score with a fixed denominator for the requested fields.
     """
     alpha = CFG["similarity"]["label"]
     beta = CFG["similarity"]["color"]
@@ -442,22 +444,31 @@ def lost_similarity_detailed(word2vec_model, label1, label2, color1, color2,
     # undescribed objects reached 0.95 > SIM_THRESHOLD and every detection merged into the
     # first object in memory. Terms without evidence on both sides are dropped and the
     # remaining weights renormalised -- see the GA-101 note above for what that leaves.
-    terms = [(alpha, semantic_similarity(word2vec_model, label1, label2))]
+    weights = {"label": alpha, "color": beta, "material": gamma, "description": delta}
+    components = {"label": semantic_similarity(word2vec_model, label1, label2)}
     if _known(color1) and _known(color2):
-        terms.append((beta, color_similarity_rgb(color1, color2, word2vec_model)))
+        components["color"] = color_similarity_rgb(color1, color2, word2vec_model)
         evidence["color"] = True
     if _known(material1) and _known(material2):
-        terms.append((gamma, semantic_similarity(word2vec_model, material1, material2)))
+        components["material"] = semantic_similarity(word2vec_model, material1, material2)
         evidence["material"] = True
     if _comparable_embeddings(desc1, desc2):
-        terms.append((delta, cosine_similarity(desc1, desc2)))
+        components["description"] = cosine_similarity(desc1, desc2)
         evidence["description"] = True
 
     evidence["optional_count"] = sum(
         1 for k in ("color", "material", "description") if evidence[k])
 
-    weight = sum(w for w, _ in terms)
-    score = sum(w * s for w, s in terms) / weight if weight > 0 else 0.0
+    weight = sum(weights[key] for key in components)
+    score = sum(weights[key] * value for key, value in components.items()) / weight if weight > 0 else 0.0
+    if required_attributes is not None:
+        keys = ("label", *required_attributes)
+        target_weight = sum(weights[key] for key in keys)
+        evidence["component_scores"] = {
+            key: max(0.0, min(1.0, float(value)))
+            for key, value in components.items() if np.isfinite(value)}
+        evidence["target_score"] = (sum(weights[key] * evidence["component_scores"].get(key, 0.0)
+                                        for key in keys) / target_weight if target_weight > 0 else 0.0)
     return score, evidence
 
 

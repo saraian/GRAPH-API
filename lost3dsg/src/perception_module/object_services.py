@@ -3203,6 +3203,7 @@ class ObjectServices(Node):
                 "bbox":        o.bbox,
                 "fused_bbox":  getattr(o, "fused_bbox", None),
                 "bbox_fusion": fusion_summary(o),
+                "last_perception_timestamp": getattr(o, "last_perception_time", None),
                 "room_id":     getattr(o, 'room_id', 'unknown')
             } for o in results])
             response.success = True

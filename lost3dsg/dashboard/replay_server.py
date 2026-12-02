@@ -2157,7 +2157,7 @@ def _objectnav_page_html():
 </style></head><body>
 <div class="top"><div><h1>ObjectNav · semantic frontier inspector</h1>
 <div class="muted">Target parsing and objects matched at each frontier viewpoint</div></div>
-<div><a href="/dash">← Dashboard</a><div id="state">Connecting…</div></div></div>
+<div><a href="dash">← Dashboard</a><div id="state">Connecting…</div></div></div>
 <section class="card"><h2>Target</h2><div class="muted" id="rawTarget">Awaiting ObjectNav telemetry</div>
 <div class="target" id="fields"></div></section>
 <section class="card"><div class="row"><h2>Frontiers and visible objects</h2><span class="muted" id="summary"></span></div>
@@ -2168,7 +2168,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const show=v=>(v===null||v===undefined||v===''?'Not specified':String(v));
 async function refreshObjects(){
  if(Date.now()-lastObjectQuery<5000)return;lastObjectQuery=Date.now();
- try{const r=await fetch('/query_objects',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',cache:'no-store'});
+ try{const r=await fetch('query_objects',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',cache:'no-store'});
    const q=await r.json();if(q.success&&Array.isArray(q.objects)){
      objectCache=Object.fromEntries(q.objects.map(o=>[String(o.object_id),o]));
      if(lastPayload)render(lastPayload);
@@ -2182,8 +2182,16 @@ function render(payload){
  state.textContent=`Updated ${payload.age_s??'—'} s ago · task ${d.task||'—'}`;
  const found=d.target_found&&d.found_object?` · FOUND: ${d.found_object.label} (LOST ${Number(d.found_object.lost_similarity||0).toFixed(3)})`:'';
  document.getElementById('rawTarget').textContent='Requested target: '+show(d.target)+found;
- fields.innerHTML=['label','color','material','description'].map(k=>`<div class="field"><div class="key">${k}${k==='label'?' · required':''}</div><div class="value">${esc(show(tf[k]))}</div></div>`).join('');
- const cs=d.candidates||[]; document.getElementById('summary').textContent=`${cs.length} viewpoints · best_id ${d.best_id??'—'} · w_sem ${d.weights?.w_sem??'—'}`;
+ const ta=d.target_ontology_alignment;
+ const targetAlignmentText=ta?`${ta.status}: ${ta.canonical_class||'no canonical class'} · score ${Number(ta.score||0).toFixed(3)}`:(d.ontology_alignment_status||'disabled');
+ const roomAlignment=d.target_room_alignment;
+ const roomRows=roomAlignment?.rooms||[];
+ const targetRoomText=roomRows.length?roomRows.map((r,i)=>`${i===0?'Likely: ':'Also: '}${String(r.room_type||'').replaceAll('_',' ')} · ${(Number(r.probability||0)*100).toFixed(1)}%`).join(' · '):'No SUN RGB-D room association';
+ const roomEvidence=roomRows.length?`${roomAlignment.source} · ${roomAlignment.sunrgbd_class} · ${roomRows[0].count}/${roomRows[0].total} instances`:'Requires an aligned target class and enough SUN RGB-D samples';
+ fields.innerHTML=['label','color','material','description'].map(k=>`<div class="field"><div class="key">${k}${k==='label'?' · required':''}</div><div class="value">${esc(show(tf[k]))}</div></div>`).join('')+
+   `<div class="field"><div class="key">Ontology alignment</div><div class="value">${esc(targetAlignmentText)}</div><div class="muted">${esc(ta?.evidence||'')}</div></div>`+
+   `<div class="field"><div class="key">Likely target room</div><div class="value">${esc(targetRoomText)}</div><div class="muted">${esc(roomEvidence)}</div></div>`;
+ const cs=d.candidates||[]; document.getElementById('summary').textContent=`${cs.length} viewpoints · best_id ${d.best_id??'—'} · w_sem ${d.weights?.w_sem??'—'} · SUN prior ${d.room_prior_status||'—'}`;
  if(!cs.length){document.getElementById('frontiers').innerHTML='<div class="muted">No frontier candidates have been published yet.</div>';return;}
  document.getElementById('frontiers').innerHTML=cs.map(c=>{
    // 2026-11-26 WangZX: anchor cache on -> rows carry anchor_score / carrier / room_type / checked; sort by it
@@ -2192,19 +2200,29 @@ function render(payload){
    const body=objs.length?objs.map(o=>{const score=Math.max(0,Math.min(1,Number(o.lost_similarity)||0));
      const ev=o.evidence||{};
      const graphObject=objectCache[String(o.object_id)]||{};
+     const oa=o.ontology_alignment;
+     const ontologyText=oa?`${oa.status}: ${oa.canonical_class||'no canonical class'} · score ${Number(oa.score||0).toFixed(3)}`:'not available';
      const evidence=['label','color','material','description'].filter(k=>ev[k])
        .map(k=>`${k}: ${show(tf[k]??(k==='label'?d.target:null))} ↔ ${show(k==='label'?o.label:(graphObject[k]??o[k]))}`).join(' · ')||'no comparable fields';
-     return `<div class="obj"><div class="row"><b>${esc(o.label||'Object')}</b><span class="pill">LOST ${score.toFixed(3)}</span></div>
+     return `<div class="obj"><div class="row"><b>${esc(o.label||'Object')}</b><span class="pill">Semantic ${score.toFixed(3)}</span></div>
        <div class="bar"><i style="width:${(score*100).toFixed(1)}%"></i></div>
        <div class="muted">ID ${esc(o.object_id??'—')} · distance ${esc(o.distance_m??'—')} m · room ${esc(o.room_id??'—')}</div>
-       <div class="muted">LOST evidence: ${esc(evidence)}${ev.optional_count===0?' · label only':''}</div>${anc?`
+       <div class="muted">LOST ${Number(o.raw_lost_similarity??o.lost_similarity??0).toFixed(3)} · label ${Number(o.label_similarity??0).toFixed(3)}${o.label_threshold!=null?' · minimum '+Number(o.label_threshold).toFixed(3):''}</div>
+       <div class="muted">LOST evidence: ${esc(evidence)}${ev.optional_count===0?' · label only':''}</div>
+       <div class="muted">Ontology alignment: ${esc(ontologyText)}${oa?.evidence?' · '+esc(oa.evidence):''}</div>${anc?`
        <div class="muted">Anchor score <b>${esc(Number(o.anchor_score||0).toFixed(3))}</b> · carrier ${esc(o.carrier??'—')} · room type ${esc(o.room_type??'—')}${o.checked?' · checked':''}${o.target_match?' · <b>target match</b>':''}</div>`:''}</div>`;
    }).join(''):'<div class="obj muted">No visible objects, or waiting for the scene graph query.</div>';
-   return `<article class="frontier ${c.id===d.best_id?'best':''}"><div class="row"><b>Frontier ${esc(c.id)}${c.id===d.best_id?' · selected':''}</b><span class="pill">S ${Number(c.sem_gain||0).toFixed(3)}${anc?' (anchor)':''}</span></div>
-     <div class="muted">Utility ${esc(c.utility)} · geometric gain ${esc(c.geo_gain_bits)} bits · robot distance ${esc(c.distance_m)} m · reachable ${c.reachable?'yes':'no'}</div>${body}</article>`;
+   const kind=(c.source==='pose_graph_view'||c.source==='sampled_view')?'Viewpoint':'Frontier';
+   const re=c.room_evidence, expectedRoom=re?.expected_room;
+   const roomEvidence=re?.status==='scored'
+     ?`expected ${String(expectedRoom.room_type||'').replaceAll('_',' ')} (${(Number(expectedRoom.probability||0)*100).toFixed(1)}% in SUN RGB-D) ↔ waypoint ${String(re.waypoint_room||'').replaceAll('_',' ')} · cosine ${Number(re.cosine_similarity||0).toFixed(3)}`
+     :re?.status==='embedding_unavailable'?'Room embedding unavailable; contribution neutral'
+     :c.room_type?'No aligned SUN RGB-D room evidence':'Waypoint not assigned to a known room; contribution neutral';
+   return `<article class="frontier ${c.id===d.best_id?'best':''}"><div class="row"><b>${kind} ${esc(c.id)}${c.id===d.best_id?' · selected':''}</b><span class="pill">Semantic ${Number(c.sem_gain||0).toFixed(3)} ${anc?'(anchor: b0 x carrier)':`(LOST ${Number(c.lost_sem_gain||0).toFixed(3)} + room ${Number(c.room_gain||0).toFixed(3)})`}</span></div>
+     <div class="muted">Utility ${esc(c.utility)} · geometric gain ${esc(c.geo_gain_bits)} bits · robot distance ${esc(c.distance_m)} m · reachable ${c.reachable?'yes':'no'} · room ${esc(c.room_type||'unknown')} (${esc(c.room_id||'—')})</div><div class="muted">Room similarity: ${esc(roomEvidence)}</div>${body}</article>`;
  }).join('');
 }
-async function poll(){try{const r=await fetch('/exploration/candidates',{cache:'no-store'});lastPayload=await r.json();render(lastPayload);refreshObjects();}
+async function poll(){try{const r=await fetch('exploration/candidates',{cache:'no-store'});lastPayload=await r.json();render(lastPayload);refreshObjects();}
  catch(e){document.getElementById('state').textContent='Dashboard/bridge unreachable: '+e;}}
 poll();setInterval(poll,1500);
 </script></body></html>'''
@@ -2742,7 +2760,7 @@ def _start_page_html(bundles, current, mode, why):
     _brand = dash_ext.brand()
     return (f"<title>{_h.escape(_brand)} &middot; start</title>{START_PAGE_CSS}"
             f'<header><h1>{_h.escape(_brand)}</h1>{badge}<span class="sub">{_h.escape(why or "")}</span>'
-            f'<span style="flex:1"></span>{resume}</header>'
+            f'<span style="flex:1"></span><a class="link" href="objectnav">ObjectNav</a>{resume}</header>'
             '<main>'
             # (the recorded-run list stood here. It is the LOAD page's job since the
             #  owner's 2026-09-11 restructure: NEW opens the configure-and-launch form
@@ -3060,7 +3078,7 @@ def _install_launcher(app, index_fn, bundles_fn, current_fn):
         # This endpoint serves the same main viewer in live and replay assemblies.
         if isinstance(response, HTMLResponse):
             body = response.body.decode("utf-8", errors="replace")
-            link = ("<a href='/objectnav' style='position:fixed;right:14px;top:12px;z-index:100000;"
+            link = ("<a href='objectnav' style='position:fixed;right:14px;top:12px;z-index:100000;"
                     "padding:8px 12px;border-radius:7px;background:#0e7490;color:#ecfeff;"
                     "border:1px solid #67e8f9;text-decoration:none;font:600 12px system-ui;"
                     "box-shadow:0 2px 12px #0008'>ObjectNav</a>")

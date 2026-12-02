@@ -87,6 +87,8 @@ def prepare_job(root, request, inherited=None):
     # *****
     if mode == "sim" and request.get("task"):
         task = {"mode": request["task"]}
+        if request.get("executor"):
+            task["executor"] = request["executor"]
         if request.get("target"):
             task["objectnav"] = {"target": request["target"]}
         overrides["task"] = task

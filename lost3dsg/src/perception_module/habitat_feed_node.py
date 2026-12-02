@@ -26,7 +26,7 @@ import zlib
 import numpy as np
 import rclpy
 from PIL import Image as PILImage
-from geometry_msgs.msg import Point, TransformStamped
+from geometry_msgs.msg import Point, PointStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.node import Node
@@ -185,6 +185,7 @@ class HabitatFeedNode(Node):
         self.pub_depth = self.create_publisher(Image, "/camera/depth", qos)
         self.pub_info = self.create_publisher(CameraInfo, "/camera/camera_info", qos)
         self.pub_odom = self.create_publisher(Odometry, "/odom", qos)
+        self.pub_nav2_contact = self.create_publisher(PointStamped, "/habitat/nav2_contact", 10)
         self.pub_scan_complete = self.create_publisher(String, SCAN_COMPLETE_TOPIC, qos)
         self.pub_object_capture = self.create_publisher(
             Image, "/habitat/object_capture/rgb", qos)
@@ -686,7 +687,14 @@ class HabitatFeedNode(Node):
         odom.pose.pose.position.x, odom.pose.pose.position.y, odom.pose.pose.position.z = (float(v) for v in base_pos)
         (odom.pose.pose.orientation.x, odom.pose.pose.orientation.y,
          odom.pose.pose.orientation.z, odom.pose.pose.orientation.w) = (float(v) for v in base_quat)
+        if "base_twist" in frame:
+            odom.twist.twist.linear.x, odom.twist.twist.angular.z = frame["base_twist"]
         self.pub_odom.publish(odom)
+        if "nav2_contact" in frame:
+            contact = PointStamped()
+            contact.header = odom.header
+            contact.point.x, contact.point.y, contact.point.z = frame["nav2_contact"]
+            self.pub_nav2_contact.publish(contact)
 
         rgb = Image(height=h, width=w, encoding="rgb8", is_bigendian=False, step=w * 3)
         rgb.header.stamp = stamp

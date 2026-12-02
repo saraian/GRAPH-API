@@ -676,9 +676,9 @@ _DEFAULTS = {
         # *****
         # Date: 2026-11-22
         # Editor: WangZX
-        # Remark: primitive (grid planner + forward/turn primitives) is the default for Exploration / ObjectNav.
+        # Remark: Nav2 plans and drives from the RTAB-Map grid in Exploration / ObjectNav by default.
         # *****
-        "executor": "primitive",     # primitive (rtabmap grid planner) | navmesh (ground-truth navmesh follower)
+        "executor": "nav2",          # nav2 | primitive (grid planner) | navmesh (ground-truth follower)
         "max_duration_s": 1800.0,    # timeout fallback for task modes; unused by Building
         # *****
         # Date: 2026-11-24
@@ -702,7 +702,9 @@ _DEFAULTS = {
                                  # 2026-11-25 WangZX: controller hold and the online Prompt-B budget
                                  "hold_s": 60.0, "llm_timeout_s": 30.0, "llm_retries": 1,
                                  # 2026-11-27 WangZX: template write-back on task success
-                                 "learn": True, "learn_n0_offline": 10.0, "learn_n0_online": 3.0}},
+                                 "learn": True, "learn_n0_offline": 10.0, "learn_n0_online": 3.0},
+                      # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
+                      "observation_max_age_s": 20.0},
     },
     # *****
     # Date: 2026-11-19
@@ -744,6 +746,7 @@ _DEFAULTS = {
             "min_period_s": 2.0,
             "w_geo": 1.0,
             "w_sem": 0.0,
+            "room_min_target_samples": 30,
             "distance_decay_per_m": 0.25,
             "unreachable_factor": 0.5,
             "auto_goto": False,
@@ -785,16 +788,23 @@ _DEFAULTS = {
             "snap_radius_m": 1.5,
             "simplify_tol_m": 0.10,
             "replan_period_s": 1.0,
+            "topology_enabled": True,
+            "topology_topic": "/rtabmap/mapGraph",
+            "topology_start_snap_m": 1.0,
+            "topology_goal_snap_m": 0.8,
         },
         "auto": {
             "start_enabled": True,
             "poll_hz": 5.0,
             "candidate_wait_s": 8.0,
+            "min_candidate_utility": 0.0,
             "max_failures": 2,
             "blacklist_radius_m": 0.5,
             "lookahead_m": 0.4,
             "goal_tol_m": 0.3,
             "stuck_frames": 5,
+            "progress_radius_m": 0.2,
+            "progress_timeout_s": 12.0,
             "path_wait_s": 5.0,
         },
         # *****
