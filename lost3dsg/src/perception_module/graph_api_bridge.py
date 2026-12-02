@@ -2700,11 +2700,28 @@ def get_exploration_candidates():
     node = get_node()
     payload = getattr(node, "latest_exploration_candidates", None) if node else None
     received = getattr(node, "exploration_candidates_stamp", 0.0) if node else 0.0
+    # *****
+    # Date: 2026-12-02
+    # Editor: WangZX
+    # Remark: The controller's own state (current goto target, skipped viewpoints) travels with the ranking,
+    #         so the ObjectNav inspector marks the frontier the robot actually drives to, as the BEV does.
+    #         info_gain's best_id is only the top of the ranking; the controller skips reached / blacklisted
+    #         points, prefers reachable ones and keeps its goto while the ranking changes under it.
+    # *****
+    controller = None
+    bev = getattr(node, "ros_bev", None) if node else None
+    if bev is not None:
+        try:
+            with bev.lock:
+                controller = dict(bev.exploration_status) if bev.exploration_status else None
+        except Exception:                                   # noqa: BLE001 - the ranking alone still renders
+            controller = None
     return JSONResponse(content={
         "available": payload is not None,
         "received_at": received or None,
         "age_s": round(max(0.0, time.time() - received), 2) if received else None,
         "data": payload,
+        "controller": controller,
     })
 
 

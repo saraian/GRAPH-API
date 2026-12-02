@@ -2191,7 +2191,17 @@ function render(payload){
  fields.innerHTML=['label','color','material','description'].map(k=>`<div class="field"><div class="key">${k}${k==='label'?' · required':''}</div><div class="value">${esc(show(tf[k]))}</div></div>`).join('')+
    `<div class="field"><div class="key">Ontology alignment</div><div class="value">${esc(targetAlignmentText)}</div><div class="muted">${esc(ta?.evidence||'')}</div></div>`+
    `<div class="field"><div class="key">Likely target room</div><div class="value">${esc(targetRoomText)}</div><div class="muted">${esc(roomEvidence)}</div></div>`;
- const cs=d.candidates||[]; document.getElementById('summary').textContent=`${cs.length} viewpoints · best_id ${d.best_id??'—'} · w_sem ${d.weights?.w_sem??'—'} · SUN prior ${d.room_prior_status||'—'}`;
+ const cs=d.candidates||[];
+ // 2026-12-02 WangZX: "selected" = the frontier the controller drives to, by the BEV's rule: during a goto the
+ // candidate within 0.5 m of its target, otherwise the highest-utility one it does not skip. best_id (top of
+ // the ranking) is shown separately as "top utility".
+ const xs=payload.controller||null, xt=(xs&&Array.isArray(xs.target)&&xs.target.length>=2)?xs.target:null;
+ const skipR=Number.isFinite(Number(xs?.skip_radius_m))?Number(xs.skip_radius_m):0.5;
+ const skipped=c=>Array.isArray(c.viewpoint)&&(xs?.skipped||[]).some(b=>Math.hypot(c.viewpoint[0]-b[0],c.viewpoint[1]-b[1])<=skipR);
+ let chosen=null;
+ if(xt){let dBest=0.5;cs.forEach(c=>{const v=c.viewpoint;if(!Array.isArray(v))return;const dd=Math.hypot(v[0]-xt[0],v[1]-xt[1]);if(dd<=dBest){dBest=dd;chosen=c.id;}});}
+ else{let u=-Infinity;cs.forEach(c=>{const cu=Number(c.utility);if(Array.isArray(c.viewpoint)&&isFinite(cu)&&cu>u&&!skipped(c)){u=cu;chosen=c.id;}});}
+ document.getElementById('summary').textContent=`${cs.length} viewpoints · selected ${chosen??(xt?'goto target not in ranking':'—')} · top utility ${d.best_id??'—'} · w_sem ${d.weights?.w_sem??'—'} · SUN prior ${d.room_prior_status||'—'}`;
  if(!cs.length){document.getElementById('frontiers').innerHTML='<div class="muted">No frontier candidates have been published yet.</div>';return;}
  document.getElementById('frontiers').innerHTML=cs.map(c=>{
    // 2026-11-26 WangZX: anchor cache on -> rows carry anchor_score / carrier / room_type / checked; sort by it
@@ -2218,7 +2228,7 @@ function render(payload){
      ?`expected ${String(expectedRoom.room_type||'').replaceAll('_',' ')} (${(Number(expectedRoom.probability||0)*100).toFixed(1)}% in SUN RGB-D) ↔ waypoint ${String(re.waypoint_room||'').replaceAll('_',' ')} · cosine ${Number(re.cosine_similarity||0).toFixed(3)}`
      :re?.status==='embedding_unavailable'?'Room embedding unavailable; contribution neutral'
      :c.room_type?'No aligned SUN RGB-D room evidence':'Waypoint not assigned to a known room; contribution neutral';
-   return `<article class="frontier ${c.id===d.best_id?'best':''}"><div class="row"><b>${kind} ${esc(c.id)}${c.id===d.best_id?' · selected':''}</b><span class="pill">Semantic ${Number(c.sem_gain||0).toFixed(3)} ${anc?'(anchor: b0 x carrier)':`(LOST ${Number(c.lost_sem_gain||0).toFixed(3)} + room ${Number(c.room_gain||0).toFixed(3)})`}</span></div>
+   return `<article class="frontier ${c.id===chosen?'best':''}"><div class="row"><b>${kind} ${esc(c.id)}${c.id===chosen?' · selected':''}${c.id===d.best_id&&c.id!==chosen?' · top utility':''}${skipped(c)?' · skipped':''}</b><span class="pill">Semantic ${Number(c.sem_gain||0).toFixed(3)} ${anc?'(anchor: b0 x carrier)':`(LOST ${Number(c.lost_sem_gain||0).toFixed(3)} + room ${Number(c.room_gain||0).toFixed(3)})`}</span></div>
      <div class="muted">Utility ${esc(c.utility)} · geometric gain ${esc(c.geo_gain_bits)} bits · robot distance ${esc(c.distance_m)} m · reachable ${c.reachable?'yes':'no'} · room ${esc(c.room_type||'unknown')} (${esc(c.room_id||'—')})</div><div class="muted">Room similarity: ${esc(roomEvidence)}</div>${body}</article>`;
  }).join('');
 }
