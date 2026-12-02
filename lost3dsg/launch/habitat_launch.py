@@ -88,7 +88,8 @@ def _nav2_nodes():
     with open(config_path, encoding="utf-8") as stream:
         cfg = yaml.safe_load(stream) or {}
     task = cfg.get("task") or {}
-    if (task.get("executor") or "nav2") != "nav2" or task.get("mode", "Building") == "Building":
+    # 2026-12-02 WangZX: executor hybrid needs the Nav2 stack too
+    if (task.get("executor") or "hybrid") not in ("nav2", "hybrid") or task.get("mode", "Building") == "Building":
         return []
     from nav2_common.launch import RewrittenYaml
 

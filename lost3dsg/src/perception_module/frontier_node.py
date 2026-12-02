@@ -74,7 +74,7 @@ def _node_class():
             bev = cfg.get("bev") or {}
             self.base = bev.get("base_frame", "base_link")
             self.map_topic = bev.get("map_topic", "/rtabmap/map")
-            nav2 = (task.get("executor") or "nav2") == "nav2"
+            nav2 = (task.get("executor") or "hybrid") in ("nav2", "hybrid")   # 2026-12-02 WangZX: + hybrid
             self.active = (self.enabled or nav2) and self.task_mode != "Building"
             if not self.active:
                 self.get_logger().info(

@@ -708,6 +708,8 @@ class CtrlHandler(BaseHTTPRequestHandler):
                                   # whenever the actual frontier is still beyond that waypoint.
                                   "partial": bool(body.get("partial", False)),
                                   "stationary": bool(body.get("stationary", False)),
+                                  # 2026-12-02 WangZX: driver of this segment under executor hybrid
+                                  "mode": str(body.get("mode") or ""),
                                   "points": [[float(q[0]), float(q[1])] for q in pts],
                                   "received": time.monotonic()}
                 self._json({"success": True, "seq": body["seq"], "points": len(pts)})
@@ -723,7 +725,7 @@ class CtrlHandler(BaseHTTPRequestHandler):
                 snapshot = CTRL.revisit or {}
                 active = snapshot.get("active") or {}
                 key = (active.get("seq"), active.get("partial_scan_count", 0))
-                if (snapshot.get("executor") != "nav2"
+                if (snapshot.get("executor") not in ("nav2", "hybrid")
                         or active.get("phase") != "travel"
                         or (body["seq"], body["segment"]) != key):
                     self._json({"success": False, "message": "inactive Nav2 segment"}, code=409)
@@ -1280,7 +1282,7 @@ REVISIT_MAX_FRAMES = int(os.environ.get("FEED_REVISIT_MAX_FRAMES",
 # *****
 task_cfg = CFG.get("task", {}) if isinstance(CFG, dict) else {}
 TASK_MODE = str(task_cfg.get("mode") or "Building")
-TASK_EXECUTOR = str(task_cfg.get("executor") or "nav2")
+TASK_EXECUTOR = str(task_cfg.get("executor") or "hybrid")
 TASK_MAX_DURATION_S = float(task_cfg.get("max_duration_s") or 0.0)
 TASK_TARGET = str((task_cfg.get("objectnav") or {}).get("target") or "")
 UNKNOWN_SCENE_TASK = TASK_MODE != "Building"
@@ -2167,7 +2169,7 @@ class TaskExecutor:
         self.path_wait_since = None
         self.stuck = 0
         self.nav2_step_at = None
-        if executor == "nav2":
+        if executor in ("nav2", "hybrid"):
             self.nav2_twist = (0.0, 0.0)
             self.nav2_contact = None
             self.nav2_robot_radius = float(_frontier_cfg.get("robot_radius_m", 0.2))
@@ -2199,9 +2201,9 @@ class TaskExecutor:
         # Remark: Executor "primitive" is implemented: the path comes from exploration_controller_node (grid
         #         planner on the rtabmap map) through POST /goto_path, and path_follower drives the agent.
         # *****
-        if self.executor not in ("navmesh", "primitive", "nav2"):
+        if self.executor not in ("navmesh", "primitive", "nav2", "hybrid"):
             return self._refuse(target_ros, f"task.executor={self.executor} is not a known executor "
-                                            "(navmesh | primitive | nav2)")
+                                            "(navmesh | primitive | nav2 | hybrid)")
         self.revisits_requested += 1
         self.leg = {"frames": 0}
         self.scan_left = 0
@@ -2335,6 +2337,31 @@ class TaskExecutor:
                 return "unreachable"
         return None
 
+    # *****
+    # Date: 2026-12-02
+    # Editor: WangZX
+    # Remark: Executor "hybrid": the controller names each segment's driver in POST /goto_path ("mode"): "nav2"
+    #         (velocity commands through /nav2_motion) or "primitive" (a grid path, partial toward unmapped goals).
+    #         A Nav2 segment the controller hands to the grid planner switches here on the next path message;
+    #         the stuck counter and the progress timer restart with the new driver, the motion budget does not.
+    # *****
+    def _travel_hybrid(self, agent, revisit):
+        key = (revisit.seq, revisit.partial_scan_count)
+        msg = CTRL.goto_path
+        mode = (msg.get("mode") or "nav2") if msg is not None and (msg["seq"], msg["segment"]) == key else None
+        if mode is not None and mode != self.leg.get("mode"):
+            if self.leg.get("mode") is not None:
+                print(f"[feed] TASK goto #{revisit.seq}.{revisit.partial_scan_count}: driver "
+                      f"{self.leg['mode']} -> {mode}", flush=True)
+            self.leg = {"frames": self.leg.get("frames", 0), "mode": mode}
+            self.stuck = 0
+            self.path_ros = []
+            self.path_seen_at = None
+            self.nav2_twist = (0.0, 0.0)
+        if mode == "primitive":
+            return self._travel_primitive(agent, revisit)
+        return self._travel_nav2(agent, revisit)
+
     def _travel_retrace(self, agent, revisit):
         from habitat_sim.utils.common import quat_rotate_vector
         before = agent.get_state()
@@ -2360,7 +2387,7 @@ class TaskExecutor:
     def planned_path_ros(self, agent):
         """Remaining primitive path from the robot, as ROS [x, y, z] points; [] when not travelling."""
         r = self.revisit
-        if self.executor not in ("primitive", "nav2") or r is None or r.phase != RevisitState.TRAVEL or not self.path_ros:
+        if self.executor not in ("primitive", "nav2", "hybrid") or r is None or r.phase != RevisitState.TRAVEL or not self.path_ros:
             return []
         pos = habitat_pose_to_ros(agent.get_state().position)[0]
         z = round(float(pos[2]), 3)
@@ -2369,7 +2396,7 @@ class TaskExecutor:
 
     def step(self, agent):
         r = self.revisit
-        if self.executor == "nav2":
+        if self.executor in ("nav2", "hybrid"):
             self.nav2_twist = (0.0, 0.0)
         if self.house_done or r is None:
             return                      # idle: stand still, frames keep shipping
@@ -2385,6 +2412,8 @@ class TaskExecutor:
                 verdict = self._travel_primitive(agent, r)
             elif self.executor == "nav2":
                 verdict = self._travel_nav2(agent, r)
+            elif self.executor == "hybrid":
+                verdict = self._travel_hybrid(agent, r)
             else:
                 verdict = _move_navigate(self.sim, agent, r.target_hab, self.follower, self.leg)
             r.frames_travelled = self.leg["frames"]
@@ -2846,14 +2875,15 @@ def main(sim=None, session_context=None, runtime=None):
         requested = ros_to_habitat(ros)
         target = requested
         snap_distance = 0.0
-        retrace = bool(p.get("retrace")) and isinstance(tour, TaskExecutor) and tour.executor == "nav2"
+        retrace = bool(p.get("retrace")) and isinstance(tour, TaskExecutor) and tour.executor in ("nav2", "hybrid")
         if retrace:
             current = agent.get_state().position
             if (os.environ.get("FEED_POSE_SOURCE", "simulator").strip().lower() != "simulator"
                     or np.linalg.norm(requested - current) > 0.55):
                 tour._refuse(ros, "local retrace requires a nearby goal in simulator coordinates")
                 return
-        if sim.pathfinder.is_loaded and getattr(tour, "executor", None) != "nav2":
+        # 2026-12-02 WangZX: hybrid, like nav2, does not snap goals to the ground-truth navmesh
+        if sim.pathfinder.is_loaded and getattr(tour, "executor", None) not in ("nav2", "hybrid"):
             snapped = np.asarray(sim.pathfinder.snap_point(requested), dtype=np.float64)
             if not np.all(np.isfinite(snapped)):
                 print(f"[feed] goto refused: ROS ({ros[0]:.2f}, {ros[1]:.2f}, {ros[2]:.2f}) "
@@ -3034,7 +3064,7 @@ def main(sim=None, session_context=None, runtime=None):
             # *****
             if UNKNOWN_SCENE_TASK:
                 CTRL.revisit["executor"] = tour.executor
-                CTRL.revisit["planned_path"] = (tour.planned_path_ros(agent) if tour.executor in ("primitive", "nav2")
+                CTRL.revisit["planned_path"] = (tour.planned_path_ros(agent) if tour.executor in ("primitive", "nav2", "hybrid")
                                                 else _goto_path_ros(sim, agent, tour.revisit))
 
         # OWNER RULING 20. Checked AFTER the motion and BEFORE the observation, so a frame is
@@ -3216,9 +3246,9 @@ def main(sim=None, session_context=None, runtime=None):
             "base_pos": np.asarray(ag_state.position, dtype=np.float64),
             "base_quat": base_quat_hab,
             **({"base_twist": tour.nav2_twist} if isinstance(tour, TaskExecutor)
-               and tour.executor == "nav2" else {}),
+               and tour.executor in ("nav2", "hybrid") else {}),
             **({"nav2_contact": tour.nav2_contact} if isinstance(tour, TaskExecutor)
-               and tour.executor == "nav2" and tour.nav2_contact is not None else {}),
+               and tour.executor in ("nav2", "hybrid") and tour.nav2_contact is not None else {}),
             "t": time.time(),
             # GA-121. THE IDENTITY OF THIS FRAME, so a detection can say which frame it came from.
             #

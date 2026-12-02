@@ -105,8 +105,10 @@ def parser():
                                   "Unknown-scene tasks have no fixed tour and no prior map; the agent waits for /action commands")
             sub.add_argument("--target", metavar="CATEGORY",
                              help="object category to search for with --task ObjectNav, for example chair (optional)")
-            sub.add_argument("--executor", choices=("primitive", "navmesh", "nav2"),
-                             help="motion executor for Exploration or ObjectNav (default: nav2)")
+            sub.add_argument("--executor", choices=("hybrid", "primitive", "navmesh", "nav2"),
+                             help="motion executor for Exploration or ObjectNav (default: hybrid = Nav2 where "
+                                  "the goal is reachable on the mapped floor, the grid planner with partial paths "
+                                  "toward unmapped goals or after a Nav2 failure)")
         else:
             sub.add_argument("--container", metavar="NAME", help="private PAL container name; otherwise use local settings")
             sub.add_argument("--resume", action="store_true", help="reuse the current TIAGO session and output; does not restart an old run ID")

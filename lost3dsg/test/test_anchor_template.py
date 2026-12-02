@@ -539,3 +539,67 @@ def test_found_anchor_aligner_maps_found_alignment():
     assert a.align("banana") is None
     a.align("office chair")
     assert calls.count("office chair") == 1                                # cached
+
+
+# *****
+# Date: 2026-12-02
+# Editor: WangZX
+# Remark: FOUND size database as an extra envelope source, aligned names in the size lookup, and the
+#         disjointness verdict of FoundAnchorAligner.
+# *****
+def test_extra_envelope_source_fills_an_unknown_label():
+    at.clear_envelope_sources()
+    try:
+        assert at.found_priors("zorbulator", [], V)["size_class"] is None
+        at.register_envelope_source(lambda name: env((0.5, 0.6, 1.5), (0.8, 0.9, 2.0), n=40)
+                                    if name == "zorbulator" else None)
+        at.register_envelope_source(lambda name: 1 / 0)                       # a broken source is skipped
+        f = at.found_priors("zorbulator", [], V)
+        assert f["size_class"] == "large" and f["anchor_mode_hint"] == "region" and f["size_support_n"] == 40
+    finally:
+        at.clear_envelope_sources()
+
+
+def test_init_uses_aligned_names_and_envelope_keys_for_the_size(tmp_path, monkeypatch):
+    import types
+    seen = []
+    real = at.found_priors
+
+    def spy(label, aliases=(), vocab=None):
+        seen.append(list(aliases))
+        return real(label, aliases, vocab)
+
+    monkeypatch.setattr(at, "found_priors", spy)
+    aligner = types.SimpleNamespace(
+        align=lambda label: {"label": "sofa", "aliases": ["settee"], "envelope_keys": ["sofa_bed"],
+                             "align_score": 0.9},
+        envelope=lambda name: None)
+    cache = ac.AnchorCache(tmp_path / "none.json", tmp_path / "online.json")
+    try:
+        ac.init_target("couch", cache, compat=dict(COMPAT, sofa={"living room": 400}), aligner=aligner,
+                       log=lambda m: None, online_llm=False)
+    finally:
+        at.clear_envelope_sources()
+    assert any({"sofa", "settee", "sofa_bed"} <= set(a) for a in seen)
+
+
+def test_found_anchor_aligner_disjoint_verdicts():
+    import types
+    import found_anchor_aligner as faa
+    classes = {"bed": "Bed", "sofa": "Sofa", "couch": "Sofa", "banana": None, "thing": "Thing"}
+
+    class Inner:
+        def align(self, label):
+            return types.SimpleNamespace(aligned=classes.get(label), score=0.9, evidence="", iri=None)
+
+        def disjoint(self, a, b):
+            if "Thing" in (a, b):
+                raise KeyError(a)
+            return {a, b} == {"Bed", "Sofa"}
+
+    a = faa.FoundAnchorAligner(Inner())
+    assert a.disjoint("bed", "sofa")[0] is True
+    assert a.disjoint("couch", "sofa")[0] is False                            # same class
+    assert a.disjoint("banana", "sofa")[0] is None                            # not aligned: no verdict
+    assert a.disjoint("thing", "sofa")[0] is None                             # unknown to the index
+    assert faa.FoundAnchorAligner(types.SimpleNamespace(align=Inner().align)).disjoint("bed", "sofa")[0] is None

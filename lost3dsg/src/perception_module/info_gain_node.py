@@ -256,6 +256,8 @@ def _node_class():
             self.room_labels = {}
             self.room_polygons = {}
             self.confirm = {}
+            self.veto_aligner = None          # 2026-12-02 WangZX: FOUND disjointness veto (disjoint_veto)
+            self.vetoed = {}
             self.removal_range = float(perception.get("fov_max_depth_m", 1.8))
             self.scan_done = threading.Event()
             if self.anchor_enabled:
@@ -310,7 +312,8 @@ def _node_class():
             else:
                 self.create_subscription(OccupancyGrid, self.map_topic, self.on_map, latched)
             self.create_subscription(String, FRONTIERS_TOPIC, self.on_frontiers, latched)
-            if (self.task.get("executor") or "nav2") == "nav2":
+            # 2026-12-02 WangZX: executor hybrid also drives with Nav2 (and asks for sampled viewpoints)
+            if (self.task.get("executor") or "hybrid") in ("nav2", "hybrid"):
                 self.create_subscription(String, "/exploration/status", self.on_exploration_status, latched)
                 self.create_subscription(OccupancyGrid, "/graphapi/nav2_map", self.on_navigation_map, latched)
             planner_cfg = ((cfg.get("exploration") or {}).get("planner") or {})
@@ -616,6 +619,39 @@ def _node_class():
             for row in objects_in_camera_view(robot_xy, self.sem_context.get("objects"), camera):
                 if at.bind_carrier(row.get("label", "")) and row.get("object_id"):
                     self.anchor_gain.checked.add(row["object_id"])
+
+        # *****
+        # Date: 2026-12-02
+        # Editor: WangZX
+        # Remark: task.objectnav.disjoint_veto (default on, needs FOUND's aligner): a match whose label aligns to a
+        #         class FOUND's ontology declares disjoint with the target's class (owl:disjointWith /
+        #         AllDisjointClasses over subClassOf; e.g. an armchair for the target sofa, which the embedding
+        #         similarity can pass) is dropped before the VLM confirmation, so it costs no VLM call and cannot
+        #         be accepted when the VLM is unavailable. Labels that do not align are never vetoed.
+        # *****
+        def disjoint_veto(self, row):
+            if not bool((self.task.get("objectnav") or {}).get("disjoint_veto", True)):
+                return False
+            label = str(row.get("label") or "").split("#", 1)[0].strip()
+            key = (row.get("object_id"), label)
+            if key in self.vetoed:
+                return self.vetoed[key]
+            inner = self.sem_context.get("ontology_aligner")
+            if inner is None or not callable(getattr(inner, "disjoint", None)):
+                return False
+            if self.veto_aligner is None:
+                from found_anchor_aligner import FoundAnchorAligner
+                self.veto_aligner = FoundAnchorAligner(inner)
+            target = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+            if not label or label.casefold() == str(target or "").casefold():
+                self.vetoed[key] = False
+                return False
+            verdict, why = self.veto_aligner.disjoint(label, target)
+            self.vetoed[key] = bool(verdict)
+            if verdict:
+                self.get_logger().info(f"[HyLR][VETO] {row.get('object_id')} {label!r} is not a {target!r}: "
+                                       f"FOUND disjoint classes ({why}); no VLM check")
+            return bool(verdict)
 
         def confirm_target(self, row):
             """VLM multiple choice between the target and its confusable classes on the object's crop.
@@ -994,6 +1030,7 @@ def _node_class():
                            and row.get("label_similarity", 0.0) >= label_threshold
                            and all((row.get("evidence") or {}).get(key) for key in required_fields)]
                 passing.sort(key=lambda row: (row.get("distance_m") or 0.0, -row.get("lost_similarity", 0.0)))
+                passing = [row for row in passing if not self.disjoint_veto(row)]   # 2026-12-02 WangZX
                 found = passing[0] if passing else None
                 # *****
                 # Date: 2026-11-25

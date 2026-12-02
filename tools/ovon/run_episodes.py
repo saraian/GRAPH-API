@@ -476,8 +476,8 @@ def main(argv=None):
     run.add_argument("--timeout", type=int, default=1200,
                      help="seconds per run; a timed-out run is killed and scored as it stands")
     run.add_argument("--config", default="", help="run config to pass to --config")
-    run.add_argument("--executor", default="", choices=("", "nav2", "primitive", "navmesh"),
-                     help="ObjectNav motion executor; empty = task.executor of the config (nav2)")
+    run.add_argument("--executor", default="", choices=("", "hybrid", "nav2", "primitive", "navmesh"),
+                     help="ObjectNav motion executor; empty = task.executor of the config (hybrid)")
     run.add_argument("--local", default="", help="alternate config/local.yaml")
     run.add_argument("--dry-run", action="store_true")
     run.set_defaults(func=cmd_run)

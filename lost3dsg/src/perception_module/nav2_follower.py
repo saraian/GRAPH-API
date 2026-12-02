@@ -5,7 +5,14 @@ import time
 
 
 class Nav2Follower:
-    def __init__(self, node, world, post, goal_tol):
+    # *****
+    # Date: 2026-12-02
+    # Editor: WangZX
+    # Remark: on_failure(key, error) -> bool: executor hybrid hands a failed Nav2 segment (status 6: no global
+    #         plan into unmapped space, or a stop short of the goal) to the grid planner. When it returns True
+    #         the failure is not reported to the feed, so the goto continues instead of ending as unreachable.
+    # *****
+    def __init__(self, node, world, post, goal_tol, on_failure=None):
         from action_msgs.msg import GoalStatus
         from geometry_msgs.msg import Twist
         from nav_msgs.msg import Path
@@ -16,6 +23,7 @@ class Nav2Follower:
         self.world = world
         self.post = post
         self.goal_tol = goal_tol
+        self.on_failure = on_failure
         self.goal_type = NavigateToPose.Goal
         self.success_status = GoalStatus.STATUS_SUCCEEDED
         self.client = ActionClient(node, NavigateToPose, "/navigate_to_pose")
@@ -104,7 +112,10 @@ class Nav2Follower:
             return
         self.action_key, self.handle, self.running = None, None, False
         if key == self.key:
-            self.publish({"result": "failed" if error else "reached", "error": error})
+            if error and self.on_failure is not None and self.on_failure(key, error):
+                self.key = None                     # the grid planner owns this segment now
+            else:
+                self.publish({"result": "failed" if error else "reached", "error": error})
         self.dispatch()
 
     def on_velocity(self, msg):
@@ -122,7 +133,8 @@ class Nav2Follower:
         seq, segment = self.key
         points = [[pose.pose.position.x, pose.pose.position.y] for pose in msg.poses]
         try:
-            self.post("/goto_path", {"seq": seq, "segment": segment, "points": points}, timeout=0.2)
+            self.post("/goto_path", {"seq": seq, "segment": segment, "points": points, "mode": "nav2"},
+                      timeout=0.2)
         except (OSError, ValueError) as exc:
             self.node.get_logger().warn(f"Habitat Nav2 plan display failed: {exc}", throttle_duration_sec=3.0)
 

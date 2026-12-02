@@ -678,7 +678,8 @@ _DEFAULTS = {
         # Editor: WangZX
         # Remark: Nav2 plans and drives from the RTAB-Map grid in Exploration / ObjectNav by default.
         # *****
-        "executor": "nav2",          # nav2 | primitive (grid planner) | navmesh (ground-truth follower)
+        # 2026-12-02 WangZX: default hybrid (Nav2 on mapped floor + grid planner toward unmapped goals)
+        "executor": "hybrid",        # hybrid | nav2 | primitive (grid planner) | navmesh (ground-truth follower)
         "max_duration_s": 1800.0,    # timeout fallback for task modes; unused by Building
         # *****
         # Date: 2026-11-24
@@ -704,7 +705,11 @@ _DEFAULTS = {
                                  # 2026-11-27 WangZX: template write-back on task success
                                  "learn": True, "learn_n0_offline": 10.0, "learn_n0_online": 3.0},
                       # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
-                      "observation_max_age_s": 20.0},
+                      "observation_max_age_s": 20.0,
+                      # 2026-12-02 WangZX: FOUND disjointness veto on target matches
+                      "disjoint_veto": True,
+                      # 2026-12-02 WangZX: re-observation on arrival off (pre-merge rule)
+                      "arrival_reobserve": False},
     },
     # *****
     # Date: 2026-11-19

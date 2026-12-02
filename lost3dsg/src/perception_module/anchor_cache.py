@@ -250,6 +250,9 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
     if aligned:
         log(f"[HyLR][ALIGN] {label!r} -> {aligned.get('label') or aligned.get('class_iri')} "
             f"(score {aligned.get('align_score')})")
+    # 2026-12-02 WangZX: FOUND's size database as an extra envelope source (see anchor_template._envelope)
+    if aligner is not None and callable(getattr(aligner, "envelope", None)):
+        at.register_envelope_source(aligner.envelope)
     else:
         log(f"[HyLR][ALIGN] {label!r} -> {at.norm_key(label)} (no ontology aligner: label key)")
     tmpl, how, score = at.lookup(templates, label, embed_fn, nn_threshold)
@@ -262,12 +265,14 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
                     break
     res = {"label": label, "how": how, "score": score, "llm_calls": 0, "adjustments": [], "reason": None}
     names = [label] + ([aligned.get("label")] + list(aligned.get("aliases") or []) if aligned else [])
+    # 2026-12-02 WangZX: size lookups also use the aligned names and FOUND's same-concept envelope keys
+    size_aliases = [n for n in names[1:] + list((aligned or {}).get("envelope_keys") or []) if n]
     sun_prior, sun_ev = at.sun_region_prior(names, compat, v, sun_min_samples) if compat else (None, None)
     if tmpl is not None:
         log(f"[HyLR][TEMPLATE] hit={how} score={score} agreement={tmpl['provenance'].get('agreement')} "
             f"origin={tmpl['provenance'].get('origin')}")
         res.update(mode="T", template=tmpl, hypotheses=at.hypotheses_from_template(tmpl))
-    elif sun_prior is not None and at.found_priors(label, vocab=v).get("anchor_mode_hint") == "region":
+    elif sun_prior is not None and at.found_priors(label, size_aliases, v).get("anchor_mode_hint") == "region":
         # 2026-12-02 WangZX: a large target is scored by its room alone, and SUN RGB-D supplies that prior
         log(f"[HyLR][TEMPLATE] miss, region-mode target with SUN RGB-D support -> mode S (no LLM)")
         res.update(mode="S", template=at.generic_prior(label, v, reason="sunrgbd"), hypotheses=[])
@@ -276,7 +281,7 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
         timing = res["timing"] = {}     # 2026-11-26 WangZX: mode L timing, kept on failure too
         try:
             res.update(_mode_l(label, cache, llm_fn, embed_fn, wait_scan, snapshot_fn, out_dir, log, v,
-                               templates, scene_labels, timing))
+                               templates, scene_labels, timing, size_aliases))
             res["mode"] = "L"
         except Exception as exc:          # noqa: BLE001 - the episode still starts (spec fallback)
             res.update(_fallback(label, templates, embed_fn, v, f"{type(exc).__name__}: {exc}"))
@@ -327,7 +332,7 @@ def _fallback(label, templates, embed_fn, vocab, reason):
 
 
 def _mode_l(label, cache, llm_fn, embed_fn, wait_scan, snapshot_fn, out_dir, log, v, templates, scene_labels,
-            timing=None):
+            timing=None, size_aliases=()):
     # *****
     # Date: 2026-11-26
     # Editor: WangZX
@@ -341,7 +346,7 @@ def _mode_l(label, cache, llm_fn, embed_fn, wait_scan, snapshot_fn, out_dir, log
     timing["scan_wait_s"] = round(time.perf_counter() - t_scan, 2)
     snapshot = (snapshot_fn() if snapshot_fn else None) or {}
     seeds = _seed_aliases(label, v)
-    found = at.found_priors(label, seeds, v)
+    found = at.found_priors(label, seeds + [n for n in size_aliases if n not in seeds], v)
     found["confusable_candidates"] = at.confusable_candidates(
         label, labels_pool(templates, scene_labels, v), embed_fn, exclude=seeds)
     system, user = prompt_b(label, found, seeds, found["confusable_candidates"], snapshot, v)

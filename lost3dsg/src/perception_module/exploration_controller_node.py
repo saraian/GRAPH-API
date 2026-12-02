@@ -175,7 +175,24 @@ def _node_class():
             task = cfg.get("task") or {}
             self.task_mode = str(task.get("mode") or "Building")
             # Named task_executor: rclpy.Node already has an `executor` property (assigning it raises).
-            self.task_executor = str(task.get("executor") or "nav2")
+            self.task_executor = str(task.get("executor") or "hybrid")
+            # *****
+            # Date: 2026-12-02
+            # Editor: WangZX
+            # Remark: Executor "hybrid" (default) fuses Sara's Nav2 driving with the grid planner of executor
+            #         "primitive". Candidate choice is primitive's (a frontier not yet reachable through mapped
+            #         free space is still chosen, its utility already scaled by unreachable_factor), and each goto
+            #         segment picks its driver: Nav2 when the goal is reachable on the mapped floor, else the grid
+            #         planner, whose partial path drives to the edge of mapped space, rescans there and replans
+            #         (the "try"). A Nav2 failure (status 6) hands the same goto to the grid planner instead of
+            #         ending it. Executor "nav2" alone skipped every unmapped-side frontier and fell back to
+            #         sampled viewpoints inside the explored rooms.
+            # *****
+            self.uses_nav2 = self.task_executor in ("nav2", "hybrid")
+            self.hybrid_key = None            # (seq, segment) whose driver was chosen
+            self.hybrid_mode = None           # "nav2" | "primitive" for hybrid_key
+            self.hybrid_primitive_seqs = set()  # gotos whose Nav2 attempt failed: grid planner from then on
+            self.known_cost, self.known_info, self.known_key = None, None, None
             ecfg = cfg.get("exploration") or {}
             acfg = ecfg.get("auto") or {}
             self.pparams = planner_params(ecfg.get("planner") or {})
@@ -269,6 +286,17 @@ def _node_class():
             # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
             self.observation_max_age = float(objectnav.get(
                 "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
+            # *****
+            # Date: 2026-12-02
+            # Editor: WangZX
+            # Remark: arrival_reobserve (default off). Off = the pre-merge rule: the match was already accepted
+            #         (similarity thresholds + VLM confirmation), so arriving at the stand-off (goal tolerance,
+            #         clearance band, clear line to the box) ends the task. On = Sara's rule: a detection captured
+            #         after the approach started must arrive within observation_max_age_s. With a ~20 s remote VLM
+            #         per perception cycle that detection almost never comes in time, and the robot cycled stand-off
+            #         goals beside a sofa it had reached (00813, 2026-12-02).
+            # *****
+            self.arrival_reobserve = bool(objectnav.get("arrival_reobserve", False))
             self.visited = []
             # Goto bookkeeping
             self.planned_key = None
@@ -308,9 +336,11 @@ def _node_class():
                 self.create_subscription(MapGraph, self.topology_topic, self.on_rtabmap_graph, latched)
             self.create_timer(self.poll_period, self.tick)
             self.nav2_follower = None
-            if self.task_executor == "nav2":
+            if self.uses_nav2:
                 from nav2_follower import Nav2Follower
-                self.nav2_follower = Nav2Follower(self, self.world, self._http, self.goal_tol)
+                self.nav2_follower = Nav2Follower(
+                    self, self.world, self._http, self.goal_tol,
+                    on_failure=self.nav2_failed if self.task_executor == "hybrid" else None)
             self.get_logger().info(f"exploration controller active (task={self.task_mode}, executor="
                                    f"{self.task_executor}, feed={self.feed}) planner={self.pparams} "
                                    f"rtabmap_topology={self.topology_enabled} topic={self.topology_topic}")
@@ -368,6 +398,9 @@ def _node_class():
             if active.get("phase") != "travel" or active.get("retrace") or robot is None:
                 return
             key = (active["seq"], active.get("partial_scan_count", 0))
+            if executor == "hybrid":                    # 2026-12-02 WangZX: per-segment driver
+                executor = self.choose_driver(key, active["target_ros"], robot) \
+                    if self.nav2_follower is not None else "primitive"
             if executor == "nav2" and self.nav2_follower is not None:
                 if key != self.planned_key:
                     self.start_nav2_goal(key, active["target_ros"], robot)
@@ -381,7 +414,7 @@ def _node_class():
                 self.get_logger().warn("waiting for Nav2 /navigate_to_pose", throttle_duration_sec=5.0)
                 return
             seq, segment = key
-            if not self.post_path({"seq": seq, "segment": segment, "stationary": stationary}):
+            if not self.post_path({"seq": seq, "segment": segment, "stationary": stationary, "mode": "nav2"}):
                 return
             self.planned_key, self.last_plan = key, time.monotonic()
             if stationary:
@@ -389,6 +422,75 @@ def _node_class():
                 return
             self.nav2_follower.navigate(key, target, robot[:2])
             self.get_logger().info(f"goto #{seq}: Nav2 NavigateToPose ({target[0]:.2f}, {target[1]:.2f})")
+
+        # *****
+        # Date: 2026-12-02
+        # Editor: WangZX
+        # Remark: Executor hybrid helpers. choose_driver fixes the driver of one goto segment: the grid planner
+        #         when this goto already failed under Nav2, when it targets a frontier queued for a topology retry
+        #         or a pose-graph view (graph routes are grid-planner paths), when Nav2 is not up, or when the goal
+        #         has no path through MAPPED free space (Nav2's planner runs with allow_unknown false and can only
+        #         fail there); Nav2 otherwise. nav2_failed is the Nav2Follower hook that switches a failed segment.
+        # *****
+        def known_costmap(self):
+            """Costmap of mapped free space only (allow_unknown off), cached like costmap()."""
+            msg = self.map
+            if msg is None:
+                return None, None
+            info = msg.info
+            key = (msg.header.stamp.sec, msg.header.stamp.nanosec, info.width, info.height, len(self.visited))
+            if key != self.known_key:
+                if info.width <= 0 or info.height <= 0 or len(msg.data) != info.width * info.height:
+                    return None, None
+                grid = np.asarray(msg.data, dtype=np.int16).reshape(info.height, info.width)
+                gi = GridInfo(info.resolution, info.origin.position.x, info.origin.position.y,
+                              _yaw(info.origin.orientation))
+                self.known_cost, _ = build_costmap(grid, gi, dict(self.pparams, allow_unknown=False),
+                                                   self.visited, self.fparams)
+                self.known_info, self.known_key = gi, key
+            return self.known_cost, self.known_info
+
+        def reachable_on_map(self, robot, target):
+            cost, info = self.known_costmap()
+            if cost is None:
+                return False
+            params = dict(self.pparams, allow_unknown=False, snap_radius_m=max(self.goal_tol, 0.3))
+            res, _ = plan_path(cost, info, robot[:2], target[:2], params)
+            return res is not None
+
+        def choose_driver(self, key, target, robot):
+            if key == self.hybrid_key and self.hybrid_mode is not None:
+                return self.hybrid_mode
+            tkey = (round(float(target[0]), 1), round(float(target[1]), 1))
+            if math.dist(target[:2], robot[:2]) <= self.goal_tol:
+                mode, why = "nav2", "scan in place"
+            elif key[0] in self.hybrid_primitive_seqs:
+                mode, why = "primitive", "Nav2 failed on this goto"
+            elif tkey in self.topology_retry_targets or tkey in self.graph_goal_targets:
+                mode, why = "primitive", "RTAB-Map graph route"
+            elif not self.nav2_follower.ready():
+                mode, why = "primitive", "Nav2 not ready"
+            elif self.reachable_on_map(robot, target):
+                mode, why = "nav2", "reachable on the mapped floor"
+            else:
+                mode, why = "primitive", "goal beyond mapped free space"
+            if mode == "primitive" and self.nav2_follower.key is not None:
+                self.nav2_follower.sync(None)           # stop a Nav2 goal of an earlier segment
+            self.hybrid_key, self.hybrid_mode = key, mode
+            self.planned_key = None
+            self.get_logger().info(f"goto #{key[0]}.{key[1]}: driver {mode} ({why})")
+            return mode
+
+        def nav2_failed(self, key, error):
+            """Nav2Follower hook: True = the grid planner takes the segment over (the feed is not told)."""
+            if self.target_found_sent or key != self.hybrid_key:
+                return False
+            self.hybrid_primitive_seqs.add(key[0])
+            self.hybrid_mode = "primitive"
+            self.planned_key = None
+            self.get_logger().warn(f"goto #{key[0]}.{key[1]}: {error}; continuing with the grid planner "
+                                   "(partial path toward the goal)")
+            return True
 
         def post_path(self, body):
             try:
@@ -469,6 +571,7 @@ def _node_class():
                         length = res["length_m"]
             ms = (time.perf_counter() - t0) * 1000.0
             body["segment"] = segment
+            body["mode"] = "primitive"                  # 2026-12-02 WangZX: read by the feed under executor hybrid
             if not self.post_path(body):
                 return
             self.planned_key, self.last_plan = key, time.monotonic()
@@ -583,7 +686,12 @@ def _node_class():
                 target = active.get("target_ros") or [0.0, 0.0, 0.0]
                 self.state.update(phase=active.get("phase"), target=[round(target[0], 2), round(target[1], 2)])
                 executor = st.get("executor") or self.task_executor
-                if auto and executor == "nav2" and self.retarget_frontier(robot, active):
+                # 2026-12-02 WangZX: under hybrid, retarget only Nav2 segments (a grid-planner try toward an
+                # unmapped frontier would otherwise be replaced by any reachable candidate at once)
+                nav2_segment = executor == "nav2" or (
+                    executor == "hybrid" and self.hybrid_mode == "nav2"
+                    and self.hybrid_key == (active.get("seq"), active.get("partial_scan_count", 0)))
+                if auto and nav2_segment and self.retarget_frontier(robot, active):
                     return
                 self.follow_active_goal(active, executor, robot)
                 self.state["message"] = ("AUTO" if auto else "MANUAL") + f" goto #{seq} {active.get('phase')}"
@@ -834,6 +942,18 @@ def _node_class():
                        and approach["seq"] in (None, active["seq"]))
             if matches:
                 approach["seq"] = active["seq"]
+            # 2026-12-02 WangZX: pre-merge arrival rule (see arrival_reobserve)
+            if (not self.arrival_reobserve and robot is not None and approach["seq"] is not None
+                    and math.dist(robot[:2], goal) <= self.goal_tol):
+                box = next((o["bbox"] for o in objects if o["object_id"] == found["object_id"]), found["bbox"])
+                if self.at_observed_object(robot, box):
+                    result = self._http("/action?act=task_done")
+                    if result.get("success"):
+                        self.target_found_sent = True
+                        self.state.update(phase="target_found", target=None, candidate_id=None,
+                                          message=f"ObjectNav: reached {found['label']}")
+                        self.get_logger().info(self.state["message"])
+                    return True
             last = status.get("last") or {}
             reached = (not active and approach["seq"] is not None
                        and last.get("seq") == approach["seq"] and last.get("outcome") == "reached")
@@ -916,7 +1036,7 @@ def _node_class():
                 return
             ranking = got[1] if got else {}
             cands = ranking.get("candidates") or []
-            nav2 = self.task_executor == "nav2"
+            nav2 = self.task_executor == "nav2"         # strict Nav2: reachable candidates only, no grid retries
             # Retry the most recently failed frontier via RTAB-Map's recorded trajectory
             # before the information-gain ranking sends us to another candidate.
             pick = None
@@ -943,7 +1063,7 @@ def _node_class():
                 elapsed = time.monotonic() - self.task_started
                 time_left = self.max_duration_s <= 0.0 or elapsed < self.max_duration_s
                 if time_left:
-                    if nav2:
+                    if self.uses_nav2:                   # 2026-12-02 WangZX: hybrid recovers like nav2
                         now = time.monotonic()
                         if self.nav2_fallback_request is None:
                             self.nav2_fallback_request = now
@@ -1112,6 +1232,9 @@ def _node_class():
             # *****
             out["skipped"] = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in self.blacklist + self.reached]
             out["skip_radius_m"] = self.blacklist_radius
+            out["executor"] = self.task_executor
+            if self.hybrid_key is not None:            # 2026-12-02 WangZX: driver of the current segment
+                out["driver"] = self.hybrid_mode
             if self.nav2_fallback_request is not None:
                 out["viewpoint_request"] = self.nav2_fallback_request
             text = json.dumps(out)

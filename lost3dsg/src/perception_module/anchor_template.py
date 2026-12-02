@@ -109,13 +109,45 @@ def bind_carrier(label, vocab=None):
 # ------------------------------------------------------------------------------------------------
 # Measured size priors (the FOUND part available here)
 # ------------------------------------------------------------------------------------------------
+# *****
+# Date: 2026-12-02
+# Editor: WangZX
+# Remark: Extra envelope sources after data/envelopes.json: callables name -> envelope dict | None, registered
+#         by the anchor cache when FOUND is mounted (FoundAnchorAligner.envelope, FOUND's DimensionDB over
+#         envelopes.ttl + envelopes_ext.ttl). On the 128 OVON val categories the local file plus the aligned
+#         names finds 59 envelopes, FOUND's database 72 (towel, book, washing machine, printer, radiator, ...).
+# *****
+_ENVELOPE_SOURCES = []
+
+
+def register_envelope_source(fn):
+    if callable(fn) and fn not in _ENVELOPE_SOURCES:
+        _ENVELOPE_SOURCES.append(fn)
+
+
+def clear_envelope_sources():
+    del _ENVELOPE_SOURCES[:]
+
+
+def _valid_env(env):
+    return env if env and all(k in env for k in ("small", "mid", "large")) else None
+
+
 def _envelope(name, vocab):
     import envelope_size
-    for cand in (vocab.get("envelope_keys", {}).get(norm_text(name)),
-                 vocab.get("envelope_keys", {}).get(name), name, norm_text(name)):
-        if cand:
-            env = envelope_size.envelope(cand)
-            if env and all(k in env for k in ("small", "mid", "large")):
+    cands = [c for c in (vocab.get("envelope_keys", {}).get(norm_text(name)),
+                         vocab.get("envelope_keys", {}).get(name), name, norm_text(name)) if c]
+    for cand in cands:
+        env = _valid_env(envelope_size.envelope(cand))
+        if env:
+            return env
+    for source in _ENVELOPE_SOURCES:
+        for cand in cands:
+            try:
+                env = _valid_env(source(cand))
+            except Exception:                   # noqa: BLE001 - an extra source never breaks the prior
+                env = None
+            if env:
                 return env
     return None
 

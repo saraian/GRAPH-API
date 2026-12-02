@@ -352,7 +352,9 @@ task:
   # Remark: Nav2 plans and drives from the RTAB-Map grid by default.
   #         It applies to Exploration / ObjectNav only; Building is unaffected.
   # *****
-  executor: nav2          # nav2 plans from RTAB-Map; primitive uses our grid planner; navmesh uses Habitat ground truth
+  # 2026-12-02 WangZX: hybrid = per goto segment, Nav2 when the goal is reachable on the mapped floor, else (and after
+  # a Nav2 failure) the grid planner with partial paths that drive toward the unmapped goal and rescan at its edge
+  executor: hybrid        # hybrid | nav2 (RTAB-Map grid, Nav2) | primitive (our grid planner) | navmesh (Habitat ground truth)
   max_duration_s: 1800    # timeout fallback for task modes (s); /action?act=task_done ends a task earlier
   objectnav:
     target: ''            # ObjectNav target category (overridden by --target)
@@ -421,6 +423,11 @@ task:
     #         detections after arrival. Her semantic_weight is NOT taken: w_sem stays the semantic weight.
     # *****
     observation_max_age_s: 20.0
+    # 2026-12-02 WangZX: drop a match whose label FOUND aligns to a class disjoint with the target's (no VLM call)
+    disjoint_veto: true
+    # 2026-12-02 WangZX: false = task_done on arrival at the stand-off of an accepted match (pre-merge rule);
+    # true = Sara's rule, wait for a detection captured after the approach started (needs fast perception)
+    arrival_reobserve: false
 # *****
 # Date: 2026-11-19
 # Editor: WangZX

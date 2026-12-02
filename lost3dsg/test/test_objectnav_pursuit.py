@@ -258,3 +258,84 @@ def test_success_evidence_room_carrier_and_size():
     assert (ev["rel"], ev["carrier"], ev["supporter"]) == ("on", "bed", "b") and ev["size_class"] == "small"
     ev2 = success_evidence(pillow, [], None)                              # no rooms known, nothing under it
     assert ev2["room_type"] is None and ev2["carrier"] is None
+
+
+# *****
+# Date: 2026-12-02
+# Editor: WangZX
+# Remark: Executor hybrid: per-segment driver choice and the Nav2-failure hand-off to the grid planner.
+# *****
+def _hybrid(reachable=True, ready=True):
+    c = _controller()
+    c.task_executor = "hybrid"
+    c.goal_tol = 0.3
+    c.hybrid_key = c.hybrid_mode = None
+    c.hybrid_primitive_seqs = set()
+    c.topology_retry_targets, c.graph_goal_targets = [], set()
+    c.target_found_sent = False
+    c.planned_key = ("old", 0)
+    stopped = []
+    c.nav2_follower = types.SimpleNamespace(ready=lambda: ready, key=("prev", 0),
+                                            sync=lambda active: stopped.append(active))
+    c.reachable_on_map = lambda robot, target: reachable
+    return c, stopped
+
+
+def test_hybrid_driver_nav2_on_mapped_floor_primitive_beyond_it():
+    c, stopped = _hybrid(reachable=True)
+    assert c.choose_driver((5, 0), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "nav2" and not stopped
+    c.reachable_on_map = lambda robot, target: False
+    assert c.choose_driver((5, 0), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "nav2"          # fixed per segment
+    assert c.choose_driver((5, 1), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "primitive"     # next segment re-decides
+    assert stopped == [None] and c.planned_key is None                                  # old Nav2 goal cancelled
+
+
+def test_hybrid_driver_primitive_for_graph_routes_and_nav2_down():
+    c, _ = _hybrid(reachable=True)
+    c.topology_retry_targets = [(3.0, 0.0)]
+    assert c.choose_driver((6, 0), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "primitive"
+    c, _ = _hybrid(reachable=True, ready=False)
+    assert c.choose_driver((6, 0), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "primitive"
+    c, _ = _hybrid(reachable=False, ready=False)
+    assert c.choose_driver((6, 0), [0.1, 0.0, 0.0], (0.0, 0.0, 0.0)) == "nav2"          # scan in place
+
+
+def test_hybrid_nav2_failure_hands_the_goto_to_the_grid_planner():
+    c, _ = _hybrid(reachable=True)
+    assert c.choose_driver((7, 0), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "nav2"
+    c.planned_key = (7, 0)
+    assert c.nav2_failed((6, 0), "status 6") is False                                    # stale segment
+    assert c.nav2_failed((7, 0), "Nav2 NavigateToPose ended with status 6") is True
+    assert c.hybrid_mode == "primitive" and c.planned_key is None and 7 in c.hybrid_primitive_seqs
+    assert c.choose_driver((7, 1), [3.0, 0.0, 0.0], (0.0, 0.0, 0.0)) == "primitive"     # rest of this goto
+
+
+def test_nav2_follower_failure_hook_suppresses_the_failed_report():
+    import nav2_follower as nf
+    for handled, expect in ((True, []), (False, ["failed"])):
+        f = object.__new__(nf.Nav2Follower)
+        sent = []
+        f.key = f.action_key = (3, 0)
+        f.handle, f.running, f.pending = None, True, None
+        f.on_failure = lambda key, error, h=handled: h
+        f.publish = lambda payload: sent.append(payload["result"])
+        f.finish((3, 0), "Nav2 NavigateToPose ended with status 6")
+        assert sent == expect and (f.key is None) == handled
+
+
+# 2026-12-02 WangZX: pre-merge arrival rule (arrival_reobserve off) vs Sara's re-observation rule
+def test_arrival_at_standoff_ends_the_task_without_a_new_detection():
+    for reobserve, done in ((False, True), (True, False)):
+        c = _controller()
+        c.arrival_reobserve, c.goal_tol, c.target_found_sent = reobserve, 0.3, False
+        c.observation_max_age = 20.0
+        c.candidates = (1.0, {"matching_objects": [dict(BED, observation_stamp=1.0)]})
+        c.object_approach = {"goal": (8.4, 0.5), "object": BED, "sent": 0.0, "seq": 4,
+                             "started_at": 100.0, "confirmation_deadline": None}
+        c.at_observed_object = lambda robot, box: True
+        c.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=200e9))
+        actions = []
+        c._http = lambda path, body=None, timeout=0.5: actions.append(path) or {"success": True}
+        active = {"seq": 4, "phase": "scan", "target_ros": [8.4, 0.5, 0.0], "arrival_stamp": 150.0}
+        assert c.object_step((8.45, 0.5, 0.0), active, {"last": {}}) is True
+        assert (actions == ["/action?act=task_done"]) == done and c.target_found_sent == done
