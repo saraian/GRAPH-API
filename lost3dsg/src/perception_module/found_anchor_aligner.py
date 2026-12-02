@@ -26,6 +26,7 @@ KGAlignerAdapter can be passed in (info_gain_node shares the one it loads for th
 e5 model and the ontology are loaded once per run.
 """
 
+import os
 import re
 
 _CAMEL = re.compile(r"(?<!^)(?=[A-Z])")
@@ -45,7 +46,9 @@ class FoundAnchorAligner:
         self._cache = {}
         self._dims = None                       # FOUND DimensionDB, loaded on the first envelope() call
         self._class = {}                        # label -> aligned class local name | None
+        self._iri = {}                          # aligned class local name -> class IRI
         self._disjoint = {}
+        self._groups = None                     # confusability groups: list of sets of class IRIs
 
     # *****
     # Date: 2026-12-02
@@ -70,10 +73,76 @@ class FoundAnchorAligner:
         key = str(label or "").strip().lower()
         if key not in self._class:
             try:
-                self._class[key] = getattr(self.inner.align(label), "aligned", None) or None
+                res = self.inner.align(label)
+                cls = getattr(res, "aligned", None) or None
+                if cls and getattr(res, "iri", None):
+                    self._iri[cls] = str(res.iri)
+                self._class[key] = cls
             except Exception:                   # noqa: BLE001
                 self._class[key] = None
         return self._class[key]
+
+    # *****
+    # Date: 2026-12-02
+    # Editor: WangZX
+    # Remark: FOUND's confusability groups, read from its retired extension (data/ontology/retired/
+    #         found_home_ext.ttl, or FOUND_CONFUSABILITY_GROUPS): one owl:AllDisjointClasses whose members are
+    #         groups of classes a detector may use for ONE object (chair / sofa / stool / bench), disjoint
+    #         across groups (bed vs sofa, sink vs toilet, tv vs laptop). The ontology FOUND loads now
+    #         (stitch_home.ttl) dropped them, so its index has no furniture pairs. Member names are mapped to
+    #         the loaded classes through found.stitch.NAMES (the retirement record), else by the same local
+    #         name (SOMA classes). Used only by this adapter's disjoint(): FOUND's graph is not changed.
+    # *****
+    def confusability_groups(self):
+        if self._groups is not None:
+            return self._groups
+        self._groups = []
+        g = getattr(self.inner, "_g", None)
+        rdflib = getattr(self.inner, "_rdflib", None)
+        if g is None or rdflib is None:
+            return self._groups
+        try:
+            from pathlib import Path
+            from rdflib.collection import Collection
+            try:
+                from found.stitch import NAMES
+            except ImportError:
+                NAMES = {}
+            path = os.environ.get("FOUND_CONFUSABILITY_GROUPS")
+            if not path:
+                import found
+                path = str(Path(found.__file__).resolve().parents[1] / "data" / "ontology" / "retired"
+                           / "found_home_ext.ttl")
+            ext = rdflib.Graph()
+            ext.parse(path, format="turtle")
+            owl, rdf = rdflib.OWL, rdflib.RDF
+            by_local = {}
+            for c in set(g.subjects(rdflib.RDFS.subClassOf, None)) | set(g.subjects(rdf.type, owl.Class)):
+                if isinstance(c, rdflib.URIRef):       # every class of that name (SOMA, DogOnt, ...)
+                    by_local.setdefault(str(c).rsplit("#", 1)[-1].rsplit("/", 1)[-1], set()).add(c)
+            for lst in ext.subjects(rdf.type, owl.AllDisjointClasses):
+                for m in Collection(ext, ext.value(lst, owl.members)):
+                    union = ext.value(m, owl.unionOf)
+                    members = list(Collection(ext, union)) if union is not None else [m]
+                    group = set()
+                    for c in members:
+                        name = str(c).rsplit("#", 1)[-1].rsplit("/", 1)[-1]
+                        group |= {rdflib.URIRef(NAMES[name])} if name in NAMES else by_local.get(name, set())
+                    if group:
+                        self._groups.append(group)
+        except Exception:                       # noqa: BLE001 - no groups: FOUND's own index only
+            self._groups = []
+        return self._groups
+
+    def _group_ids(self, cls):
+        iri = self._iri.get(cls)
+        g = getattr(self.inner, "_g", None)
+        rdflib = getattr(self.inner, "_rdflib", None)
+        if iri is None or g is None or rdflib is None:
+            return set()
+        node = rdflib.URIRef(iri)
+        lineage = set(g.transitive_objects(node, rdflib.RDFS.subClassOf)) | {node}
+        return {i for i, group in enumerate(self.confusability_groups()) if group & lineage}
 
     # *****
     # Date: 2026-12-02
@@ -91,15 +160,22 @@ class FoundAnchorAligner:
             return False, f"same class {a}"
         key = (a, b) if a <= b else (b, a)
         if key not in self._disjoint:
+            # FOUND's own index (stitch_home.ttl) first, then the confusability groups: disjoint when both
+            # classes fall in groups and share none; no verdict when neither source knows both classes
+            verdict, source = None, ""
             fn = getattr(self.inner, "disjoint", None)
-            if not callable(fn):
-                return None, "no disjointness index"
-            try:
-                self._disjoint[key] = bool(fn(a, b))
-            except Exception:                   # noqa: BLE001 - unknown class: no verdict
-                self._disjoint[key] = None
-        verdict = self._disjoint[key]
-        return verdict, f"{a} vs {b}"
+            if callable(fn):
+                try:
+                    verdict, source = bool(fn(a, b)), "ontology"
+                except Exception:               # noqa: BLE001 - unknown class: no verdict
+                    verdict = None
+            if not verdict:
+                ga, gb = self._group_ids(a), self._group_ids(b)
+                if ga and gb:
+                    verdict, source = ga.isdisjoint(gb), "confusability groups"
+            self._disjoint[key] = (verdict, source)
+        verdict, source = self._disjoint[key]
+        return verdict, f"{a} vs {b}" + (f" ({source})" if source else "")
 
     def _collapse(self, name):
         return re.sub(r"[\s_\-]+", "", _words(name))

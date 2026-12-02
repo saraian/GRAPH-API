@@ -603,3 +603,39 @@ def test_found_anchor_aligner_disjoint_verdicts():
     assert a.disjoint("banana", "sofa")[0] is None                            # not aligned: no verdict
     assert a.disjoint("thing", "sofa")[0] is None                             # unknown to the index
     assert faa.FoundAnchorAligner(types.SimpleNamespace(align=Inner().align)).disjoint("bed", "sofa")[0] is None
+
+
+# 2026-12-02 WangZX: confusability groups (FOUND's retired extension) as a second disjointness source
+def test_found_anchor_aligner_confusability_groups(tmp_path, monkeypatch):
+    import types
+    rdflib = pytest.importorskip("rdflib")
+    import found_anchor_aligner as faa
+    ex = "http://example.org/o#"
+    ttl = tmp_path / "groups.ttl"
+    ttl.write_text(f"""@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix x: <{ex}> .
+[] a owl:AllDisjointClasses ; owl:members ( x:Bed [ a owl:Class ; owl:unionOf ( x:Chair x:Sofa ) ] ) .
+""")
+    monkeypatch.setenv("FOUND_CONFUSABILITY_GROUPS", str(ttl))
+    g = rdflib.Graph()
+    E = rdflib.Namespace(ex)
+    for c in ("Bed", "Chair", "Sofa", "Furniture", "Lamp"):
+        g.add((E[c], rdflib.RDF.type, rdflib.OWL.Class))
+    g.add((E.Armchair, rdflib.RDFS.subClassOf, E.Chair))
+    classes = {"bed": "Bed", "armchair": "Armchair", "sofa": "Sofa", "lamp": "Lamp"}
+
+    class Inner:
+        _g, _rdflib = g, rdflib
+
+        def align(self, label):
+            c = classes.get(label)
+            return types.SimpleNamespace(aligned=c, iri=ex + c if c else None, score=0.9, evidence="")
+
+        def disjoint(self, a, b):
+            return False                                                       # the stitched index knows nothing
+
+    a = faa.FoundAnchorAligner(Inner())
+    assert len(a.confusability_groups()) == 2
+    assert a.disjoint("bed", "sofa")[0] is True                               # across groups
+    assert a.disjoint("armchair", "sofa")[0] is False                         # one group, via subClassOf
+    assert a.disjoint("lamp", "bed")[0] is False                              # lamp in no group: index answer
