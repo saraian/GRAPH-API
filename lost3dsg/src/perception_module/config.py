@@ -698,7 +698,7 @@ _DEFAULTS = {
                       # *****
                       "anchor": {"enabled": False, "cache_path": "", "online_cache_path": "",
                                  "online_llm": True, "nn_threshold": 0.80, "scan_wait_s": 60.0,
-                                 "vlm_confirm": True, "aligner": "",
+                                 "vlm_confirm": True, "aligner": "", "sun_prior": True,   # 2026-12-02 WangZX: SUN RGB-D b0
                                  # 2026-11-25 WangZX: controller hold and the online Prompt-B budget
                                  "hold_s": 60.0, "llm_timeout_s": 30.0, "llm_retries": 1,
                                  # 2026-11-27 WangZX: template write-back on task success

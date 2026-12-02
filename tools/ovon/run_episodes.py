@@ -206,7 +206,7 @@ def _safe(name):
     return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(name))
 
 
-def command_for(episode, mode, schedule_path, config):
+def command_for(episode, mode, schedule_path, config, executor=""):
     cmd = [str(ROOT / "graphapi"), "run", "sim", "--scene", episode["scene"], "--no-record"]
     if config:
         cmd += ["--config", str(config)]
@@ -216,6 +216,9 @@ def command_for(episode, mode, schedule_path, config):
         cmd += ["--task", "ObjectNav"]
         if episode["target"]:
             cmd += ["--target", episode["target"]]
+        # 2026-12-02 WangZX: nav2 (default since the Sara merge) | primitive | navmesh; '' = config value
+        if executor:
+            cmd += ["--executor", executor]
     return cmd
 
 
@@ -340,9 +343,9 @@ def stop_scene_operations(scene, before=None):
     return stopped
 
 
-def _run_once(episode, mode, out, repeat, config, timeout):
+def _run_once(episode, mode, out, repeat, config, timeout, executor=""):
     schedule = write_schedule(episode, out) if mode == "schedule" else None
-    command = command_for(episode, mode, schedule, config)
+    command = command_for(episode, mode, schedule, config, executor)
     log_dir = out / "runs" / _safe(episode["episode_id"])
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / f"{repeat}.log"
@@ -392,6 +395,7 @@ def cmd_run(args):
     meta = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
             "episodes_file": str(Path(args.episodes).resolve()),
             "mode": args.mode, "repeats": args.repeats, "splits": args.splits,
+            "executor": args.executor or "config default",
             "distance": "euclidean", "d0": "episode geodesic_distance when present",
             "bundle_roots": [str(r) for r in roots]}
     rows = []
@@ -406,13 +410,13 @@ def cmd_run(args):
             if args.dry_run:
                 command = command_for(episode, args.mode,
                                       (out / "schedules" / f"{_safe(episode['episode_id'])}.schedule.json"),
-                                      args.config)
+                                      args.config, args.executor)
                 print(f"[{done}/{total}] DRY RUN: " + " ".join(command)
                       + f"  (FEED_SPAWN_XYZ={spawn_env(episode)['FEED_SPAWN_XYZ']})")
                 continue
             print(f"[{done}/{total}] {episode['episode_id']} run {repeat}/{args.repeats} ...",
                   flush=True)
-            run = _run_once(episode, args.mode, out, repeat, args.config, args.timeout)
+            run = _run_once(episode, args.mode, out, repeat, args.config, args.timeout, args.executor)
             # A run that was stopped or timed out still walked a path and is scored from it; only a
             # launch that left no bundle of this scene (stale lease, missing scene, no key) is
             # "did not start". Scoring that one would report a failed START as a failed SEARCH.
@@ -472,6 +476,8 @@ def main(argv=None):
     run.add_argument("--timeout", type=int, default=1200,
                      help="seconds per run; a timed-out run is killed and scored as it stands")
     run.add_argument("--config", default="", help="run config to pass to --config")
+    run.add_argument("--executor", default="", choices=("", "nav2", "primitive", "navmesh"),
+                     help="ObjectNav motion executor; empty = task.executor of the config (nav2)")
     run.add_argument("--local", default="", help="alternate config/local.yaml")
     run.add_argument("--dry-run", action="store_true")
     run.set_defaults(func=cmd_run)

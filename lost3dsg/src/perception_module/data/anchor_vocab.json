@@ -86,5 +86,19 @@
     "bed": ["double bed", "single bed"],
     "toilet": ["toilet bowl"]
   },
-  "objectnav_default_targets": ["chair", "bed", "plant", "toilet", "tv_monitor", "sofa"]
+  "objectnav_default_targets": ["chair", "bed", "plant", "toilet", "tv_monitor", "sofa"],
+  "sun_room_map": {
+    "_comment": "2026-12-02 WangZX. SUN RGB-D scene type (FOUND data/sunrgbd/compat.json) -> room type of this vocabulary. Scenes not listed (classroom, conference room, library, lab, ...) have no home room type and are left out of the SUN room prior.",
+    "living room": "living_room", "home": "living_room", "playroom": "living_room", "recreation room": "living_room",
+    "dining room": "dining_room", "dining area": "dining_room", "dinette": "dining_room",
+    "kitchen": "kitchen", "office kitchen": "kitchen",
+    "bedroom": "bedroom", "hotel room": "bedroom",
+    "bathroom": "bathroom",
+    "home office": "office", "office": "office", "study": "office", "study space": "office", "computer room": "office",
+    "corridor": "hallway", "stairs": "hallway", "lobby": "hallway",
+    "reception room": "entryway",
+    "laundromat": "laundry_room",
+    "storage room": "closet",
+    "indoor balcony": "balcony"
+  }
 }

@@ -489,7 +489,11 @@ def _node_class():
                     wait_scan=wait_scan, snapshot_fn=self.scene_snapshot,
                     out_dir=_output_dir(), log=self.get_logger().info,
                     scene_labels=[o.get("label", "") for o in self.sem_context.get("objects") or []],
-                    aligner=load_aligner(self.anchor_cfg.get("aligner")))
+                    aligner=self.anchor_aligner(load_aligner),
+                    # 2026-12-02 WangZX: FOUND's SUN RGB-D table replaces b0 where it has support
+                    compat=(getattr(self.sem_context.get("room_prior"), "compat", None)
+                            if self.anchor_cfg.get("sun_prior", True) else None),
+                    sun_min_samples=int(self.params.get("room_min_target_samples", 30)))
                 objectnav = self.task.get("objectnav") or {}
                 gain = AnchorGain(self.semantic, res["hypotheses"],
                                   aliases=(res["template"].get("key") or {}).get("aliases") or [],
@@ -504,6 +508,29 @@ def _node_class():
                 self.anchor_stage = {"stage": "failed", "since": time.time()}
                 self.get_logger().error("HyLR anchor initialisation failed; LOST semantic gain kept:\n"
                                         + traceback.format_exc())
+
+        # *****
+        # Date: 2026-12-02
+        # Editor: WangZX
+        # Remark: The anchor's ontology aligner. FoundAnchorAligner wraps the KGAlignerAdapter this node already
+        #         loaded for Sara's semantic gain (one e5 model and ontology per run); any other spec is loaded
+        #         as before. Without FOUND mounted the aligner is skipped with a warning, and the anchor keeps
+        #         looking templates up by label, exactly as before the merge.
+        # *****
+        def anchor_aligner(self, load_aligner):
+            spec = str(self.anchor_cfg.get("aligner") or "").strip()
+            if not spec:
+                return None
+            try:
+                inner = self.sem_context.get("ontology_aligner")
+                if spec.endswith(":FoundAnchorAligner") and inner is not None:
+                    from found_anchor_aligner import FoundAnchorAligner
+                    return FoundAnchorAligner(inner)
+                return load_aligner(spec)
+            except Exception as exc:            # noqa: BLE001 - FOUND absent: label lookup only
+                self.get_logger().warn(f"anchor aligner {spec!r} unavailable ({type(exc).__name__}: {exc}); "
+                                       "templates are looked up by label only")
+                return None
 
         # *****
         # Date: 2026-11-27
@@ -1029,6 +1056,7 @@ def _node_class():
                     "stage_s": round(time.time() - self.anchor_stage["since"], 1),
                     "mode": a.get("mode"), "how": a.get("how"), "score": a.get("score"),
                     "llm_calls": a.get("llm_calls"), "reason": a.get("reason"),
+                    "b0_source": a.get("b0_source"), "sun_prior": a.get("sun_prior"),   # 2026-12-02 WangZX
                     # 2026-11-26 WangZX: init wall time and the mode L steps (dashboard COMPUTATION panel)
                     "init_s": a.get("latency_s"), "timing": a.get("timing"),
                     # 2026-11-27 WangZX: how S is scored (template anchor_mode), template origin and experience

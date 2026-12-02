@@ -19,6 +19,7 @@ Online, per episode (spec "Online use"):
      failure / online_llm off -> fallback: nearest template even below the threshold, else a generic prior
 """
 
+import copy
 import json
 import os
 import time
@@ -230,8 +231,12 @@ def load_aligner(spec):
 # ------------------------------------------------------------------------------------------------
 def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_threshold=0.80,
                 wait_scan=None, snapshot_fn=None, out_dir=None, log=print, vocab=None, scene_labels=(),
-                aligner=None):
-    """Returns the episode's initialisation: {mode, how, score, template, hypotheses, llm_calls, ...}."""
+                aligner=None, compat=None, sun_min_samples=30):
+    """Returns the episode's initialisation: {mode, how, score, template, hypotheses, llm_calls, ...}.
+
+    2026-12-02 WangZX: `compat` (FOUND SUN RGB-D table, {class: {scene: count}}) replaces the room prior b0
+    whenever the target (or its aligned class / aliases) has >= sun_min_samples home-scene captures; a
+    region-mode target with such support needs no LLM on a cache miss (mode S)."""
     v = vocab or at.load_vocab()
     t0 = time.perf_counter()
     templates = cache.load()
@@ -256,10 +261,16 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
                     tmpl, how, score = t2, f"aligned-{h2}", aligned.get("align_score")
                     break
     res = {"label": label, "how": how, "score": score, "llm_calls": 0, "adjustments": [], "reason": None}
+    names = [label] + ([aligned.get("label")] + list(aligned.get("aliases") or []) if aligned else [])
+    sun_prior, sun_ev = at.sun_region_prior(names, compat, v, sun_min_samples) if compat else (None, None)
     if tmpl is not None:
         log(f"[HyLR][TEMPLATE] hit={how} score={score} agreement={tmpl['provenance'].get('agreement')} "
             f"origin={tmpl['provenance'].get('origin')}")
         res.update(mode="T", template=tmpl, hypotheses=at.hypotheses_from_template(tmpl))
+    elif sun_prior is not None and at.found_priors(label, vocab=v).get("anchor_mode_hint") == "region":
+        # 2026-12-02 WangZX: a large target is scored by its room alone, and SUN RGB-D supplies that prior
+        log(f"[HyLR][TEMPLATE] miss, region-mode target with SUN RGB-D support -> mode S (no LLM)")
+        res.update(mode="S", template=at.generic_prior(label, v, reason="sunrgbd"), hypotheses=[])
     elif online_llm and llm_fn is not None:
         log(f"[HyLR][TEMPLATE] miss: exact x | alias x | nn({score}) < {nn_threshold} x -> mode L")
         timing = res["timing"] = {}     # 2026-11-26 WangZX: mode L timing, kept on failure too
@@ -274,6 +285,23 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
         res.update(_fallback(label, templates, embed_fn, v,
                              "online LLM disabled (System 1 only)" if not online_llm else "no LLM function"))
         log(f"[HyLR][INIT] fallback={res['reason']}")
+    # *****
+    # Date: 2026-12-02
+    # Editor: WangZX
+    # Remark: b0 from SUN RGB-D where it is supported (see anchor_template.sun_region_prior); the cached
+    #         template is copied, never changed, so the write-back keeps the LLM prior it was built with.
+    # *****
+    if sun_prior is not None and res.get("template") is not None:
+        tmpl = copy.deepcopy(res["template"])
+        tmpl["region_prior"] = sun_prior
+        tmpl.setdefault("provenance", {})["region_prior_mix"] = {"llm": 0.0, "found_room": 1.0, "data": 0.0}
+        hyps = (at.apply_region_prior(tmpl, res.get("hypotheses"), sun_prior) if res.get("mode") == "L"
+                else at.hypotheses_from_template(tmpl))
+        res.update(template=tmpl, hypotheses=hyps, b0_source="sunrgbd", sun_prior=sun_ev)
+        log(f"[HyLR][PRIOR] b0 from SUN RGB-D class {sun_ev['sunrgbd_class']!r} "
+            f"({sun_ev['home_samples']} home captures of {sun_ev['all_samples']})")
+    else:
+        res["b0_source"] = "template"
     res["latency_s"] = round(time.perf_counter() - t0, 2)
     hyps = res["hypotheses"]
     log(f"[HyLR][INIT] mode={res['mode']} | {len(hyps)} hypotheses | LLM calls: {res['llm_calls']}")

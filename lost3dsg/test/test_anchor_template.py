@@ -455,3 +455,87 @@ def test_record_success_writes_online_and_learned_offline_copy_wins(tmp_path):
         "pillow", {"room_type": "bedroom", "carrier": "bed", "size_class": "small", "run": "r2"}, log=logs.append)
     assert p["provenance"]["experience"]["n0"] == 3 and "origin_base" not in p["provenance"]
     assert ac.AnchorCache(off, on).record_success("toaster", ev, log=logs.append) == (None, ["no template"])
+
+
+# *****
+# Date: 2026-12-02
+# Editor: WangZX
+# Remark: FOUND fusion: SUN RGB-D room prior as b0 (anchor_template.sun_region_prior / apply_region_prior,
+#         anchor_cache.init_target compat=...) and the FOUND aligner adapter (found_anchor_aligner.py).
+# *****
+COMPAT = {
+    "vase": {"living room": 30, "dining room": 10, "classroom": 500},     # 40 home captures
+    "chair": {"classroom": 6825, "office": 1319, "living room": 453, "bedroom": 392},
+    "rare thing": {"living room": 3},
+    "bed": {"bedroom": 900, "hotel room": 100},
+}
+
+
+def test_sun_prior_replaces_with_home_scenes_only():
+    prior, ev = at.sun_region_prior(["vase"], COMPAT, V, 30)
+    assert ev["home_samples"] == 40 and ev["all_samples"] == 540
+    assert prior["living_room"] > prior["dining_room"] > 0
+    assert prior["other_region"] == pytest.approx(at.REGION_FLOOR)      # classroom is not a home room
+    assert sum(prior.values()) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_sun_prior_below_support_is_none_and_next_name_is_tried():
+    assert at.sun_region_prior(["rare thing"], COMPAT, V, 30) == (None, None)
+    prior, ev = at.sun_region_prior(["rare thing", "chair"], COMPAT, V, 30)
+    assert ev["sunrgbd_class"] == "chair" and prior["office"] > prior["living_room"]
+
+
+def test_apply_region_prior_keeps_existing_hypotheses_and_adds_missing_rooms():
+    tmpl = _vase_template()
+    hyps = [{"region_type": "living_room", "room_instances": ["r1"], "b0": 0.9,
+             "anchors": [{"id": "a", "rel": "on", "carrier": "table", "p": 1.0}], "other": 0.0},
+            {"region_type": "other_region", "room_instances": [], "b0": 0.1, "anchors": [], "other": 1.0}]
+    prior, _ = at.sun_region_prior(["vase"], COMPAT, V, 30)
+    out = at.apply_region_prior(tmpl, hyps, prior)
+    by = {h["region_type"]: h for h in out}
+    assert by["living_room"]["room_instances"] == ["r1"] and "dining_room" in by
+    assert sum(h["b0"] for h in out) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_init_mode_t_takes_sun_b0_without_touching_the_cache(tmp_path):
+    off = tmp_path / "templates.json"
+    off.write_text(json.dumps({"templates": {"vase": _vase_template()}}))
+    cache = ac.AnchorCache(off, tmp_path / "online.json")
+    res = ac.init_target("vase", cache, compat=COMPAT, log=lambda m: None)
+    assert res["mode"] == "T" and res["b0_source"] == "sunrgbd"
+    assert res["template"]["provenance"]["region_prior_mix"]["found_room"] == 1.0
+    assert json.loads(off.read_text())["templates"]["vase"]["region_prior"] == _vase_template()["region_prior"]
+    res2 = ac.init_target("vase", cache, log=lambda m: None)                # no table: template prior
+    assert res2["b0_source"] == "template"
+
+
+def test_init_region_target_with_sun_support_needs_no_llm(tmp_path, monkeypatch):
+    cache = ac.AnchorCache(tmp_path / "none.json", tmp_path / "online.json")
+    monkeypatch.setattr(at, "found_priors", lambda label, aliases=(), vocab=None: {"anchor_mode_hint": "region"})
+    calls = []
+    res = ac.init_target("bed", cache, llm_fn=lambda *a: calls.append(a), compat=COMPAT, log=lambda m: None)
+    assert res["mode"] == "S" and not calls and res["llm_calls"] == 0
+    assert res["hypotheses"][0]["region_type"] == "bedroom"
+
+
+def test_found_anchor_aligner_maps_found_alignment():
+    import types
+    import found_anchor_aligner as faa
+    calls = []
+
+    class Inner:
+        def align(self, label):
+            calls.append(label)
+            if label == "banana":
+                return types.SimpleNamespace(aligned=None, score=0.83, evidence="gap", iri=None)
+            return types.SimpleNamespace(aligned="DesignedChair", score=0.9, evidence="kg", iri="x#DesignedChair")
+
+        def envelope_candidates(self, cls):
+            return ["designedchair", "chair"]
+
+    a = faa.FoundAnchorAligner(Inner())
+    out = a.align("office chair")
+    assert out["label"] == "designed chair" and "chair" in out["aliases"] and out["align_score"] == 0.9
+    assert a.align("banana") is None
+    a.align("office chair")
+    assert calls.count("office chair") == 1                                # cached

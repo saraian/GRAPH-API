@@ -408,7 +408,12 @@ task:
       learn: true
       learn_n0_offline: 10       # offline K=5 template: one success moves a probability by ~1/11
       learn_n0_online: 3         # online single-sample template: ~1/4
-      aligner: ''                # reserved: FOUND ontology aligner 'module:Class' (not in this repository)
+      # 2026-12-02 WangZX: FOUND ontology aligner (needs FOUND mounted, see config/local.yaml EXT_MOUNTS);
+      # unavailable -> label lookup only. Old: '' (reserved)
+      aligner: found_anchor_aligner:FoundAnchorAligner
+      # 2026-12-02 WangZX: b0 from FOUND's SUN RGB-D table when the class has >= info_gain.room_min_target_samples
+      # home-scene captures (replaces the template's LLM prior); false = template prior only
+      sun_prior: true
     # *****
     # Date: 2026-12-02
     # Editor: WangZX

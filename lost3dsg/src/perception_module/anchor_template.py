@@ -447,6 +447,72 @@ def generic_prior(label, vocab=None, reason="fallback"):
                            "merged": [], "created": date.today().isoformat(), "origin": reason}}
 
 
+# *****
+# Date: 2026-12-02
+# Editor: WangZX
+# Remark: FOUND's SUN RGB-D compat table as the room prior b0 (task.objectnav.anchor.sun_prior). For the first
+#         of the given class names whose home-scene support is >= min_samples, P(room type | class) replaces
+#         the template's region_prior. SUN scene types are mapped to this vocabulary by anchor_vocab.json
+#         sun_room_map; scenes with no home room type there (classroom, conference room, ...) are left out of
+#         the count, otherwise "chair" (6825 of its ~10k captures in classrooms) would put almost all of its
+#         mass on other_region in a house. other_region keeps the REGION_FLOOR. Below the support threshold
+#         the template's own (LLM) prior stays.
+# *****
+def _sun_key(value):
+    """Same key normalisation as info_gain.SUNRGBDRoomPrior (case, digits, '#', '_' and '-')."""
+    return re.sub(r"\s+", " ", re.sub(r"[#_\-]+", " ", re.sub(r"\d+", " ", str(value or "").casefold()))).strip()
+
+
+def sun_region_prior(names, compat, vocab=None, min_samples=30):
+    """-> (region_prior over this vocabulary, evidence) for the first supported name, else (None, None)."""
+    v = vocab or load_vocab()
+    rooms = v["room_types"]
+    room_map = {_sun_key(k): r for k, r in (v.get("sun_room_map") or {}).items()
+                if not str(k).startswith("_") and r in rooms}
+    table = {_sun_key(k): c for k, c in (compat or {}).items()}
+    seen = set()
+    for name in names or ():
+        key = _sun_key(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        counts = table.get(key)
+        if not isinstance(counts, dict):
+            continue
+        home, every = {}, 0
+        for scene, n in counts.items():
+            n = max(0, int(n))
+            every += n
+            room = room_map.get(_sun_key(scene))
+            if room:
+                home[room] = home.get(room, 0) + n
+        total = sum(home.values())
+        if total < int(min_samples):
+            continue
+        prior = _normalise_region({r: home.get(r, 0) / total for r in rooms}, rooms)
+        return prior, {"source": "SUN RGB-D", "sunrgbd_class": key, "home_samples": total,
+                       "all_samples": every, "min_samples": int(min_samples)}
+    return None, None
+
+
+def apply_region_prior(template, hyps, prior):
+    """Hypotheses with b0 taken from `prior`: existing ones (e.g. Prompt B's, with their room instances) keep
+    their anchors; a room type the prior supports but no hypothesis covers gets one from the template."""
+    region_mode = template.get("anchor_mode") == "region"
+    out = [dict(h, b0=float(prior.get(h["region_type"], 0.0))) for h in hyps or []]
+    have = {h["region_type"] for h in out}
+    for room, p in prior.items():
+        if room in have or room == "other_region" or p < HYP_MIN_PRIOR:
+            continue
+        items, other = ([], 1.0) if region_mode else _hyp_anchors((template.get("anchors") or {}).get(room))
+        out.append({"region_type": room, "room_instances": [], "b0": p, "anchors": items, "other": other})
+    if "other_region" not in have:
+        out.append({"region_type": "other_region", "room_instances": [],
+                    "b0": max(float(prior.get("other_region", 0.0)), REGION_FLOOR), "anchors": [], "other": 1.0})
+    out = [h for h in out if h["b0"] > 0 or h["region_type"] == "other_region"]
+    return _norm_hyps(out)
+
+
 # ------------------------------------------------------------------------------------------------
 # Hypotheses
 # ------------------------------------------------------------------------------------------------

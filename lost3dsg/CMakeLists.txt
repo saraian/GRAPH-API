@@ -101,6 +101,7 @@ install(PROGRAMS
   src/perception_module/anchor_template.py
   src/perception_module/anchor_cache.py
   src/perception_module/llm_utils.py
+  src/perception_module/found_anchor_aligner.py
   # *****
   # Date: 2026-11-22
   # Editor: WangZX

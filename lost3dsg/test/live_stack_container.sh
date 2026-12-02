@@ -196,6 +196,23 @@ export GRAPH_API_OUTPUT_DIR=/ws/output
 # of habitat_metrics_collector; its own default names a layout this container does not have,
 # so without this the collector dies at startup and the bundle gets no operational report.
 export GRAPH_API_SRC_DIR=/graph_api/lost3dsg/src/perception_module
+# *****
+# Date: 2026-12-01
+# Editor: WangZX
+# Remark: FOUND's room typer (found/room_type.py) reads FOUND_ROOM_VLM_API_KEY, then REGOLO_API_KEY only for
+#         api.regolo.ai, then OPENROUTER_API_KEY. Pointed at our own VLM endpoint it had no key, and a typer
+#         that fails RAISES inside the admission filter (object_tracking_callback), so no object of a typed
+#         room reached the graph. The key cannot travel through EXT_ENV_PASS (run_sim.sh writes every passed
+#         value into the preflight policy string, the logs and preflight.json), so it is set HERE from the
+#         run's own OPENAI_API_KEY (= vlm.api_key), only when the typer has none and is not pointed at Regolo
+#         or OpenRouter (those keep their own key selection).
+# *****
+case "${FOUND_ROOM_VLM_BASE_URL:-}" in
+  ""|*api.regolo.ai*|*openrouter.ai*) ;;
+  *) if [ -z "${FOUND_ROOM_VLM_API_KEY:-}" ] && [ -n "${OPENAI_API_KEY:-}" ]; then
+       export FOUND_ROOM_VLM_API_KEY="$OPENAI_API_KEY"
+     fi ;;
+esac
 
 # GA-264. A real triple store, installed from the vendored wheel so this needs no network.
 # found/store.py falls back to the in-memory rdflib graph if the import fails, and SAYS so --
@@ -478,6 +495,18 @@ else
   # went with the sampling policy (owner 2026-09-11) and run_sim.sh refuses the name, so every
   # run now loads a detector and every probe blocks as usual.
   PREFLIGHT_OBSERVE=""
+  # *****
+  # Date: 2026-12-01
+  # Editor: WangZX
+  # Remark: Live roots for a7. A run whose hooks.filter lives outside this repository (FOUND's
+  #         found.filter) FAILS a7 with live_roots_undeclared unless every live-mounted tree is passed as
+  #         --live-root NAME=PATH, and nothing passed one: the extension exports PREFLIGHT_LIVE_ROOTS
+  #         (space-separated NAME=PATH, forwarded through EXT_ENV_PASS) and it was never read. Each NAME
+  #         must match an EXT_TREES name so a7 compares the container sample with the launcher's stamp.
+  # *****
+  for _root in ${PREFLIGHT_LIVE_ROOTS:-}; do
+    PREFLIGHT_OBSERVE="$PREFLIGHT_OBSERVE --live-root $_root"
+  done
   echo ">>> pre-flight gate (Class A)"
   python3 /graph_api/lost3dsg/test/preflight_gate.py \
       --out /ws/output/preflight.json \

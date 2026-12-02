@@ -242,3 +242,14 @@ class ScheduleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExecutorTest(unittest.TestCase):
+    """2026-12-02 WangZX: --executor is passed to ./graphapi run sim only when given."""
+
+    def test_executor_passthrough(self):
+        from tools.ovon import run_episodes as rx
+        record = ep.normalise(_episode(), 0)
+        cmd = rx.command_for(record, "objectnav", None, "", "primitive")
+        self.assertEqual(cmd[cmd.index("--executor") + 1], "primitive")
+        self.assertNotIn("--executor", rx.command_for(record, "objectnav", None, ""))
