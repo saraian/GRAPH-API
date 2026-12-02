@@ -5249,7 +5249,13 @@ class RoomManager:
         key = str(room_id)
         evidence = tuple(sorted(str(item) for item in evidence))
         pending = self._room_vlm_pending.get(key)
-        if pending is not None and pending[0] == evidence:
+        # *****
+        # Date: 2026-11-25
+        # Editor: WangZX
+        # Remark: One request per room in flight. A newer object list waits for the running answer (the next
+        #         semantics update re-asks with it), instead of queueing one more ~20 s VLM call per change.
+        # *****
+        if pending is not None:
             return
         self._room_vlm_pending[key] = (evidence, time.time())
         future = self._room_vlm_executor.submit(
@@ -5266,7 +5272,16 @@ class RoomManager:
                 current_evidence = tuple(sorted(
                     self._vlm_room_label(label)
                     for label in (room or {}).get('objects', []) or []))
-                if room is None or current_evidence != evidence:
+                # *****
+                # Date: 2026-11-25
+                # Editor: WangZX
+                # Remark: Accept an answer whose objects are still (mostly) in the room. Requiring the object list
+                #         to be identical discarded nearly every answer: the room VLM takes ~23 s while objects are
+                #         added every few seconds, so all rooms but the first stayed UnknownRoom (run
+                #         20261125_112744). The answer is stale only when under half of the objects it was asked
+                #         about are still filed under this room.
+                # *****
+                if room is None or not self._room_evidence_current(evidence, current_evidence):
                     return
                 if semantic_name:
                     room['semantic_label'] = semantic_name
@@ -5282,6 +5297,14 @@ class RoomManager:
             pending = self._room_vlm_pending.get(str(room_id))
             if pending is not None and pending[0] == evidence:
                 self._room_vlm_pending.pop(str(room_id), None)
+
+    @staticmethod
+    def _room_evidence_current(asked, current):
+        """True when at least half of the object labels a room answer was based on are still in the room."""
+        asked, current = set(asked or ()), set(current or ())
+        if not asked:
+            return False
+        return len(asked & current) * 2 >= len(asked)
 
     def _current_room_frame_base64(self, room_id):
         """Return only the newest image captured while this exact room was current."""

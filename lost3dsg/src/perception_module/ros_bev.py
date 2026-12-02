@@ -97,6 +97,15 @@ class RosBEV:
         self.best_candidate = None
         self.candidates_received = None
         self.objectnav_found = None
+        # *****
+        # Date: 2026-12-01
+        # Editor: WangZX
+        # Remark: Forward the anchor summary (state, mode T/L/fallback, hypotheses with b0 per room type,
+        #         checked carriers / rooms, anchor_mode, template origin) for the BEV anchor panel. It was
+        #         published on /exploration/candidates but never carried into the BEV payload, so the panel
+        #         had no data and stayed hidden: no "mode T/L" and no per-room probabilities anywhere.
+        # *****
+        self.anchor = None
         self.candidate_subscription = node.create_subscription(
             String, '/exploration/candidates', self.on_candidates, qos)
         # *****
@@ -150,11 +159,13 @@ class RosBEV:
             items = data.get('candidates') or []
             best = data.get('best_id')
             found = data.get('found_object') if data.get('target_found') else None
+            anchor = data.get('anchor')        # 2026-12-01 WangZX: anchor summary for the BEV panel
         except (ValueError, AttributeError):
             return
         with self.lock:
             self.candidates = items
             self.best_candidate = best
+            self.anchor = anchor if isinstance(anchor, dict) else None
             self.candidates_received = time.monotonic()
             # Keep the success marker latched for the rest of this run, even after the
             # task_done request stops frontier scoring and no more candidate messages arrive.
@@ -216,6 +227,7 @@ class RosBEV:
                     'candidates': self.candidates, 'best_candidate': self.best_candidate,
                     'candidates_age_s': c_age,
                     'objectnav_found': self.objectnav_found,
+                    'anchor': self.anchor,          # 2026-12-01 WangZX: BEV anchor panel (None when disabled)
                     # *****
                     # Date: 2026-11-22
                     # Editor: WangZX

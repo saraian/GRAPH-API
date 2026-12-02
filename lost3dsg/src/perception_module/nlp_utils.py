@@ -9,6 +9,32 @@ EMBEDDING_MODEL = "text-embedding-3-small"
 _EMB_CACHE = {}
 
 
+# *****
+# Date: 2026-11-24
+# Editor: WangZX
+# Remark: sentence_transformers decides whether HF `datasets` is installed with
+#         find_spec("datasets"), at import time and again when a model loads. The repository
+#         root (/graph_api, the stack's cwd) holds a plain `datasets/` data folder (HM3D
+#         sample) that Python resolves as a namespace package, so the check passes, the
+#         import of `Dataset` fails and object_manager_6 cannot start (pre-flight a8). The
+#         image ships no HF `datasets`. When `datasets` resolves only to such a bare folder,
+#         block it in sys.modules (None makes find_spec return None and import raise), so
+#         sentence_transformers sees the library as absent. A real package is left alone.
+# *****
+def _import_sentence_transformer():
+    import importlib.util
+    import sys
+
+    try:
+        spec = importlib.util.find_spec("datasets")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin in (None, "namespace"):
+        sys.modules["datasets"] = None
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer
+
+
 class SemanticEmbedder:
     """High-accuracy semantic similarity encoder using sentence-transformers or word2vec."""
 
@@ -29,7 +55,12 @@ class SemanticEmbedder:
 
         if requested in ("auto", "sentence_transformer"):
             try:
-                from sentence_transformers import SentenceTransformer
+                # *****
+                # Date: 2026-11-24
+                # Editor: WangZX
+                # Remark: import through the guard against the repo's `datasets/` folder.
+                # *****
+                SentenceTransformer = _import_sentence_transformer()
                 # HF_HOME is the cache root; Hub snapshots live in its `hub` child.
                 cache_folder = (os.environ.get("HF_HUB_CACHE") or
                                 os.path.join(os.environ.get("HF_HOME", "/models/hf"), "hub"))

@@ -93,6 +93,14 @@ install(PROGRAMS
   # *****
   src/perception_module/info_gain_node.py
   # *****
+  # Date: 2026-11-25
+  # Editor: WangZX
+  # Remark: HyLR anchor template cache (pure functions, cache I/O, text LLM call).
+  # *****
+  src/perception_module/anchor_template.py
+  src/perception_module/anchor_cache.py
+  src/perception_module/llm_utils.py
+  # *****
   # Date: 2026-11-22
   # Editor: WangZX
   # Remark: Grid path planner, path follower (imported by the feed) and the exploration controller node.
@@ -166,6 +174,17 @@ install(FILES
   src/perception_module/prompts/visual_prompt.txt
   src/perception_module/prompts/scene_analysis_prompt.txt
   src/perception_module/prompts/boxer_guided_semantics_prompt.txt
+  # *****
+  # Date: 2026-11-25
+  # Editor: WangZX
+  # Remark: Prompt A / Prompt B of the anchor template cache and their reply schemas.
+  # *****
+  src/perception_module/prompts/anchor_A_system.txt
+  src/perception_module/prompts/anchor_A_user.txt
+  src/perception_module/prompts/anchor_A_reply_schema.json
+  src/perception_module/prompts/anchor_B_system.txt
+  src/perception_module/prompts/anchor_B_user.txt
+  src/perception_module/prompts/anchor_B_reply_schema.json
   DESTINATION lib/${PROJECT_NAME}/prompts
 )
 install(DIRECTORY src/perception_module/data

@@ -167,6 +167,53 @@ def _node_class():
             self.object_attempts = {}
             self.checked_match = None
             self.object_standoff = float((task.get("objectnav") or {}).get("approach_distance_m", 0.6))
+            # *****
+            # Date: 2026-11-25
+            # Editor: WangZX
+            # Remark: A target found in the scene graph but not reachable yet (no free stand-off cell, e.g. seen
+            #         through a doorway into unmapped space) is pursued: goto the reachable frontier nearest to it
+            #         until an approach goal exists; after max_pursuits frontiers without one the object is given
+            #         up and the next match (or the normal search) takes over. Before, the controller silently went
+            #         back to the frontier search while the BEV already showed the target.
+            # *****
+            self.object_pursuit = None
+            self.object_given_up = set()
+            self.max_pursuits = int((task.get("objectnav") or {}).get("max_pursuits", 3))
+            # *****
+            # Date: 2026-11-26
+            # Editor: WangZX
+            # Remark: direct_pursuit (default on): a confirmed target with no mapped stand-off cell yet is first
+            #         pursued DIRECTLY (goto the stand-off point on the robot's side of its box; the planner drives
+            #         the partial path through known space and replans as the map fills in) instead of via the
+            #         frontier nearest to it. A direct leg that brings the robot >= direct_min_progress_m closer
+            #         does not use up a pursuit try; one that does not switches the pursuit to frontiers.
+            # *****
+            self.direct_pursuit = bool((task.get("objectnav") or {}).get("direct_pursuit", True))
+            self.direct_min_progress = float((task.get("objectnav") or {}).get("direct_min_progress_m", 0.5))
+            # *****
+            # Date: 2026-11-25
+            # Editor: WangZX
+            # Remark: With the anchor cache on, the first frontier after the initial scan waits for the anchor
+            #         initialisation (mode L sends Prompt B only after that scan) for at most anchor.hold_s, so
+            #         the first decision uses the anchor prior instead of the LOST fallback. 0 = do not wait.
+            # *****
+            objectnav = task.get("objectnav") or {}
+            anchor_cfg = objectnav.get("anchor") or {}
+            self.anchor_hold_s = (float(anchor_cfg.get("hold_s", 60.0))
+                                  if self.task_mode == "ObjectNav" and anchor_cfg.get("enabled", False)
+                                  and objectnav.get("target") else 0.0)
+            self.anchor_hold_t0 = None        # when the hold began (None = not yet / over)
+            self.anchor_hold_done = self.anchor_hold_s <= 0.0
+            # *****
+            # Date: 2026-12-01
+            # Editor: WangZX
+            # Remark: ObjectNav ends itself when the ranking has nothing reachable left (give_up_after_s), instead
+            #         of sitting until task.max_duration_s. `empty_since` is the first tick of that condition and
+            #         `gave_up` makes the abort request happen once.
+            # *****
+            self.give_up_after_s = float(objectnav.get("give_up_after_s", 60.0))
+            self.empty_since = None
+            self.gave_up = False
             self.visited = []
             # Goto bookkeeping
             self.planned_seq = None
@@ -374,29 +421,189 @@ def _node_class():
                 return
             self.auto_step(robot)
 
+        # *****
+        # Date: 2026-11-25
+        # Editor: WangZX
+        # Remark: The match to act on: the nearest accepted one that has not been given up.
+        # *****
+        def pick_found(self, payload):
+            if not payload.get("target_found"):
+                return None
+            rows = payload.get("found_candidates") or [payload.get("found_object")]
+            return next((r for r in rows if isinstance(r, dict) and r.get("bbox")
+                         and r.get("object_id") not in self.object_given_up), None)
+
+        def try_approach(self, robot, found):
+            """Approach goal next to the object, or None when no reachable stand-off cell exists yet."""
+            cost, info = self.costmap()
+            if cost is None:
+                return None
+            grid = np.asarray(self.map.data).reshape(cost.shape)
+            failed = self.object_attempts.setdefault(found["object_id"], [])
+            return object_approach_goal(cost, grid, info, robot, found["bbox"], self.pparams["robot_radius_m"],
+                                        self.object_standoff, failed, self.goal_tol, self.fparams)
+
+        # *****
+        # Date: 2026-11-26
+        # Editor: WangZX
+        # Remark: Direct pursuit goal: the point approach_distance_m out from the object's box, on the line from
+        #         the box towards the robot. None when the robot is already that close (the approach logic owns it).
+        # *****
+        def direct_goal(self, robot, found):
+            b = found["bbox"]
+            ex = min(max(robot[0], b["x_min"]), b["x_max"])
+            ey = min(max(robot[1], b["y_min"]), b["y_max"])
+            d = math.dist(robot[:2], (ex, ey))
+            if d <= self.object_standoff + self.goal_tol:
+                return None
+            ux, uy = (robot[0] - ex) / d, (robot[1] - ey) / d
+            return (ex + ux * self.object_standoff, ey + uy * self.object_standoff)
+
+        def start_direct_pursuit(self, robot, found):
+            goal = self.direct_goal(robot, found)
+            if goal is None or not self.send_goto(robot, goal, None):
+                return False
+            pursuit = self.object_pursuit or {"object": found, "tries": 0}
+            pursuit.update(object=found, goal=list(goal), sent=time.monotonic(), seq=None, direct=True,
+                           start_dist=math.dist(robot[:2], goal))
+            self.object_pursuit = pursuit
+            self.auto_target = self.sent_at = self.prev_seq = None
+            msg = (f"ObjectNav: heading directly to {found['label']} (stand-off area not mapped yet) "
+                   f"[{pursuit['tries'] + 1}/{self.max_pursuits}]")
+            self.state.update(phase="pursue", message=msg)
+            self.get_logger().info(msg)
+            return True
+
+        def start_pursuit(self, robot, found, payload):
+            """Direct pursuit first (direct_pursuit), else goto the reachable frontier viewpoint nearest to the
+            object; False when there is none."""
+            # 2026-11-26 WangZX: direct first, unless an earlier direct leg made no progress
+            if (getattr(self, "direct_pursuit", False) and not (self.object_pursuit or {}).get("direct_failed")
+                    and self.start_direct_pursuit(robot, found)):
+                return True
+            b = found["bbox"]
+            centre = ((b["x_min"] + b["x_max"]) / 2.0, (b["y_min"] + b["y_max"]) / 2.0)
+            skip = self.blacklist + self.reached
+            here = math.dist(robot[:2], centre)
+            best = None
+            for c in payload.get("candidates") or []:
+                vp = c.get("viewpoint") or []
+                if len(vp) < 2 or any(math.hypot(vp[0] - q[0], vp[1] - q[1]) <= self.blacklist_radius
+                                      for q in skip):
+                    continue
+                if math.dist(vp[:2], centre) >= here:      # only frontiers that bring the robot closer
+                    continue
+                key = (not c.get("reachable"), math.dist(vp[:2], centre))
+                if best is None or key < best[0]:
+                    best = (key, c)
+            if best is None or not self.send_goto(robot, best[1]["viewpoint"], best[1].get("id")):
+                return False
+            pursuit = self.object_pursuit or {"object": found, "tries": 0}
+            pursuit.update(object=found, goal=list(best[1]["viewpoint"][:2]), sent=time.monotonic(), seq=None,
+                           direct=False)   # 2026-11-26 WangZX: a frontier leg
+            self.object_pursuit = pursuit
+            self.auto_target = self.sent_at = self.prev_seq = None
+            msg = (f"ObjectNav: heading toward {found['label']} (not reachable yet), via F{best[1].get('id')} "
+                   f"[{pursuit['tries'] + 1}/{self.max_pursuits}]")
+            self.state.update(phase="pursue", message=msg)
+            self.get_logger().info(msg)
+            return True
+
+        def give_up(self, found, why):
+            self.object_given_up.add(found["object_id"])
+            self.object_pursuit = None
+            self.goto_end = time.monotonic()
+            self.state.update(phase="idle", message=f"ObjectNav: gave up {found['label']} ({why}); searching")
+            self.get_logger().warn(f"ObjectNav: gave up {found['label']} {found['object_id']}: {why}")
+
+        def pursuit_step(self, robot, active, status):
+            p = self.object_pursuit
+            found = p["object"]
+            # a fresh ranking may make the object approachable: switch to the approach
+            if self.candidates and self.candidates[0] != self.checked_match and robot is not None:
+                self.checked_match = self.candidates[0]
+                latest = self.pick_found(self.candidates[1])
+                if latest is not None and latest.get("object_id") == found["object_id"]:
+                    p["object"] = found = latest
+                    goal = self.try_approach(robot, found)
+                    if goal is not None:
+                        self.object_pursuit = None
+                        return self.start_approach(robot, found, goal)
+            xy = (active or {}).get("target_ros") or []
+            matches = len(xy) >= 2 and math.dist(xy[:2], p["goal"]) < 0.002
+            if matches:
+                p["seq"] = active["seq"]
+                if (active.get("phase") == "travel" and robot is not None
+                        and (status.get("executor") or self.task_executor) == "primitive"
+                        and (active["seq"] != self.planned_seq
+                             or time.monotonic() - self.last_plan >= self.replan_period)):
+                    # 2026-11-26 WangZX: a direct leg plans around the object's box like the approach does
+                    self.plan_and_post(active["seq"], p["goal"], robot,
+                                       found["bbox"] if p.get("direct") else None)
+                return True
+            if p["seq"] is None and time.monotonic() - p["sent"] < 3.0:
+                return True
+            # the pursuit goto ended (reached, failed or refused) and the object is still not approachable
+            # *****
+            # Date: 2026-11-26
+            # Editor: WangZX
+            # Remark: A direct leg is not a frontier: its goal is not added to `reached` (that list keeps frontier
+            #         viewpoints out of the ranking). It costs a try only when it did not bring the robot at least
+            #         direct_min_progress_m closer; such a leg also ends direct pursuit for this object.
+            # *****
+            if p.get("direct"):
+                progress = (p.get("start_dist", 0.0) - math.dist(robot[:2], p["goal"])) if robot is not None else 0.0
+                if progress < self.direct_min_progress:
+                    p["direct_failed"] = True
+                    p["tries"] += 1
+            else:
+                self.reached.append(list(p["goal"]))
+                p["tries"] += 1
+            if p["tries"] >= self.max_pursuits:
+                self.give_up(found, f"not reachable after {p['tries']} frontiers")
+                return False
+            if robot is not None and self.candidates:
+                goal = self.try_approach(robot, found)
+                if goal is not None:
+                    self.object_pursuit = None
+                    return self.start_approach(robot, found, goal)
+                if self.start_pursuit(robot, found, self.candidates[1]):
+                    return True
+            self.give_up(found, "no reachable frontier toward it")
+            return False
+
+        def start_approach(self, robot, found, goal):
+            if not self.send_goto(robot, goal, None):
+                return False
+            self.object_approach = {"goal": goal, "object": found, "sent": time.monotonic(), "seq": None}
+            # This goto supersedes the frontier goto and owns its own acknowledgement and retries.
+            self.auto_target = self.sent_at = self.prev_seq = None
+            self.state.update(phase="approach", message=f"ObjectNav: approaching {found['label']}")
+            return True
+
         def object_step(self, robot, active, status):
             approach = self.object_approach
+            if approach is None and self.object_pursuit is not None:
+                return self.pursuit_step(robot, active, status)
             if approach is None:
                 if not self.candidates or robot is None or self.map is None:
                     return False
                 received, payload = self.candidates
-                found = payload.get("found_object") if payload.get("target_found") else None
-                if not found or not found.get("bbox") or self.checked_match == received:
+                found = self.pick_found(payload)
+                if not found or self.checked_match == received:
                     return False
-                stamp = payload.get("frontier_stamp") or payload.get("stamp", 0)
+                # 2026-11-25 WangZX: freshness of the found decision itself (info_gain's stamp), not of the
+                # frontier set, which is not re-published while the map stands still
+                stamp = payload.get("stamp") or payload.get("frontier_stamp") or 0
                 if time.time() - stamp > max(3.0, self.candidate_wait_s):
                     return False
-                cost, info = self.costmap()
-                if cost is None:
+                if self.costmap()[0] is None:
                     return False
-                box = found["bbox"]
-                grid = np.asarray(self.map.data).reshape(cost.shape)
-                failed = self.object_attempts.setdefault(found["object_id"], [])
-                goal = object_approach_goal(cost, grid, info, robot, box, self.pparams["robot_radius_m"],
-                                            self.object_standoff, failed, self.goal_tol, self.fparams)
+                goal = self.try_approach(robot, found)
                 self.checked_match = received
                 if goal is None:
-                    return False
+                    return self.start_pursuit(robot, found, payload) or (
+                        self.give_up(found, "no reachable frontier toward it") or False)
                 if not self.send_goto(robot, goal, None):
                     return False
                 approach = {"goal": goal, "object": found, "sent": time.monotonic(), "seq": None}
@@ -463,14 +670,83 @@ def _node_class():
             if not fresh and since_end < self.candidate_wait_s:
                 self.state["message"] = "AUTO: waiting for the candidate ranking after the scan"
                 return
+            if not self.anchor_hold_done and self.hold_for_anchor(got):
+                return
             cands = (got[1].get("candidates") if got else None) or []
             pick = choose_candidate(cands, self.blacklist + self.reached, self.blacklist_radius)
             if pick is None:
+                self.give_up_if_stuck()
+                return
+            self.empty_since = None
+            vp = pick["viewpoint"]
+            self.send_goto(robot, vp, pick.get("id"))
+
+        # *****
+        # Date: 2026-12-01
+        # Editor: WangZX
+        # Remark: A ranking with no reachable candidate left is the end of the search. For ObjectNav that is a
+        #         failure, and waiting out task.max_duration_s changes nothing: the frontier set is empty, so no
+        #         later tick can produce a candidate. After give_up_after_s the controller sends
+        #         /action?act=abort and the feed ends the task with reason task_failed, which the episode runner
+        #         scores as an ordinary failed episode. give_up_after_s = 0 keeps the old behaviour.
+        # *****
+        def give_up_if_stuck(self):
+            now = time.monotonic()
+            if self.empty_since is None:
+                self.empty_since = now
+            waited = now - self.empty_since
+            if (self.give_up_after_s <= 0 or self.task_mode != "ObjectNav" or self.gave_up):
                 self.state.update(candidate_id=None,
                                   message="AUTO: exploration complete (no reachable candidate left)")
                 return
-            vp = pick["viewpoint"]
-            self.send_goto(robot, vp, pick.get("id"))
+            if waited < self.give_up_after_s:
+                self.state.update(candidate_id=None,
+                                  message=(f"AUTO: nothing reachable left, giving up in "
+                                           f"{self.give_up_after_s - waited:.0f}s"))
+                return
+            self.gave_up = True
+            try:
+                result = self._http("/action?act=abort")
+            except Exception as exc:                      # the next tick retries
+                self.gave_up = False
+                self.get_logger().warn(f"abort failed to send: {exc}", throttle_duration_sec=10.0)
+                return
+            if not result.get("success", True):
+                self.gave_up = False
+                self.state.update(candidate_id=None, message="AUTO: abort refused by the feed")
+                return
+            self.get_logger().info(f"no reachable candidate for {waited:.0f}s: aborting the task")
+            self.state.update(phase="failed", candidate_id=None, target=None,
+                              message="AUTO: gave up (nothing left to explore)")
+
+        # *****
+        # Date: 2026-11-25
+        # Editor: WangZX
+        # Remark: True while the robot should stay put for the anchor initialisation (see anchor_hold_s).
+        #         Ends for good when the anchor is ready or failed, or when the hold times out.
+        # *****
+        def hold_for_anchor(self, got):
+            a = ((got[1] if got else None) or {}).get("anchor") or {}
+            if a.get("state") in ("ready", "failed"):
+                self.anchor_hold_done = True
+                if self.anchor_hold_t0 is not None:
+                    self.get_logger().info(f"anchor {a.get('state')} (mode {a.get('mode')}) after "
+                                           f"{time.monotonic() - self.anchor_hold_t0:.0f}s hold; exploring")
+                return False
+            now = time.monotonic()
+            if self.anchor_hold_t0 is None:
+                self.anchor_hold_t0 = now
+                self.get_logger().info(f"holding up to {self.anchor_hold_s:.0f}s for the anchor initialisation "
+                                       f"(stage {a.get('stage', '?')})")
+            waited = now - self.anchor_hold_t0
+            if waited >= self.anchor_hold_s:
+                self.anchor_hold_done = True
+                self.get_logger().warn(f"anchor still {a.get('stage', 'initialising')} after {waited:.0f}s; "
+                                       "exploring with the LOST semantic gain until it is ready")
+                return False
+            self.state["message"] = (f"AUTO: waiting for the anchor prior ({a.get('stage', 'init')}, "
+                                     f"{waited:.0f}/{self.anchor_hold_s:.0f}s)")
+            return True
 
         def send_goto(self, robot, xy, cid):
             q = urllib.parse.urlencode({"act": "goto", "x": f"{xy[0]:.3f}", "y": f"{xy[1]:.3f}",

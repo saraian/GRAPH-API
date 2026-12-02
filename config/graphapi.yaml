@@ -20,21 +20,33 @@
 # you expected, compare the sha above against the tracked config before concluding
 # the arm set it deliberately: `regen_arm_configs.py --check` answers that.
 
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: Text LLM of the HyLR anchor template cache (Prompt A offline, Prompt B online). null = same as vlm
+#         (today's endpoint and model); fill these in to change the LLM without touching the perception VLM.
+# *****
+llm:
+  base_url: null          # null -> vlm.base_url
+  model: null             # null -> vlm.model
+  api_key_env: null       # name of the env var holding the key; null -> the vlm key lookup
+  timeout: 60
+  retries: 2
 vlm:
   # CLoud Deployed VLM
   base_url: https://api.aijws.com/v1
   model: gpt-6-astra
-  api_key: ""
+  api_key: ''            # 2026-12-02 WangZX: the key lives in config/local.yaml overrides.vlm.api_key (gitignored)
 
   # Local Deployed VLM qwen3-vl:2b-instruct
   # base_url: http://127.0.0.1:11434/v1
   # model: qwen3-vl:2b-instruct
-  # api_key: ""
+  # api_key: ''   (key in config/local.yaml)
 
   # Remote Deployed VLM qwen3.8-flash-next-unsloth-ud-iq3_xxs
   # base_url: http://192.168.2.14:8080/v1
   # model: qwen3.8-flash-next-unsloth-ud-iq3_xxs
-  # api_key: ""
+  # api_key: 'local-no-auth'
 
   timeout: 120.0
   retries: 2
@@ -264,6 +276,13 @@ hooks:
   decisions_log: ''
   merge_scorer: null
 perception:
+  # *****
+  # Date: 2026-11-24
+  # Editor: WangZX
+  # Remark: Made visible here (was a code default). Far edge of the "seen but gone" removal volume only:
+  #         an object missing within this depth is removed. Keep it short; it is not the detection range.
+  # *****
+  fov_max_depth_m: 1.8
   describer:
     emit_attributes: true
   frame_queue_max: 8
@@ -337,6 +356,59 @@ task:
   max_duration_s: 1800    # timeout fallback for task modes (s); /action?act=task_done ends a task earlier
   objectnav:
     target: ''            # ObjectNav target category (overridden by --target)
+    # *****
+    # Date: 2026-11-24
+    # Editor: WangZX
+    # Remark: Target-found test at the robot's current pose (info_gain_node); moved here from code defaults.
+    # *****
+    found_threshold: 0.80        # min LOST similarity (label + stated attributes) of a visible object
+    found_label_threshold: 0.75  # min label similarity of that object
+    # 2026-11-25 WangZX: a found target not reachable yet is pursued through this many frontiers, then given up
+    max_pursuits: 3
+    # 2026-11-26 WangZX: pursue a confirmed but not yet approachable target directly (stand-off point toward the
+    # robot) before falling back to frontiers; a direct leg gaining < direct_min_progress_m ends direct pursuit
+    direct_pursuit: true
+    direct_min_progress_m: 0.5
+    # *****
+    # Date: 2026-12-01
+    # Editor: WangZX
+    # Remark: Give up early when the exploration has nothing left to visit. After the initial scan the ranking
+    #         can come back with no reachable candidate at all (every frontier reached or blacklisted), and for
+    #         ObjectNav that IS the failure: waiting out max_duration_s buys nothing. The controller then sends
+    #         /action?act=abort, the feed ends the task with reason task_failed, and the runner scores it as a
+    #         normal failed episode. 0 disables the early give-up. Old: the controller only printed
+    #         "exploration complete" and waited for the 1800 s cap.
+    # *****
+    give_up_after_s: 60.0
+    # *****
+    # Date: 2026-11-25
+    # Editor: WangZX
+    # Remark: HyLR anchor template cache (anchor_cache.py / anchor_template.py, design spec 2026-11-19).
+    #         enabled false: exactly the LOST semantic + geometric gain, no cache, no LLM, no hypotheses.
+    #         enabled true: template lookup at episode start (hit = mode T, 0 LLM calls; miss = mode L, one
+    #         Prompt-B call after the initial scan, written back to the online cache; failure = fallback),
+    #         frontier semantic score = b0(room type) * p(carrier | room type), found test with template
+    #         aliases and a VLM check against confusable classes.
+    # *****
+    anchor:
+      enabled: true
+      cache_path: ''             # offline templates.json; '' = perception_module/data/anchor_cache/v1/templates.json
+      online_cache_path: ''      # mode-L write-back; '' = /ws/anchor_cache/online.json (graphapi_workspace/ws)
+      online_llm: true           # false = "System 1 only": a cache miss goes straight to the fallback
+      nn_threshold: 0.80         # embedding nearest-neighbour hit threshold
+      scan_wait_s: 60            # mode L waits this long for the initial 360-degree scan
+      # 2026-11-25 WangZX: the robot holds after the initial scan until the anchor is ready (0 = no hold);
+      # the online Prompt B gets llm_timeout_s x (llm_retries + 1) at most, then the fallback template
+      hold_s: 60
+      llm_timeout_s: 30
+      llm_retries: 1
+      vlm_confirm: true          # VLM multiple choice against confusable classes before "found"
+      # 2026-11-27 WangZX: experience write-back on task success (room type, carrier, size of the reached
+      # target) into the template; prior strength n0 = pseudo-count of the template before any experience
+      learn: true
+      learn_n0_offline: 10       # offline K=5 template: one success moves a probability by ~1/11
+      learn_n0_online: 3         # online single-sample template: ~1/4
+      aligner: ''                # reserved: FOUND ontology aligner 'module:Class' (not in this repository)
 # *****
 # Date: 2026-11-19
 # Editor: WangZX
@@ -371,16 +443,35 @@ exploration:
   # Editor: WangZX
   # Remark: CRMI geometric information gain (info_gain_node.py). Compute and display only; semantic weight 0.
   # *****
+  # *****
+  # Date: 2026-11-24
+  # Editor: WangZX
+  # Remark: utility = (w_geo * G + w_sem * S) * exp(-decay * d), x unreachable_factor if not reachable.
+  #         S (LOST similarity of the best object visible from the candidate, 0..1) exists only in ObjectNav
+  #         with a target; elsewhere w_sem is forced to 0. Range of both gains: sensor.max_range_m.
+  # *****
   info_gain:
     enabled: true
     min_period_s: 2.0           # at most one evaluation per this many seconds
     w_geo: 1.0
-    w_sem: 0.0                  # semantic gain reserved, disabled
+    # *****
+    # Date: 2026-11-26
+    # Editor: WangZX
+    # Remark: Scale test (option 2, no code change). Past runs: G of the chosen candidate median 2.0 b, p90 3.0 b,
+    #         max 5.0 b (4327 log lines); S is 0..1, so w_sem 2.5 puts w_sem*S on the same scale as G. Old: 1.0.
+    # *****
+    w_sem: 2.5                  # semantic weight (ObjectNav with a target only; G is in bits, S in 0..1)
     distance_decay_per_m: 0.25  # utility *= exp(-decay * distance)
     unreachable_factor: 0.5     # utility *= factor for a frontier not yet reachable
     auto_goto: false            # reserved, not implemented
     sensor:
-      max_range_m: 4.0          # same as rtabmap Grid/RangeMax
+      # *****
+      # Date: 2026-11-24
+      # Editor: WangZX
+      # Remark: Sensing range shared by both gains and the BEV cone. Not perception.fov_max_depth_m (1.8 m),
+      #         which is only the object removal range; detection itself reaches 4-7 m.
+      # *****
+      max_range_m: 4.0          # sensing range of both gains and the BEV cone (= rtabmap Grid/RangeMax)
       n_beams: 180              # 360 deg virtual scan
       z_step_m: 0.1             # range discretisation of the virtual reading
       sigma_hit_m: 0.1
@@ -437,7 +528,15 @@ exploration:
   negative_obstacles:
     enabled: true
     cloud_topic: /rtabmap/cloud_map
-    rate_hz: 1.0                # max filter rate
+    # *****
+    # Date: 2026-12-01
+    # Editor: WangZX
+    # Remark: Raised from 1.0. The BEV draws /exploration/map_display, so a 1 Hz filter rate meant the
+    #         white traversable area only caught up once a second while the robot moved. Measured
+    #         process() cost on run 20261201_145622: 19-171 ms per pass (median ~30 ms), so 2 Hz is
+    #         only ~6% duty and the filter keeps up.
+    # *****
+    rate_hz: 2.0                # max filter rate
     # drop-off detection
     drop_m: 0.2                 # a point this far below the floor counts as a drop
     floor_band_m: 0.10          # floor evidence from this far below the floor up to ground_max_m above

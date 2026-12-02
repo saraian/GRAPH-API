@@ -1,0 +1,26 @@
+{
+  "target": "vase",
+  "aliases": ["flower vase", "pot"],
+  "anchor_mode": "surface",
+  "region_prior": {
+    "living_room": 0.40, "dining_room": 0.20, "bedroom": 0.15,
+    "hallway": 0.10, "office": 0.05, "other_region": 0.10
+  },
+  "anchors": {
+    "living_room": {
+      "items": [
+        { "rel": "on", "carrier": "coffee_table", "p": 0.30, "rationale": "centerpiece on the main table" },
+        { "rel": "on", "carrier": "shelf", "p": 0.25, "rationale": "decor displayed on shelves" }
+      ],
+      "other": 0.45
+    }
+  },
+  "confirmation": {
+    "attributes": ["narrow neck or open top", "often holds flowers"],
+    "confusables": [
+      { "class": "jar", "cue": "jar has a lid and a wide mouth" }
+    ]
+  },
+  "movability": "semi",
+  "notes": ""
+}

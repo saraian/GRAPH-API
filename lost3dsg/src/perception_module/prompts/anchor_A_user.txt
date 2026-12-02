@@ -1,0 +1,30 @@
+# 2026-11-25 WangZX. Prompt A user message (version A-1.0). {{...}} are filled by code.
+# Lines starting with '#' are kept for a future FOUND ontology aligner and are NOT sent:
+# the fields they name have no data source in this repository yet.
+TARGET
+  label: {{label}}
+  known aliases: {{aliases}}
+#  ontology ancestors: {{ancestors}}
+
+FOUND PRIORS (measured data; treat as hard constraints for feasibility)
+  size_class: {{size_class}}            # small | medium | large | null when unmeasured
+  size range (m, sorted axes): {{size_env_m}}
+  suggested anchor_mode: {{anchor_mode_hint}}
+#  materials seen (examples, not exhaustive): {{materials_seen}}
+#  room compatibility prior: {{found_room_prior}}
+  feasible_carriers:
+    on: {{feasible_on}}
+    in: {{feasible_in}}
+    under: {{feasible_under}}
+    next_to: {{feasible_next_to}}
+    attached_to: {{feasible_attached_to}}
+  confusable candidates (nearest detector labels by meaning): {{confusable_candidates}}
+
+VOCABULARIES
+  room types: {{room_types}}
+  relations: on, in, under, next_to, attached_to
+  anchor modes: surface, containment, co_occurrence, region
+  movability: static, semi, mobile
+
+Return JSON in exactly this shape:
+{{reply_schema}}

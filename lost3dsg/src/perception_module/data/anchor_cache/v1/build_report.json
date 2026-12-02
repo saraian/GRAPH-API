@@ -1,0 +1,87 @@
+{
+ "categories": [
+  {
+   "label": "bed",
+   "samples": 5,
+   "llm_calls": 5,
+   "failures": [],
+   "latency_s": 35.6,
+   "agreement": 0.999,
+   "anchor_mode": "region",
+   "pruned": 0,
+   "review": false
+  },
+  {
+   "label": "chair",
+   "samples": 5,
+   "llm_calls": 5,
+   "failures": [],
+   "latency_s": 49.6,
+   "agreement": 0.995,
+   "anchor_mode": "region",
+   "pruned": 0,
+   "review": false
+  },
+  {
+   "label": "plant",
+   "samples": 5,
+   "llm_calls": 5,
+   "failures": [],
+   "latency_s": 194.2,
+   "agreement": 0.986,
+   "anchor_mode": "surface",
+   "pruned": 0,
+   "review": false
+  },
+  {
+   "label": "sofa",
+   "samples": 5,
+   "llm_calls": 5,
+   "failures": [],
+   "latency_s": 155.1,
+   "agreement": 0.997,
+   "anchor_mode": "region",
+   "pruned": 0,
+   "review": false
+  },
+  {
+   "label": "toilet",
+   "samples": 4,
+   "llm_calls": 4,
+   "failures": [
+    "sample 1: RuntimeError: LLM call failed after 3 attempts: APITimeoutError: Request timed out."
+   ],
+   "latency_s": 256.1,
+   "agreement": 0.935,
+   "anchor_mode": "surface",
+   "pruned": 0,
+   "review": false
+  },
+  {
+   "label": "tv_monitor",
+   "samples": 5,
+   "llm_calls": 5,
+   "failures": [],
+   "latency_s": 45.2,
+   "agreement": 0.998,
+   "anchor_mode": "region",
+   "pruned": 0,
+   "review": false
+  },
+  {
+   "label": "vase",
+   "samples": 5,
+   "llm_calls": 5,
+   "failures": [],
+   "latency_s": 482.4,
+   "agreement": 0.982,
+   "anchor_mode": "surface",
+   "pruned": 0,
+   "review": false
+  }
+ ],
+ "review": [],
+ "generated": "2026-11-25T10:55:33",
+ "model": "gpt-6-astra",
+ "k": 5
+}

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: ObjectNav found-but-unreachable handling (exploration_controller_node pursuit / give-up) and the room
+#         semantics staleness rule (room_manager). Needs ROS message packages (run with ROS sourced); skipped
+#         otherwise.
+# *****
+import math
+import os
+import sys
+import time
+import types
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "perception_module"))
+pytest.importorskip("rclpy")
+
+
+def _controller():
+    import exploration_controller_node as ec
+    cls = ec._node_class()
+    c = object.__new__(cls)
+    c.blacklist, c.reached, c.blacklist_radius = [], [], 0.5
+    c.object_pursuit, c.object_given_up, c.max_pursuits = None, set(), 2
+    c.object_approach, c.checked_match, c.candidates = None, None, None
+    c.state, c.sent, c.goto_end = {}, [], 0.0
+    c.task_executor, c.planned_seq, c.last_plan, c.replan_period = "primitive", None, 0.0, 1.0
+    c.auto_target = c.sent_at = c.prev_seq = None
+    c.get_logger = lambda: types.SimpleNamespace(info=lambda *a, **k: None, warn=lambda *a, **k: None)
+    c.send_goto = lambda robot, xy, cid: c.sent.append((tuple(xy[:2]), cid)) or True
+    c.plan_and_post = lambda *a, **k: None
+    return c
+
+
+BED = {"object_id": "bed1", "label": "bed", "bbox": {"x_min": 9.0, "x_max": 10.0, "y_min": 0.0, "y_max": 1.0}}
+CANDS = [{"id": 1, "viewpoint": [1.0, 0.0], "reachable": True},
+         {"id": 2, "viewpoint": [6.0, 0.5], "reachable": True},
+         {"id": 3, "viewpoint": [8.0, 0.5], "reachable": False}]
+
+
+def test_pick_found_skips_given_up_objects():
+    c = _controller()
+    other = dict(BED, object_id="bed2")
+    payload = {"target_found": True, "found_object": BED, "found_candidates": [BED, other]}
+    assert c.pick_found(payload)["object_id"] == "bed1"
+    c.object_given_up.add("bed1")
+    assert c.pick_found(payload)["object_id"] == "bed2"
+    assert c.pick_found({"target_found": False, "found_object": BED}) is None
+
+
+def test_pursuit_heads_to_reachable_frontier_nearest_the_object_then_gives_up():
+    c = _controller()
+    c.try_approach = lambda robot, found: None                 # never approachable
+    assert c.start_pursuit((0, 0, 0), BED, {"candidates": CANDS})
+    assert c.sent[-1] == ((6.0, 0.5), 2) and c.state["phase"] == "pursue"   # reachable one preferred
+    c.candidates = (time.monotonic(), {"candidates": CANDS})
+    c.object_pursuit["sent"] -= 10                              # goto ended without the feed reporting it
+    assert c.pursuit_step((6.0, 0.5, 0), None, {}) is True      # at F2; try 2: next frontier toward the bed
+    assert c.sent[-1][0] == (8.0, 0.5) and [6.0, 0.5] in c.reached     # F1 is behind the robot: not chosen
+    c.object_pursuit["sent"] -= 10
+    assert c.pursuit_step((8.0, 0.5, 0), None, {}) is False     # max_pursuits reached
+    assert "bed1" in c.object_given_up and c.object_pursuit is None
+
+
+def test_pursuit_switches_to_approach_when_reachable():
+    c = _controller()
+    c.try_approach = lambda robot, found: None
+    c.start_pursuit((0, 0, 0), BED, {"candidates": CANDS})
+    c.try_approach = lambda robot, found: (8.5, 0.5)
+    started = []
+    c.start_approach = lambda robot, found, goal: started.append(goal) or True
+    c.candidates = (time.monotonic(), {"target_found": True, "found_object": BED, "found_candidates": [BED]})
+    assert c.pursuit_step((5, 0, 0), None, {}) is True and started == [(8.5, 0.5)]
+    assert c.object_pursuit is None
+
+
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: Direct pursuit: a confirmed target with no mapped stand-off cell is approached directly (stand-off
+#         point on the robot's side of the box); a leg with progress keeps the tries, a leg without progress
+#         switches the pursuit to frontiers.
+# *****
+def _direct(c):
+    c.direct_pursuit, c.direct_min_progress, c.object_standoff, c.goal_tol = True, 0.5, 0.6, 0.3
+    c.try_approach = lambda robot, found: None
+    return c
+
+
+def test_direct_pursuit_goes_straight_to_the_target_before_any_frontier():
+    c = _direct(_controller())
+    assert c.start_pursuit((0, 0, 0), BED, {"candidates": CANDS})
+    goal, cid = c.sent[-1]
+    assert cid is None and math.isclose(goal[0], 8.4) and math.isclose(goal[1], 0.0)   # 0.6 m before x_min
+    assert c.state["phase"] == "pursue" and "directly" in c.state["message"]
+    assert c.object_pursuit["direct"] is True
+    # the leg ended 5 m closer: no try used, nothing added to the frontier `reached` list, direct again
+    c.candidates = (time.monotonic(), {"candidates": CANDS})
+    c.object_pursuit["sent"] -= 10
+    assert c.pursuit_step((3.0, 0.0, 0), None, {}) is True
+    assert c.object_pursuit["tries"] == 0 and c.reached == [] and c.object_pursuit["direct"] is True
+    assert math.isclose(c.sent[-1][0][0], 8.4)
+
+
+def test_direct_pursuit_without_progress_falls_back_to_frontiers():
+    c = _direct(_controller())
+    c.start_pursuit((0, 0, 0), BED, {"candidates": CANDS})
+    c.candidates = (time.monotonic(), {"candidates": CANDS})
+    c.object_pursuit["sent"] -= 10
+    assert c.pursuit_step((0.2, 0.0, 0), None, {}) is True       # moved 0.2 m only
+    assert c.object_pursuit["direct_failed"] and c.object_pursuit["tries"] == 1
+    assert c.sent[-1] == ((6.0, 0.5), 2) and c.object_pursuit["direct"] is False   # frontier leg now
+
+
+def test_room_answer_staleness_rule():
+    from room_manager import RoomManager
+    ok = RoomManager._room_evidence_current
+    assert ok(("bed", "lamp"), ("bed", "lamp", "rug", "chair"))     # objects were added: still valid
+    assert ok(("bed", "lamp", "rug", "pillow"), ("bed", "lamp"))     # half still there
+    assert not ok(("bed", "lamp", "rug"), ("sink",))                 # different room content
+    assert not ok((), ("bed",))
+
+
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: The first frontier after the initial scan waits for the anchor initialisation (anchor.hold_s), and
+#         stops waiting once it is ready / failed or the hold times out.
+# *****
+def _held_controller(hold_s=60.0):
+    c = _controller()
+    c.anchor_hold_s, c.anchor_hold_t0, c.anchor_hold_done = hold_s, None, hold_s <= 0
+    c.bootstrapped, c.goto_end = True, time.monotonic() - 1.0
+    c.candidate_wait_s = 8.0
+    return c
+
+
+def test_auto_step_holds_while_anchor_initialises_then_explores_when_ready():
+    c = _held_controller()
+    c.candidates = (time.monotonic(), {"candidates": CANDS, "anchor": {"state": "initialising", "stage": "llm"}})
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.sent == [] and "anchor" in c.state["message"]
+    c.candidates = (time.monotonic(), {"candidates": CANDS, "anchor": {"state": "ready", "mode": "L"}})
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.sent and c.anchor_hold_done
+
+
+def test_anchor_hold_times_out_and_failed_state_releases():
+    c = _held_controller(hold_s=5.0)
+    c.candidates = (time.monotonic(), {"candidates": CANDS, "anchor": {"state": "initialising", "stage": "llm"}})
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.sent == []
+    c.anchor_hold_t0 -= 10.0                                    # the hold has run out
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.sent and c.anchor_hold_done
+    c2 = _held_controller()
+    c2.candidates = (time.monotonic(), {"candidates": CANDS, "anchor": {"state": "failed"}})
+    c2.auto_step((0.0, 0.0, 0.0))
+    assert c2.sent
+    c3 = _held_controller(hold_s=0.0)                           # switch off / no hold: unchanged behaviour
+    c3.candidates = (time.monotonic(), {"candidates": CANDS})
+    c3.auto_step((0.0, 0.0, 0.0))
+    assert c3.sent
+
+
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: Plain category targets skip the VLM attribute extraction (info_gain_node.is_plain_target).
+# *****
+def test_plain_target_detection():
+    from info_gain_node import is_plain_target
+    for t in ("bed", "Fire Extinguisher", "tv_monitor", "potted plant", "coffee-table"):
+        assert is_plain_target(t), t
+    for t in ("red chair", "chair near the window", "the bed", "small wooden table", "chair 2", "",
+              "a b c d", "lamp on the desk"):
+        assert not is_plain_target(t), t
+
+
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: A scene-graph object query that is never answered must not block every later query
+#         (run 20261126_144412: the node saw no object for the whole run).
+# *****
+def test_unanswered_object_query_is_resent():
+    import json as _json
+    import info_gain_node as ig
+    cls = ig._node_class()
+    n = object.__new__(cls)
+
+    class Fut:
+        def __init__(self): self.cbs, self.res = [], None
+        def add_done_callback(self, cb): self.cbs.append(cb)
+        def result(self): return self.res
+        def answer(self, objs):
+            self.res = types.SimpleNamespace(success=True, serialized_json=_json.dumps(objs))
+            for cb in self.cbs:
+                cb(self)
+
+    sent, removed = [], []
+    n.object_query = types.SimpleNamespace(service_is_ready=lambda: True,
+                                           call_async=lambda req: sent.append(Fut()) or sent[-1],
+                                           remove_pending_request=lambda f: removed.append(f))
+    n.anchor_enabled, n.sem_context, n.object_generation = False, {}, 0
+    n.object_query_period, n.object_query_timeout = 2.0, 10.0
+    n.last_object_query, n.object_query_pending = 0.0, False
+    n.object_query_future, n.object_query_count = None, None
+    logs = []
+    n.get_logger = lambda: types.SimpleNamespace(info=lambda m, **k: logs.append(m),
+                                                 warn=lambda m, **k: logs.append(m))
+    n.refresh_scene_objects()
+    assert len(sent) == 1 and n.object_query_pending
+    n.refresh_scene_objects()
+    assert len(sent) == 1                                     # still waiting: no second query
+    n.last_object_query -= 11.0                               # 11 s without an answer
+    n.refresh_scene_objects()
+    assert len(sent) == 2 and removed == [sent[0]] and any("re-sending" in m for m in logs)
+    sent[0].answer([{"object_id": "stale"}])                  # late answer to the dropped query: ignored
+    assert n.object_query_pending and "objects" not in n.sem_context
+    sent[1].answer([{"object_id": "p1", "label": "pillow"}])
+    assert not n.object_query_pending and n.sem_context["objects"][0]["object_id"] == "p1"
+    assert any("scene-graph objects: 1" in m for m in logs)
+
+
+# *****
+# Date: 2026-11-27
+# Editor: WangZX
+# Remark: Evidence of a successful episode for the template write-back (info_gain_node.success_evidence).
+# *****
+def test_success_evidence_room_carrier_and_size():
+    from info_gain import AnchorGain
+    from info_gain_node import success_evidence
+
+    def box(x0, y0, z0, x1, y1, z1):
+        return {"x_min": x0, "y_min": y0, "z_min": z0, "x_max": x1, "y_max": y1, "z_max": z1}
+
+    gain = AnchorGain(None, [], anchor_mode="region")
+    gain.set_rooms({"room_3": "master bedroom", "room_4": "kitchen"},
+                   {"room_3": [[0, 0], [4, 0], [4, 4], [0, 4]], "room_4": [[5, 0], [9, 0], [9, 4], [5, 4]]})
+    pillow = {"object_id": "p", "label": "pillow", "room_id": "room_4", "bbox": box(1.0, 1.0, 0.55, 1.4, 1.3, 0.7)}
+    bed = {"object_id": "b", "label": "bed", "bbox": box(0.5, 0.5, 0.0, 2.5, 2.5, 1.1)}
+    ev = success_evidence(pillow, [bed, pillow], gain)
+    assert ev["room_id"] == "room_3" and ev["room_type"] == "bedroom"     # polygon beats the stale room_id
+    assert (ev["rel"], ev["carrier"], ev["supporter"]) == ("on", "bed", "b") and ev["size_class"] == "small"
+    ev2 = success_evidence(pillow, [], None)                              # no rooms known, nothing under it
+    assert ev2["room_type"] is None and ev2["carrier"] is None

@@ -558,16 +558,24 @@ if [ "${MAP_DRAW:-0}" = "1" ]; then
   echo "    draw: scene $1 floor $FEED_SPAWN_FLOOR seed $FEED_SEED (scene_source=$SCENE_SOURCE seed_source=$SEED_SOURCE, $(printf "%s\n" "$_pairs" | wc -l) mapped pairs)"
 fi
 case "${1:-hm3d_00861}" in
-  hm3d_00861) DEF_SCENE=$HM3D_ROOT/00861-GLAQ4DNUx5U/GLAQ4DNUx5U.basis.glb
-              DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
-  hm3d_00337) DEF_SCENE=$HM3D_ROOT/00337-CFVBbU9Rsyb/CFVBbU9Rsyb.basis.glb
-              DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
-  hm3d_00770) DEF_SCENE=$HM3D_ROOT/00770-NBg5UqG3di3/NBg5UqG3di3.basis.glb
-              DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
-  hm3d_00824) DEF_SCENE=$HM3D_ROOT/00824-Dd4bFSTQ8gi/Dd4bFSTQ8gi.basis.glb
-              DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
-  hm3d_00829) DEF_SCENE=$HM3D_ROOT/00829-QaLdnwvtxbs/QaLdnwvtxbs.basis.glb
-              DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
+  # *****
+  # Date: 2026-11-25
+  # Editor: WangZX
+  # Remark: The fixed hm3d_00861/00337/00770/00824/00829 cases assumed the flat hm3d_example layout
+  #         ($HM3D_ROOT/NNNNN-<hash>/) and broke under the official split layout (val/ train/). They are
+  #         kept below as comments; the generic hm3d_NNNNN rule tries the flat path first, so the old
+  #         library resolves exactly as before.
+  # *****
+  # hm3d_00861) DEF_SCENE=$HM3D_ROOT/00861-GLAQ4DNUx5U/GLAQ4DNUx5U.basis.glb
+  #             DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
+  # hm3d_00337) DEF_SCENE=$HM3D_ROOT/00337-CFVBbU9Rsyb/CFVBbU9Rsyb.basis.glb
+  #             DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
+  # hm3d_00770) DEF_SCENE=$HM3D_ROOT/00770-NBg5UqG3di3/NBg5UqG3di3.basis.glb
+  #             DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
+  # hm3d_00824) DEF_SCENE=$HM3D_ROOT/00824-Dd4bFSTQ8gi/Dd4bFSTQ8gi.basis.glb
+  #             DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
+  # hm3d_00829) DEF_SCENE=$HM3D_ROOT/00829-QaLdnwvtxbs/QaLdnwvtxbs.basis.glb
+  #             DEF_DATASET=$HM3D_ROOT/hm3d_annotated_basis.scene_dataset_config.json ;;
   mp3d_17DRP) DEF_SCENE=$MP3D_ROOT/17DRP5sb8fy/17DRP5sb8fy.glb
               DEF_DATASET=$MP3D_ROOT/mp3d.scene_dataset_config.json ;;
   # *****

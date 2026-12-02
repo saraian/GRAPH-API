@@ -265,6 +265,59 @@
       backdrop-filter: blur(4px);
     }
     .bev-map-btn:hover { background: rgba(2, 132, 199, 0.55); color: #fff; }
+    /* *****
+       Date: 2026-11-25
+       Editor: WangZX
+       Remark: HyLR anchor panel (expanded BEV sidebar) and its one-line summary under the HUD minimap.
+       ***** */
+    .anchor-panel { font-size: 0.68rem; font-family: ui-monospace, monospace; color: #cbd5e1; }
+    .anchor-panel .ap-head { color: #e2e8f0; margin-top: 4px; line-height: 1.4; }
+    .anchor-panel .ap-warn { color: #f59e0b; }
+    .anchor-panel .ap-hyp { margin-top: 5px; }
+    .anchor-panel .ap-row { display: flex; justify-content: space-between; gap: 6px; }
+    .anchor-panel .ap-bar { height: 4px; background: #1e293b; border-radius: 2px; margin: 2px 0; }
+    .anchor-panel .ap-bar > i { display: block; height: 100%; background: #facc15; border-radius: 2px; }
+    .anchor-panel .ap-anc { color: #94a3b8; padding-left: 6px; }
+    .anchor-panel .ap-scoring { color: #facc15; font-weight: 700; }  /* 2026-11-27 WangZX: S scoring mode */
+    /* *****
+       Date: 2026-11-26
+       Editor: WangZX
+       Remark: Frontier hover tooltip on the BEV (bevCandidateTip).
+       ***** */
+    .bev-cand-tip { position: fixed; z-index: 10000; max-width: 460px; pointer-events: none;
+      background: rgba(15, 23, 42, 0.94); border: 1px solid rgba(148, 163, 184, 0.6); border-radius: 4px;
+      padding: 5px 7px; font: 11px/1.4 ui-monospace, monospace; color: #cbd5e1; white-space: pre; }
+    .bev-cand-tip .bct-head { color: #facc15; font-weight: 700; }
+    .bev-cand-tip .bct-sub { color: #94a3b8; margin-bottom: 3px; }
+    .bev-cand-tip .bct-dim { color: #64748b; }
+    .bev-cand-tip .bct-target { color: #4ade80; font-weight: 700; }
+    /* *****
+       Date: 2026-11-26
+       Editor: WangZX
+       Remark: Task outcome banner (updateTaskBanner).
+       ***** */
+    .task-banner { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 10001;
+      min-width: 320px; max-width: 80vw; padding: 14px 44px 14px 22px; border-radius: 10px; text-align: center;
+      font-family: ui-monospace, monospace; box-shadow: 0 8px 32px rgba(0,0,0,.6); }
+    .task-banner.tb-ok { background: rgba(5, 46, 22, .95); border: 2px solid #22c55e; color: #bbf7d0;
+      animation: tbGlow 1.6s ease-in-out infinite; }
+    .task-banner.tb-warn { background: rgba(66, 32, 6, .95); border: 2px solid #f59e0b; color: #fde68a; }
+    .task-banner.tb-pop { animation: tbPop .45s ease-out, tbGlow 1.6s ease-in-out .45s infinite; }
+    .task-banner.tb-warn.tb-pop { animation: tbPop .45s ease-out; }
+    .task-banner .tb-title { font-size: 1.6rem; font-weight: 800; letter-spacing: .06em; }
+    .task-banner.tb-ok .tb-title { color: #4ade80; }
+    .task-banner.tb-warn .tb-title { color: #fbbf24; }
+    .task-banner .tb-detail { margin-top: 4px; font-size: .8rem; font-weight: 600; }
+    .task-banner .tb-close { position: absolute; top: 6px; right: 8px; background: none; border: 0;
+      color: inherit; font-size: 1.2rem; cursor: pointer; line-height: 1; }
+    @keyframes tbPop { from { transform: translateX(-50%) scale(.6); opacity: 0; }
+                       to { transform: translateX(-50%) scale(1); opacity: 1; } }
+    @keyframes tbGlow { 0%, 100% { box-shadow: 0 0 12px rgba(34,197,94,.5); }
+                        50% { box-shadow: 0 0 36px rgba(34,197,94,.95); } }
+    .anchor-panel .ap-done { color: #64748b; text-decoration: line-through; }
+    .anchor-hud-line { font-size: 0.56rem; font-family: ui-monospace, monospace; color: #facc15;
+      background: rgba(15,23,42,0.85); padding: 2px 6px; white-space: nowrap; overflow: hidden;
+      text-overflow: ellipsis; border-top: 1px solid var(--border); }
     .bev-scale-hint {
       position: absolute; left: 10px; bottom: 10px; z-index: 5; font-size: 0.62rem;
       font-family: monospace; color: var(--muted); background: rgba(15,23,42,0.75);
@@ -992,6 +1045,8 @@
               </div>
             </div>
             <canvas id="bevCanvasHUD" width="298" height="223"></canvas>
+            <!-- ***** Date: 2026-11-25  Editor: WangZX  Remark: HyLR anchor one-line summary (ObjectNav, anchor on). ***** -->
+            <div id="anchorHudLine" class="anchor-hud-line" hidden></div>
           </div>
 
           <!-- Aero Glass D-Pad Controller Overlay -->
@@ -1050,6 +1105,7 @@
           <div style="display: flex; align-items: center; gap: 6px;">
             <button id="btnTwoFeed" class="viz-btn" type="button" onclick="toggleTwoFeed()"
                     title="Show the latest completed annotation and bounding boxes beside the live camera">ANNOTATIONS</button>
+            <!-- 2026-11-26 WangZX: with ANNOTATIONS on, the left pane is the live camera only (applyTwoFeed) -->
             <span id="feedStatusBadge" class="feed-heartbeat-badge"><span class="pulse-dot"></span> <span id="feedStatusText">FEED · CHECKING</span></span>
             <!-- Ships phase-neutral: the stats poll sets both the class and the text. -->
             <span id="perceptionStatusBadge" class="perception-state-badge"><i data-lucide="activity" style="width:11px;height:11px;"></i> <span id="perceptionStatusText">&mdash;</span></span>
@@ -1223,6 +1279,8 @@
             <span style="display:flex;align-items:center;gap:6px;"><i data-lucide="terminal" style="width:14px;height:14px;"></i> PERCEIVER LOG STREAM</span>
             <div id="logModuleFilters" style="display:flex; align-items:center; gap:4px; margin-left:auto;">
               <span style="font-size:0.58rem; font-weight:700; color:var(--muted); text-transform:uppercase; margin-right:2px;">FILTERS:</span>
+              <!-- 2026-11-26 WangZX: the buttons below are the Building set; renderLogFilters() replaces them
+                   with the set of the current task mode (LOG_FILTER_SETS). -->
               <button class="viz-btn active" data-mod="feed" onclick="toggleLogModule('feed')">FEED</button>
               <button class="viz-btn active" data-mod="feed_node" onclick="toggleLogModule('feed_node')">NODE</button>
               <button class="viz-btn active" data-mod="perception" onclick="toggleLogModule('perception')">PERCEPTION</button>
@@ -1333,6 +1391,16 @@
                   <span id="admissionGateState" style="font-size:0.68rem; font-family:monospace; color:#eab308; font-weight:bold;">CHECKING</span>
                 </div>
                 <div style="font-size:0.65rem; color:var(--muted); margin-top:2px;">Prior verification, room co-occurrence & PROV-O audit</div>
+              </div>
+
+              <!-- ***** Date: 2026-11-26  Editor: WangZX  Remark: HyLR anchor template initialisation time (mode T
+                   cache hit / mode L Prompt B), filled by renderAnchorTiming(); hidden without the anchor cache. ***** -->
+              <div class="pipeline-step-card" id="stepAnchor" hidden>
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                  <span id="anchorStepTitle" style="font-size:0.74rem; font-weight:bold; color:#f8fafc;">6. Anchor Template Init</span>
+                  <span id="latAnchorPill" style="font-size:0.68rem; font-family:monospace; color:#facc15; font-weight:bold;">— s</span>
+                </div>
+                <div id="anchorStepDetail" style="font-size:0.65rem; color:var(--muted); margin-top:2px; font-family:ui-monospace,monospace;"></div>
               </div>
             </div>
 
@@ -1559,6 +1627,12 @@
           <div class="bev-scale-hint">scroll to zoom · drag to pan · double-click to zoom in</div>
         </div>
         <div style="display: flex; flex-direction: column; gap: 10px; background: #090d16; padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
+          <!-- ***** Date: 2026-11-26  Editor: WangZX  Remark: ObjectNav target name in the expanded BEV side panel
+               (set from /health task.target; hidden in other tasks or without a target). ***** -->
+          <div id="bevTargetBox" hidden>
+            <label style="font-size: 0.75rem; font-weight: 700; color: #4ade80; letter-spacing: 0.04em; text-transform: uppercase;">Target Object:</label>
+            <div id="bevTargetName" style="margin-top: 6px; padding: 6px 8px; background: #0f172a; border: 1px solid rgba(74,222,128,.45); border-radius: 4px; color: #e2e8f0; font: 700 0.85rem ui-monospace, monospace; word-break: break-word;"></div>
+          </div>
           <div>
             <label style="font-size: 0.75rem; font-weight: 700; color: #38bdf8; letter-spacing: 0.04em; text-transform: uppercase;">Click Action:</label>
             <div id="bevActionNotice" class="live-control-notice" role="status" hidden style="margin-top:6px;margin-bottom:0;"></div>
@@ -1566,6 +1640,12 @@
               <button id="btnModeNavModal" onclick="setTeleopMode('nav')" class="refresh-icon-btn" style="flex:1; justify-content:center; padding: 6px; font-weight: bold; background: #0284c7; color: #fff;">NAV</button>
               <button id="btnModeTeleportModal" onclick="setTeleopMode('teleport')" class="refresh-icon-btn" style="flex:1; justify-content:center; padding: 6px; font-weight: bold; background: #1e293b; color: #94a3b8; border-color: var(--border);">TELEPORT</button>
             </div>
+          </div>
+          <!-- ***** Date: 2026-11-25  Editor: WangZX  Remark: HyLR anchor panel: template mode, room hypotheses,
+               checked carriers / rooms, VLM confirmations. Hidden unless task.objectnav.anchor.enabled. ***** -->
+          <div id="anchorPanel" class="anchor-panel" hidden style="max-height: 46vh; overflow-y: auto;">
+            <label style="font-size: 0.75rem; font-weight: 700; color: #facc15; letter-spacing: 0.04em; text-transform: uppercase;">Anchor Prior</label>
+            <div id="anchorPanelBody"></div>
           </div>
           <div>
             <label style="font-size: 0.75rem; font-weight: 700; color: #38bdf8; letter-spacing: 0.04em; text-transform: uppercase;">Floor Elevation:</label>
@@ -2257,12 +2337,21 @@
             const mode = task.mode || '\u2014';
             taskEl.textContent = (mode === 'ObjectNav' && task.target) ? `${mode} (${task.target})` : mode;
           }
+          // 2026-11-26 WangZX: the same target in the expanded BEV side panel (textContent: user-given text)
+          {
+            const task = data.task || {};
+            const box = document.getElementById('bevTargetBox'), nameEl = document.getElementById('bevTargetName');
+            const show = task.mode === 'ObjectNav' && !!task.target;
+            if (box) box.hidden = !show;
+            if (nameEl && show && nameEl.textContent !== String(task.target)) nameEl.textContent = String(task.target);
+          }
           // *****
           // Date: 2026-11-22
           // Editor: WangZX
           // Remark: Remember the task mode for the BEV click: unknown-scene tasks send goto (navigate + scan).
           // *****
           window.currentTaskMode = (data.task && data.task.mode) || 'Building';
+          renderLogFilters(window.currentTaskMode);   // 2026-11-26 WangZX: log filters of this task mode
           // *****
           // Date: 2026-11-20
           // Editor: WangZX
@@ -2300,11 +2389,66 @@
       .replace(new RegExp('/+$'), '');
 
     let logHistory = [];
-    const MAX_LOG_LINES = 5000;
+    // *****
+    // Date: 2026-12-01
+    // Editor: WangZX
+    // Remark: Deduplicate with a Set and render only the newest lines. updateLogs ran
+    //         `logHistory.includes(line)` for every line of the whole /logs answer (400 lines) against up to
+    //         5000 kept lines -- roughly two million substring comparisons every second whether or not
+    //         anything was new -- and renderFilteredLogs then rewrote a text node of up to 715 KB.
+    // *****
+    let logSeen = new Set();
+    const MAX_LOG_LINES = 5000;       // history kept in memory (the panel filter searches all of it)
+    const MAX_RENDER_LINES = 400;     // lines actually written to the console element
     const activeLogModules = { feed: true, feed_node: true, perception: true, object_manager: true, bridge: true };
+
+    // *****
+    // Date: 2026-11-26
+    // Editor: WangZX
+    // Remark: Log filters per task mode. The bridge tags launch.log lines by node (frontier, info_gain,
+    //         controller, neg_obstacle, perception, object_manager, bridge, rtabmap, walls); `hylr` matches the
+    //         anchor-cache lines ([HyLR][...]) of info_gain. Building keeps its old five filters. Each mode
+    //         remembers its own on/off states; only the filters shown are applied.
+    // *****
+    const LOG_FILTER_SETS = {
+      Building: [['feed', 'FEED'], ['feed_node', 'NODE'], ['perception', 'PERCEPTION'],
+                 ['object_manager', 'OBJ MGR'], ['bridge', 'BRIDGE']],
+      Exploration: [['controller', 'CONTROLLER'], ['frontier', 'FRONTIER'], ['info_gain', 'INFO GAIN'],
+                    ['neg_obstacle', 'NEG OBST'], ['rtabmap', 'SLAM'], ['feed', 'FEED']],
+      ObjectNav: [['hylr', 'ANCHOR'], ['controller', 'CONTROLLER'], ['info_gain', 'INFO GAIN'],
+                  ['perception', 'PERCEPTION'], ['object_manager', 'OBJ MGR'], ['frontier', 'FRONTIER'],
+                  ['feed', 'FEED']],
+    };
+    const LOG_FILTER_TOKEN = { hylr: '[HyLR]' };
+    const logFilterStates = {};
+    let logFilterMode = null;
+
+    function renderLogFilters(mode) {
+      const set = LOG_FILTER_SETS[mode] || LOG_FILTER_SETS.Building;
+      const key = LOG_FILTER_SETS[mode] ? mode : 'Building';
+      if (key === logFilterMode) return;
+      logFilterMode = key;
+      const states = logFilterStates[key] || (logFilterStates[key] = Object.fromEntries(set.map(([m]) => [m, true])));
+      Object.keys(activeLogModules).forEach(k => delete activeLogModules[k]);
+      Object.assign(activeLogModules, states);
+      const box = document.getElementById('logModuleFilters');
+      if (box) {
+        box.querySelectorAll('button[data-mod]').forEach(b => b.remove());
+        set.forEach(([mod, label]) => {
+          const b = document.createElement('button');
+          b.className = 'viz-btn' + (activeLogModules[mod] ? ' active' : '');
+          b.dataset.mod = mod;
+          b.textContent = label;
+          b.onclick = () => toggleLogModule(mod);
+          box.appendChild(b);
+        });
+      }
+      renderFilteredLogs();
+    }
 
     function toggleLogModule(mod) {
       activeLogModules[mod] = !activeLogModules[mod];
+      if (logFilterMode && logFilterStates[logFilterMode]) logFilterStates[logFilterMode][mod] = activeLogModules[mod];
       const btn = document.querySelector(`#logModuleFilters button[data-mod="${mod}"]`);
       if (btn) {
         if (activeLogModules[mod]) btn.classList.add('active');
@@ -2318,12 +2462,12 @@
       if (!consoleEl) return;
       const filtered = logHistory.filter(line => {
         for (const mod in activeLogModules) {
-          if (activeLogModules[mod] && line.includes(`[${mod}]`)) return true;
+          if (activeLogModules[mod] && line.includes(LOG_FILTER_TOKEN[mod] || `[${mod}]`)) return true;
         }
         return false;
       });
       const isAtBottom = (consoleEl.scrollHeight - consoleEl.scrollTop - consoleEl.clientHeight) < 60;
-      consoleEl.textContent = filtered.join('\n');
+      consoleEl.textContent = filtered.slice(-MAX_RENDER_LINES).join('\n');
       if (isAtBottom) consoleEl.scrollTop = consoleEl.scrollHeight;
     }
 
@@ -2335,13 +2479,15 @@
           if (data.logs && Array.isArray(data.logs)) {
             let updated = false;
             data.logs.forEach(line => {
-              if (!logHistory.includes(line)) {
+              if (!logSeen.has(line)) {                 // 2026-12-01 WangZX: O(1) instead of includes() over 5000
+                logSeen.add(line);
                 logHistory.push(line);
                 updated = true;
               }
             });
             if (logHistory.length > MAX_LOG_LINES) {
-              logHistory = logHistory.slice(-MAX_LOG_LINES);
+              const dropped = logHistory.splice(0, logHistory.length - MAX_LOG_LINES);
+              dropped.forEach(line => logSeen.delete(line));
             }
             if (updated) renderFilteredLogs();
           }
@@ -2351,6 +2497,56 @@
     setInterval(updateLogs, 1000);
 
     let lastBEVData = null;
+    // *****
+    // Date: 2026-12-01
+    // Editor: WangZX
+    // Remark: The map behind the BEV is rebuilt at about 1 Hz (measured 0.89 Hz on /rtabmap/map), so the
+    //         robot marker used to jump once per poll -- that jump, not the map, is what read as a low frame
+    //         rate. The marker now eases from the previous sample to the new one over BEV_EASE_MS, and the
+    //         canvas is redrawn at up to BEV_ANIM_FPS while that easing runs. When the robot is standing
+    //         still nothing extra is drawn, so a parked robot costs no more than before.
+    // *****
+    const BEV_EASE_MS = 420;
+    const BEV_ANIM_MS = 1000 / 20;
+    let bevAgent = { prev: null, curr: null, currAt: 0, lastDraw: 0 };
+
+    function noteBevAgent(data) {
+      const a = data && data.agent;
+      if (!a || typeof a.x !== 'number' || typeof a.y !== 'number' || !isFinite(a.x) || !isFinite(a.y)) return;
+      bevAgent.prev = bevAgent.curr;
+      bevAgent.curr = { x: a.x, y: a.y, yaw: a.yaw || 0 };
+      bevAgent.currAt = performance.now();
+    }
+
+    function bevAgentMoved() {
+      const p = bevAgent.prev, c = bevAgent.curr;
+      if (!p || !c) return false;
+      return Math.abs(c.x - p.x) > 0.001 || Math.abs(c.y - p.y) > 0.001 || Math.abs(c.yaw - p.yaw) > 0.001;
+    }
+
+    function bevAgentPose() {
+      const c = bevAgent.curr;
+      if (!c) return null;
+      const p = bevAgent.prev;
+      if (!p || !bevAgentMoved()) return c;
+      const t = Math.min(1, (performance.now() - bevAgent.currAt) / BEV_EASE_MS);
+      if (t >= 1) return c;
+      let dy = c.yaw - p.yaw;                       // shortest way round, or the marker spins the long way
+      while (dy > Math.PI) dy -= 2 * Math.PI;
+      while (dy < -Math.PI) dy += 2 * Math.PI;
+      return { x: p.x + (c.x - p.x) * t, y: p.y + (c.y - p.y) * t, yaw: p.yaw + dy * t };
+    }
+
+    function bevAnimationTick() {
+      requestAnimationFrame(bevAnimationTick);
+      if (document.hidden || !lastBEVData || !bevAgent.curr) return;
+      const now = performance.now();
+      if (now - bevAgent.currAt >= BEV_EASE_MS || !bevAgentMoved()) return;   // settled: the poll redraws
+      if (now - bevAgent.lastDraw < BEV_ANIM_MS) return;
+      bevAgent.lastDraw = now;
+      drawBEV(lastBEVData);
+    }
+    requestAnimationFrame(bevAnimationTick);
     let lastGraphData = null;
     let clientTraveledPath = [];
     let currentNavGoal = null;
@@ -2714,6 +2910,19 @@
       const btn = document.getElementById('btnTwoFeed');
       const on = twoFeedOn && twoFeedAvailable();
       if (wrap) wrap.classList.toggle('two-feed', on);
+      // *****
+      // Date: 2026-11-26
+      // Editor: WangZX
+      // Remark: Two feeds on: the left pane asks the bridge for the live camera only (/feed?source=live,
+      //         world-model boxes projected on it), so it no longer flips to the perception frame (the
+      //         detection boxes), which the right pane shows. The stream is re-opened only when this changes.
+      // *****
+      const feed = document.getElementById('habitatFeedImg');
+      if (feed && !window.REPLAY_DETACHED && window.__feedLiveOnly !== on
+          && (window.__feedLiveOnly !== undefined || on)) {
+        feed.src = PFX + '/feed?' + feedSourceQuery(on) + 't=' + Date.now();
+      }
+      window.__feedLiveOnly = on;
       if (btn) {
         btn.classList.toggle('active', on);
         btn.disabled = !twoFeedAvailable();
@@ -2724,6 +2933,10 @@
       if (on) refreshLastPerception(true);
       // The replay overlay measures itself against the live image's box, which just changed.
       window.dispatchEvent(new Event('resize'));
+    }
+    // 2026-11-26 WangZX: query prefix of the left feed (see applyTwoFeed)
+    function feedSourceQuery(liveOnly) {
+      return (liveOnly === undefined ? window.__feedLiveOnly : liveOnly) ? 'source=live&' : '';
     }
     function toggleTwoFeed() {
       if (!twoFeedAvailable()) return;
@@ -2792,6 +3005,7 @@
           return r.json();
         })
         .then(data => {
+          noteBevAgent(data);                     // 2026-12-01 WangZX: start the ease for this sample
           lastBEVData = data;
           handleFeedOffline(false);
           if (data && data.floors) {
@@ -2819,13 +3033,16 @@
               st.title = t;
             }
           }
+          updateTaskBanner(xs, tm);                 // 2026-11-26 WangZX: task success banner
+          renderAnchorPanel(data && data.anchor);   // 2026-11-25 WangZX: HyLR anchor panel
+          renderAnchorTiming(data && data.anchor);  // 2026-11-26 WangZX: COMPUTATION mode L timing
           if (data && data.agent && typeof data.agent.x === 'number' && typeof data.agent.y === 'number') {
             const curX = data.agent.x, curY = data.agent.y, curZ = data.agent.z || 0;
             const lastPt = clientTraveledPath[clientTraveledPath.length - 1];
             const d = lastPt ? Math.hypot(curX - lastPt[0], curY - lastPt[1]) : 999;
             if (d > 0.05) {
               clientTraveledPath.push([curX, curY, curZ]);
-              if (clientTraveledPath.length > 500) clientTraveledPath.shift();
+              // 2026-11-25 WangZX: no 500-point cap -- the whole run's path is kept (a point per 5 cm moved)
             }
           }
           if (data && data.latencies) {
@@ -2928,6 +3145,7 @@
               elMET.textContent = `${h}:${m}:${sc}`;
             }
           }
+          noteBevAgent(data);                   // 2026-12-01 WangZX: start the ease for this sample
           lastBEVData = data;
           drawBEV(data);
         })
@@ -2935,6 +3153,9 @@
           handleFeedOffline(true);
         });
     }
+    // 2026-12-01 WangZX: 500 ms. The proxy used to pay a ~700 ms registry scan per request, so half a
+    // second polling only queued requests behind each other; that scan is cached now, so matching the
+    // map's ~1 Hz rate with a 2 Hz poll keeps every answer fresh without extra load.
     setInterval(updateBEV, 500);
 
     function exportTelemetry(format) {
@@ -3181,6 +3402,66 @@
       // `moved` is kept per-canvas for readability; bevDragMoved is what the waypoint
       // click handler reads, because that handler is registered before this one.
       void moved;
+
+      // 2026-11-26 WangZX: frontier hover tooltip (see bevCandidateTip)
+      canvas.addEventListener('mousemove', (e) => { if (!isDragging) bevCandidateTip(canvas, e); });
+      canvas.addEventListener('mouseleave', () => bevCandidateTip(null, null));
+    }
+
+    // *****
+    // Date: 2026-11-26
+    // Editor: WangZX
+    // Remark: Hovering a frontier marker or its score badge lists the objects visible from that viewpoint and
+    //         where its semantic score S comes from: with the anchor template cache on, each object's anchor
+    //         score, bound carrier, room (id / mapped type), checked flag and target match; without it, the LOST
+    //         and label similarities. Rows are sorted by their score. All text is set with textContent (labels
+    //         come from the VLM and the scene graph).
+    // *****
+    function bevCandidateTip(canvas, e) {
+      let tip = document.getElementById('bevCandTip');
+      if (!canvas || !e) { if (tip) tip.hidden = true; return; }
+      const p = bevCanvasPoint(canvas, e);
+      let hit = null, dBest = 12;
+      (canvas.__candHits || []).forEach(hb => {
+        if (p.x >= hb.bx && p.x <= hb.bx + hb.w && p.y >= hb.by && p.y <= hb.by + hb.h) { hit = hb; dBest = 0; return; }
+        const d = Math.hypot(p.x - hb.x, p.y - hb.y);
+        if (d < dBest) { dBest = d; hit = hb; }
+      });
+      if (!hit) { if (tip) tip.hidden = true; return; }
+      if (!tip) {
+        tip = document.createElement('div');
+        tip.id = 'bevCandTip';
+        tip.className = 'bev-cand-tip';
+        document.body.appendChild(tip);
+      }
+      const cd = hit.cd, num = (v, n) => (v === null || v === undefined || !isFinite(Number(v))) ? '—' : Number(v).toFixed(n);
+      const objs = Array.isArray(cd.visible_objects) ? cd.visible_objects.slice() : [];
+      const anchorRows = objs.some(o => o && o.anchor_score !== undefined);
+      const key = o => Number(anchorRows ? o.anchor_score : o.lost_similarity) || 0;
+      objs.sort((a, b) => key(b) - key(a));
+      const el = (cls, text) => { const d = document.createElement('div'); d.className = cls; d.textContent = text; return d; };
+      tip.replaceChildren();
+      // 2026-11-26 WangZX: same order as the badge: U, S, G, distance
+      tip.appendChild(el('bct-head', `F${cd.id}  U ${num(cd.utility, 3)}  S ${num(cd.sem_gain, 3)}  `
+        + `G ${num(cd.geo_gain_bits, 1)}b  ${num(cd.distance_m, 1)}m${cd.reachable === false ? '  unreachable' : ''}`));
+      tip.appendChild(el('bct-sub', anchorRows ? 'S = anchor score (sum, capped at 1; target seen = 1)'
+        : 'S = best LOST similarity of the visible objects'));
+      if (!objs.length) tip.appendChild(el('bct-row bct-dim', 'no scene-graph object visible from this viewpoint'));
+      objs.slice(0, 14).forEach(o => {
+        const room = (o.room_id || '—') + (anchorRows ? '/' + (o.room_type || '?') : '');
+        const text = anchorRows
+          ? `${num(o.anchor_score, 3)}  ${o.label || '?'}  carrier ${o.carrier || '—'}  room ${room}`
+            + (o.checked ? '  checked' : '') + (o.target_match ? '  TARGET' : '')
+          : `${num(o.lost_similarity, 3)}  ${o.label || '?'}  label ${num(o.label_similarity, 3)}  room ${room}`;
+        tip.appendChild(el('bct-row' + (o.target_match ? ' bct-target' : (key(o) <= 0 ? ' bct-dim' : '')), text));
+      });
+      if (objs.length > 14) tip.appendChild(el('bct-row bct-dim', `+${objs.length - 14} more`));
+      tip.hidden = false;
+      const vw = window.innerWidth, vh = window.innerHeight;
+      tip.style.left = '0px'; tip.style.top = '0px';
+      const r = tip.getBoundingClientRect();
+      tip.style.left = Math.max(4, Math.min(e.clientX + 14, vw - r.width - 4)) + 'px';
+      tip.style.top = Math.max(4, Math.min(e.clientY + 14, vh - r.height - 4)) + 'px';
     }
 
     // *****
@@ -3199,6 +3480,211 @@
     //         flips y first, then BEV_VIEW_ROTATION applies; the result shows ROS +x up and +y left, the true
     //         top view. bevRotateScreen / bevUnrotateScreen apply / undo flip + rotation about (cx, cy).
     // *****
+    // *****
+    // Date: 2026-11-25
+    // Editor: WangZX
+    // Remark: HyLR anchor panel. `a` is info_gain_node's anchor summary (via ros_bev): state, mode (T / L /
+    //         fallback), how the cache was hit, LLM calls, room-type hypotheses with b0 and their top anchors,
+    //         which room instances of the scene graph map to each type, carriers / rooms already checked and the
+    //         VLM confirmations. Text comes from the LLM and the scene graph, so it is set with textContent only.
+    // *****
+    // *****
+    // Date: 2026-11-25
+    // Editor: WangZX
+    // Remark: ObjectNav marker text from the controller phase: FOUND only once the target has been reached
+    //         (task_done); APPROACHING while driving to it; HEADING TO while it is not reachable yet (pursuit);
+    //         otherwise CANDIDATE (matched in the scene graph, not acted on yet).
+    // *****
+    // *****
+    // Date: 2026-11-26
+    // Editor: WangZX
+    // Remark: Task outcome banner, centred at the top of the page. ObjectNav: green "TARGET FOUND" once the
+    //         controller reports phase target_found (target reached and task_done accepted by the feed);
+    //         amber "SEARCH ENDED" when no reachable candidate is left and the target was not reached.
+    //         Exploration: green "EXPLORATION COMPLETE" when no reachable candidate is left. The banner shows
+    //         once per outcome; closing it keeps it closed until the outcome changes. Text via textContent.
+    // *****
+    // *****
+    // Date: 2026-11-26
+    // Editor: WangZX
+    // Remark: COMPUTATION card for the anchor template initialisation. Mode L: total init time with the scan
+    //         wait, the Prompt B call (all retries) and post-processing; mode T: the cache lookup time and no
+    //         LLM call; fallback: the reason and how long the failed attempt took; still initialising: the
+    //         current stage and its running time.
+    // *****
+    // *****
+    // Date: 2026-12-01
+    // Editor: WangZX
+    // Remark: The anchor summary is rebuilt on every /bev_data answer and changed only in its elapsed-time
+    //         counter, yet both anchor panels tore down and rebuilt their DOM (replaceChildren) at the poll
+    //         rate. Compare everything except the counter and skip the rebuild when it is the only change.
+    // *****
+    function anchorKey(a) {
+      if (!a || typeof a !== 'object') return '';
+      const copy = Object.assign({}, a);
+      delete copy.stage_s;
+      return JSON.stringify(copy);
+    }
+    let anchorPanelKey = null, anchorTimingKey = null;
+
+    function renderAnchorTiming(a) {
+      const card = document.getElementById('stepAnchor');
+      if (!card) return;
+      card.hidden = !(a && typeof a === 'object');
+      if (card.hidden) return;
+      const settled = a.state === 'ready' || a.state === 'failed';   // the elapsed counter no longer matters
+      const key = anchorKey(a);
+      if (settled && key === anchorTimingKey) return;
+      anchorTimingKey = settled ? key : null;
+      const pill = document.getElementById('latAnchorPill'), det = document.getElementById('anchorStepDetail');
+      const title = document.getElementById('anchorStepTitle');
+      const sec = v => (typeof v === 'number' && isFinite(v)) ? v.toFixed(1) + ' s' : '—';
+      const t = (a.timing && typeof a.timing === 'object') ? a.timing : {};
+      let head = '6. Anchor Template Init', detail = '';
+      if (a.state !== 'ready' && a.state !== 'failed') {
+        pill.textContent = sec(a.stage_s) + ' …';
+        detail = `running: ${a.stage || 'lookup'}`;
+        card.classList.add('active');
+      } else {
+        card.classList.remove('active');
+        pill.textContent = sec(a.init_s);
+        if (a.mode === 'L') {
+          head = '6. Anchor Template Init (mode L)';
+          detail = `scan wait ${sec(t.scan_wait_s)} · Prompt B ${sec(t.llm_s)} · post ${sec(t.post_s)}`;
+        } else if (a.mode === 'T') {
+          head = '6. Anchor Template Init (mode T)';
+          detail = `cache hit (${a.how || '?'}) · no LLM call`;
+        } else {
+          head = '6. Anchor Template Init (' + (a.mode || a.state) + ')';
+          detail = (a.reason ? `${a.reason}` : 'no template')
+            + (t.llm_s != null ? ` · Prompt B ${sec(t.llm_s)} before failing` : '');
+        }
+      }
+      title.textContent = head;
+      det.textContent = detail;
+    }
+
+    let taskBannerKey = null, taskBannerClosed = null;
+    function updateTaskBanner(xs, tm) {
+      let kind = null, title = '', detail = '';
+      const msg = String((xs && xs.message) || '');
+      const ended = /exploration complete/i.test(msg);
+      if (tm === 'ObjectNav' && xs && xs.phase === 'target_found') {
+        kind = 'ok'; title = 'TARGET FOUND';
+        detail = msg.replace(/^ObjectNav:\s*/i, '') || 'target reached';
+      } else if (tm === 'ObjectNav' && ended) {
+        kind = 'warn'; title = 'SEARCH ENDED'; detail = 'no reachable frontier left; target not reached';
+      } else if (tm === 'Exploration' && ended) {
+        kind = 'ok'; title = 'EXPLORATION COMPLETE'; detail = 'no reachable frontier left';
+      }
+      const key = kind ? `${tm}|${kind}|${title}` : null;
+      let el = document.getElementById('taskBanner');
+      if (!key) { taskBannerKey = null; taskBannerClosed = null; if (el) el.hidden = true; return; }
+      if (key === taskBannerClosed) return;
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'taskBanner';
+        el.setAttribute('role', 'status');
+        el.innerHTML = '<div class="tb-title"></div><div class="tb-detail"></div>'
+          + '<button class="tb-close" type="button" aria-label="Close">×</button>';
+        el.querySelector('.tb-close').onclick = () => { taskBannerClosed = taskBannerKey; el.hidden = true; };
+        document.body.appendChild(el);
+      }
+      el.className = 'task-banner ' + (kind === 'ok' ? 'tb-ok' : 'tb-warn') + (key !== taskBannerKey ? ' tb-pop' : '');
+      el.querySelector('.tb-title').textContent = (kind === 'ok' ? '✔ ' : '⚠ ') + title;
+      el.querySelector('.tb-detail').textContent = detail;
+      el.hidden = false;
+      taskBannerKey = key;
+    }
+
+    function objectnavStageText() {
+      const ph = ((lastBEVData && lastBEVData.exploration_status) || {}).phase;
+      return ph === 'target_found' ? 'TARGET FOUND' : ph === 'approach' ? 'APPROACHING TARGET'
+        : ph === 'pursue' ? 'HEADING TO TARGET' : 'TARGET CANDIDATE';
+    }
+
+    function renderAnchorPanel(a) {
+      const panel = document.getElementById('anchorPanel');
+      const body = document.getElementById('anchorPanelBody');
+      const hud = document.getElementById('anchorHudLine');
+      const show = !!(a && typeof a === 'object');
+      if (panel) panel.hidden = !show;
+      if (hud) hud.hidden = !show;
+      if (!show || !body) return;
+      const key = anchorKey(a);                 // 2026-12-01 WangZX: skip the rebuild when nothing changed
+      if (key === anchorPanelKey) return;
+      anchorPanelKey = key;
+      const el = (tag, cls, text) => {
+        const e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined && text !== null) e.textContent = String(text);
+        return e;
+      };
+      const hyps = Array.isArray(a.hypotheses) ? a.hypotheses : [];
+      const rooms = a.rooms && typeof a.rooms === 'object' ? a.rooms : {};
+      const checkedRooms = new Set(Array.isArray(a.checked_rooms) ? a.checked_rooms : []);
+      const byType = {};
+      Object.entries(rooms).forEach(([rid, rt]) => { if (rt) (byType[rt] = byType[rt] || []).push(rid); });
+      const lead = hyps.find(h => h.region_type !== 'other_region');
+      // *****
+      // Date: 2026-11-25
+      // Editor: WangZX
+      // Remark: Show the real initialisation stage (lookup / waiting for the scan / LLM call) with its elapsed
+      //         time, and "failed" when it ended in an error, instead of one fixed "waits for the scan" line.
+      // *****
+      const stageText = {lookup: 'cache lookup', scan: 'waiting for the initial scan',
+                         llm: 'LLM Prompt B (mode L)', failed: 'failed: LOST semantic gain kept'};
+      const initText = (stageText[a.stage] || 'initialising')
+        + (a.stage_s != null && a.state !== 'failed' ? ` ${Math.round(a.stage_s)}s` : '');
+      if (hud) {
+        hud.textContent = a.state !== 'ready' ? `ANCHOR: ${initText}`
+          : `ANCHOR ${a.mode || '?'}·${a.how || '?'} | ${String(a.anchor_mode || '?').toUpperCase()}`
+            + ` | LLM ${a.llm_calls ?? 0}`
+            + (lead ? ` | ${lead.region_type} ${Number(lead.b0).toFixed(2)}` : '');
+        hud.title = hud.textContent;
+      }
+      body.replaceChildren();
+      if (a.state !== 'ready') { body.appendChild(el('div', 'ap-head' + (a.state === 'failed' ? ' ap-warn' : ''), initText + (a.state === 'failed' ? '' : '…'))); return; }
+      body.appendChild(el('div', 'ap-head',
+        `mode ${a.mode || '?'} · hit ${a.how || '?'}${a.score != null ? ' (' + a.score + ')' : ''} · LLM calls ${a.llm_calls ?? 0}`));
+      // *****
+      // Date: 2026-11-27
+      // Editor: WangZX
+      // Remark: How the semantic gain S is scored for this target (template anchor_mode): SURFACE = visible
+      //         carriers, b0(room) x p(carrier | room); REGION = rooms, b0 of unchecked rooms + unexplored prior.
+      //         Also the template origin and how many successful episodes have updated it.
+      // *****
+      // 2026-11-27 WangZX: only the mode name is shown (user request)
+      if (a.anchor_mode) {
+        body.appendChild(el('div', 'ap-head ap-scoring', `S scoring: ${String(a.anchor_mode).toUpperCase()}`));
+      }
+      if (a.reason) body.appendChild(el('div', 'ap-head ap-warn', a.reason));
+      hyps.forEach(h => {
+        const box = el('div', 'ap-hyp');
+        const inst = byType[h.region_type] || [];
+        const done = inst.length > 0 && inst.every(r => checkedRooms.has(r));
+        const row = el('div', 'ap-row' + (done ? ' ap-done' : ''));
+        row.appendChild(el('span', '', `${h.hid} ${h.region_type}` + (inst.length ? ` [${inst.join(',')}]` : '')));
+        row.appendChild(el('span', '', Number(h.b0).toFixed(2)));
+        box.appendChild(row);
+        const bar = el('div', 'ap-bar'); const fill = el('i');
+        fill.style.width = Math.max(0, Math.min(100, Number(h.b0) * 100)) + '%';
+        bar.appendChild(fill); box.appendChild(bar);
+        (h.anchors || []).slice(0, 3).forEach(x => {
+          box.appendChild(el('div', 'ap-anc', `${x[1]} ${x[0]} ${Number(x[2]).toFixed(2)}`));
+        });
+        body.appendChild(box);
+      });
+      const nChecked = Array.isArray(a.checked) ? a.checked.length : 0;
+      // 2026-11-26 WangZX: checked carriers and checked rooms on two lines
+      body.appendChild(el('div', 'ap-head', `checked carriers: ${nChecked}`));
+      if (checkedRooms.size) body.appendChild(el('div', 'ap-head', `checked rooms: ${[...checkedRooms].join(', ')}`));
+      Object.entries(a.confirm || {}).forEach(([oid, c]) => {
+        body.appendChild(el('div', 'ap-head' + (c.state === 'rejected' ? ' ap-warn' : ''),
+          `VLM ${String(oid).slice(-6)}: ${c.state}${c.choice ? ' (' + c.choice + ')' : ''}`));
+      });
+    }
+
     const BEV_VIEW_ROTATION = -Math.PI / 2;
     const BEV_VIEW_MIRROR_Y = true;
     function bevRotateScreen(x, y, cx, cy) {
@@ -3233,7 +3719,10 @@
       if (!data || !data.agent) return;
 
       // Host exports ROS convention: x/y = ground plane, z = height.
-      const ax = data.agent.x, az = data.agent.y;
+      // 2026-12-01 WangZX: drawn pose is the eased one, so the view follows the robot smoothly between
+      // the 1 Hz map samples instead of jumping once per poll (see bevAgentPose).
+      const pose = bevAgentPose() || data.agent;
+      const ax = pose.x, az = pose.y;
       // *****
       // Date: 2026-11-20
       // Editor: WangZX
@@ -3248,7 +3737,7 @@
       // *****
       if (BEV_VIEW_MIRROR_Y) ctx.scale(1, -1);
       ctx.translate(-cx, -cy);
-      const yaw = data.agent.yaw || 0;
+      const yaw = pose.yaw || 0;                 // 2026-12-01 WangZX: eased yaw (see bevAgentPose)
       const floorH = (selectedFloorY === 'auto') ? (data.agent.z || 0) : parseFloat(selectedFloorY);
 
       // Select active top-down map slice matching floorH
@@ -3568,6 +4057,12 @@
         ctx.fill();
         ctx.restore();
       }
+      // *****
+      // Date: 2026-11-26
+      // Editor: WangZX
+      // Remark: Screen hit boxes of the frontier markers and badges, for the hover tooltip (bevCandidateTip).
+      // *****
+      canvas.__candHits = [];
       if (Array.isArray(data.candidates) && data.candidates.length) {
         data.candidates.forEach(cd => {
           const vp = cd && cd.viewpoint;
@@ -3593,12 +4088,30 @@
           ctx.save();
           ctx.setTransform(1, 0, 0, 1, 0, 0);
           const q = bevRotateScreen(vx, vy, cx, cy);
-          {
+          // *****
+          // Date: 2026-11-26
+          // Editor: WangZX
+          // Remark: Only the selected frontier keeps its score badge on the map; every other frontier shows its
+          //         fields on hover only (bevCandidateTip, 12 px around its viewpoint marker).
+          // *****
+          if (!best) {
+            canvas.__candHits.push({ x: q[0], y: q[1], bx: q[0], by: q[1], w: 0, h: 0, cd });
+          } else {
             const us = data.candidates.map(c => Number(c && c.utility)).filter(isFinite);
             const uMax = us.length ? Math.max(...us) : 1, uMin = us.length ? Math.min(...us) : 0;
             const u = Number(cd.utility), g = Number(cd.geo_gain_bits), dm = Number(cd.distance_m);
             const rel = (isFinite(u) && uMax > uMin) ? (u - uMin) / (uMax - uMin) : 1;
             let txt = (skipped ? '\u2715 ' : '') + 'F' + cd.id + ' ' + (isFinite(u) ? u.toFixed(2) : '?');
+            // *****
+            // Date: 2026-11-24
+            // Editor: WangZX
+            // Remark: ObjectNav also shows the semantic score S (best LOST similarity of the objects visible from
+            //         the viewpoint, 0..1) at every zoom; Exploration has no target, so S is always 0 and hidden.
+            // *****
+            const sg = Number(cd.sem_gain);
+            if ((window.currentTaskMode || 'Building') === 'ObjectNav' && isFinite(sg)) {
+              txt += ' S' + sg.toFixed(2);
+            }
             if (currentZoom > 0.8) {
               txt += ' G' + (isFinite(g) ? g.toFixed(1) : '?') + 'b';
               if (isFinite(dm) && dm >= 0) txt += ' ' + dm.toFixed(1) + 'm';
@@ -3614,6 +4127,7 @@
             ctx.fillStyle = best ? '#facc15'
               : (skipped ? 'rgb(100, 116, 139)' : `rgb(${lerp(148, 253)}, ${lerp(163, 224)}, ${lerp(184, 71)})`);
             ctx.fillText(txt, bx + 3, by + 10);
+            canvas.__candHits.push({ x: q[0], y: q[1], bx, by, w, h: 13, cd });   // 2026-11-26 WangZX: hover tooltip
           }
           if (best) {
             ctx.beginPath();
@@ -3688,20 +4202,42 @@
       // Editor: WangZX
       // Remark: Traveled path colour changed from emerald to red in all modes (planned paths are green).
       // *****
+      // *****
+      // Date: 2026-11-25
+      // Editor: WangZX
+      // Remark: Traveled path as a white-cased ribbon whose colour runs with time, oldest violet -> magenta ->
+      //         red -> orange -> newest yellow (hue 270 -> 410), so the order of exploration reads at a glance
+      //         and no part of it is green like the planned paths. The white casing is one stroke under the
+      //         whole path; the colour is drawn per segment. Same ramp as the Spatial 3D view.
+      // *****
       const path = (data.traveled_path && data.traveled_path.length > 1) ? data.traveled_path : clientTraveledPath;
       if (path && path.length > 1) {
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 2.5;
-        ctx.shadowColor = '#ef4444';
-        ctx.shadowBlur = 6;
+        const pts = path.map(pt => [cx + (pt[0] - ax) * scale, cy + (pt[1] - az) * scale]);
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+        ctx.lineWidth = 6;
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+        ctx.shadowBlur = 4;
         ctx.beginPath();
-        path.forEach((pt, i) => {
-          const px = cx + (pt[0] - ax) * scale;
-          const py = cy + (pt[1] - az) * scale;
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        });
+        pts.forEach(([px, py], i) => { if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
         ctx.stroke();
         ctx.shadowBlur = 0;
+        ctx.lineWidth = 3.2;
+        // 2026-11-25 WangZX: the path is no longer capped, so consecutive segments are stroked in at most 256
+        // colour steps (one stroke each) instead of one stroke per segment; the ramp looks the same.
+        const n = pts.length - 1;
+        const step = Math.max(1, Math.ceil(n / 256));
+        for (let i0 = 0; i0 < n; i0 += step) {
+          const i1 = Math.min(n, i0 + step);
+          ctx.strokeStyle = `hsl(${Math.round(270 + 140 * ((i0 + i1) / 2) / n) % 360}, 90%, 55%)`;
+          ctx.beginPath();
+          ctx.moveTo(pts[i0][0], pts[i0][1]);
+          for (let i = i0 + 1; i <= i1; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
       // *****
@@ -3712,17 +4248,23 @@
       // *****
       if (data.source === 'ros_occupancy_grid' && Array.isArray(data.goto_path) && data.goto_path.length > 1) {
         ctx.save();
+        // 2026-11-25 WangZX: white casing under the green planned path (same look as the traveled path)
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const tracePlan = () => {
+          ctx.beginPath();
+          data.goto_path.forEach((pt, i) => {
+            const px = cx + (pt[0] - ax) * scale;
+            const py = cy + (pt[1] - az) * scale;
+            if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          });
+        };
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+        ctx.lineWidth = 5.5;
+        tracePlan(); ctx.stroke();
         ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 2.5;
-        ctx.shadowColor = '#22c55e';
-        ctx.shadowBlur = 6;
-        ctx.beginPath();
-        data.goto_path.forEach((pt, i) => {
-          const px = cx + (pt[0] - ax) * scale;
-          const py = cy + (pt[1] - az) * scale;
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        });
-        ctx.stroke();
+        ctx.lineWidth = 2.8;
+        tracePlan(); ctx.stroke();
         ctx.restore();
       }
 
@@ -3733,17 +4275,25 @@
       // Remark: Planned paths are green in all modes (was cyan).
       // *****
       if (data.planned_path && data.planned_path.length > 1) {
+        // 2026-11-25 WangZX: solid white casing under the dashed green navmesh plan
+        const traceNav = () => {
+          ctx.beginPath();
+          data.planned_path.forEach((pt, i) => {
+            const px = cx + (pt[0] - ax) * scale;
+            const py = cy + (pt[1] - az) * scale;
+            if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          });
+        };
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = 4.5;
+        traceNav(); ctx.stroke();
         ctx.strokeStyle = '#22c55e';
         ctx.lineWidth = 2;
         ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        data.planned_path.forEach((pt, i) => {
-          const px = cx + (pt[0] - ax) * scale;
-          const py = cy + (pt[1] - az) * scale;
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        });
-        ctx.stroke();
-        ctx.setLineDash([]);
+        traceNav(); ctx.stroke();
+        ctx.restore();
       }
 
       // 6. Render 3D Object Instances & Bounding Boxes on BEV Map (Color-Coded)
@@ -3878,7 +4428,7 @@
 
           // Label Pill
           if (currentZoom > 0.75 && (obj.name || obj.label)) {
-            const labelText = (isObjectNavTarget ? 'TARGET FOUND · ' : '') + String(obj.name || obj.label).split('#')[0];
+            const labelText = (isObjectNavTarget ? objectnavStageText() + ' · ' : '') + String(obj.name || obj.label).split('#')[0];
             ctx.font = 'bold 9px Inter, sans-serif';
             const tw = ctx.measureText(labelText).width;
             // *****
@@ -4003,7 +4553,7 @@
       if (objectnavFound) {
         const label = String(objectnavFound.label || 'object').slice(0, 36);
         const score = Number(objectnavFound.lost_similarity);
-        const text = 'TARGET FOUND · ' + label + (Number.isFinite(score) ? ' · LOST ' + score.toFixed(2) : '');
+        const text = objectnavStageText() + ' · ' + label + (Number.isFinite(score) ? ' · LOST ' + score.toFixed(2) : '');
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.font = '800 10px ui-monospace, monospace';
@@ -4046,14 +4596,35 @@
       // *****
       ctx.rotate(yaw + Math.PI / 2);
 
-      // Vision Cone covering forward field of view (90 deg FOV centered around heading -Y)
-      const visionRadius = Math.max(w, h) * 0.85;
+      // *****
+      // Date: 2026-11-24
+      // Editor: WangZX
+      // Remark: The cone shows the sensing range (bridge view_cone.range_m = exploration.info_gain.sensor.
+      //         max_range_m, the range of both information gains) at map scale and the camera HFOV, centred on
+      //         heading -Y; a brighter inner sector marks the object removal range (view_cone.removal_m =
+      //         perception.fov_max_depth_m). It used to fill the whole canvas.
+      // *****
+      const viewCone = data.view_cone || {};
+      const viewRangeM = Number.isFinite(viewCone.range_m) && viewCone.range_m > 0 ? viewCone.range_m : 4.0;
+      const viewHalf = (Number.isFinite(viewCone.hfov_deg) && viewCone.hfov_deg > 0 ? viewCone.hfov_deg : 90)
+        * Math.PI / 360;
+      const visionRadius = viewRangeM * scale;
       ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
       ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(0, 0);
-      ctx.arc(0, 0, visionRadius, -3 * Math.PI / 4, -Math.PI / 4);
+      ctx.arc(0, 0, visionRadius, -Math.PI / 2 - viewHalf, -Math.PI / 2 + viewHalf);
       ctx.closePath(); ctx.fill(); ctx.stroke();
+      const removalM = Number(viewCone.removal_m);
+      if (Number.isFinite(removalM) && removalM > 0 && removalM < viewRangeM) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(0, 0);
+        ctx.arc(0, 0, removalM * scale, -Math.PI / 2 - viewHalf, -Math.PI / 2 + viewHalf);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.setLineDash([]);
+      }
 
       // Vehicle Directional Triangle (apex at 0, -14 pointing UP into center of vision cone sector)
       ctx.fillStyle = '#0284c7'; ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2;
@@ -4554,7 +5125,7 @@
         const img = document.getElementById('habitatFeedImg');
         // Silent re-src: say it happened rather than looking like a spontaneous recovery.
         setStatusLine(`Feed silent ${age} — reconnecting`, 'warn');
-        if (img) img.src = PFX + '/feed?t=' + Date.now();
+        if (img) img.src = PFX + '/feed?' + feedSourceQuery() + 't=' + Date.now();   // 2026-11-26 WangZX
       } else if (elapsed > offlineMs / 2) {
         if (badge) badge.className = 'feed-heartbeat-badge stalled';
         if (textEl) textEl.textContent = `FEED STALLED · ${src} · ${age}`;

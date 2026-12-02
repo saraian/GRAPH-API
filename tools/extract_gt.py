@@ -45,7 +45,13 @@ def extract(scene: str) -> dict:
     # Remark: Scenes outside the fixed table are looked up by number under HM3D_ROOT (directly or under
     #         val/ train/ minival/), the same rule run_sim.sh uses.
     # *****
-    if scene in SCENES:
+    # *****
+    # Date: 2026-11-25
+    # Editor: WangZX
+    # Remark: The fixed table's /DATA paths are used only when they exist on this machine; otherwise the
+    #         scene is looked up under HM3D_ROOT like any other number.
+    # *****
+    if scene in SCENES and Path(SCENES[scene][0]).is_file():
         glb, cfg = SCENES[scene]
     else:
         import os

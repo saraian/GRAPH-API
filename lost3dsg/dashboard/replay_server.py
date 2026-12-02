@@ -236,17 +236,51 @@ def _managed_active_run():
     return active[0] if len(active) == 1 else None
 
 
+# *****
+# Date: 2026-12-01
+# Editor: WangZX
+# Remark: discovered_bridge_port() is asked on EVERY proxied request -- the live catch-all calls it
+#         before forwarding -- and it walks the entire operation registry: Registry.rows() globs one
+#         status.json per recorded operation and liveness-checks each active row. Measured on
+#         2026-12-01 with 306 records: 670-720 ms per call. Every dashboard fetch paid it, and the
+#         viewer polls /bev_data every 500 ms, so /bev_data answered in 507 ms through :8082 against
+#         9 ms straight to the bridge, while the async /openapi.json stayed at 5 ms. The answer only
+#         changes when a run starts or ends, so it is cached for DISCOVERY_TTL_S.
+# *****
+DISCOVERY_TTL_S = 5.0
+_DISCOVERY = {"at": None, "port": None, "feed_host": None}
+
+
+def invalidate_bridge_discovery():
+    """Force the next discovered_bridge_port() to read the registry again (a run started or ended)."""
+    _DISCOVERY["at"] = None
+
+
+def _apply_discovery_feed_host(feed_host):
+    # The feed host is a side effect of the same lookup; it has to survive the cache as well, or a
+    # cached hit would leave _INPROC and the in-process bridge pointing at a previous run.
+    if feed_host:
+        _INPROC["feed_host"] = feed_host
+        _sync_inproc_feed_host()
+
+
 def discovered_bridge_port():
-    """Read the allocated bridge endpoint from the active operation record."""
+    """Read the allocated bridge endpoint from the active operation record (cached, see above)."""
+    now = time.monotonic()
+    at = _DISCOVERY["at"]
+    if at is not None and now - at < DISCOVERY_TTL_S:
+        _apply_discovery_feed_host(_DISCOVERY["feed_host"])
+        return _DISCOVERY["port"]
     row = _managed_active_run()
+    port, feed_host = None, None
     if row:
         port = row["ports"].get("BRIDGE_PORT", row["ports"].get("TIAGO_BRIDGE_PORT"))
         ctrl = row["ports"].get("FEED_CTRL_PORT")
         if ctrl:
-            _INPROC["feed_host"] = f"http://127.0.0.1:{ctrl}"
-            _sync_inproc_feed_host()
-        return port
-    return None
+            feed_host = f"http://127.0.0.1:{ctrl}"
+    _DISCOVERY.update(at=now, port=port, feed_host=feed_host)
+    _apply_discovery_feed_host(feed_host)
+    return port
 
 
 def bridge_identified(url: str = None, timeout: float = 2.0):
@@ -2094,6 +2128,12 @@ __EXT_LINKS____INTERNAL_LINKS__  </div>
 """
 
 
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: With the anchor template cache on, every visible object also shows its anchor score, bound carrier,
+#         mapped room type, checked flag and target match, and the rows are sorted by the anchor score.
+# *****
 def _objectnav_page_html():
     """Live inspector for the target parsing and per-frontier LOST object matches."""
     return r'''<!doctype html>
@@ -2146,7 +2186,9 @@ function render(payload){
  const cs=d.candidates||[]; document.getElementById('summary').textContent=`${cs.length} viewpoints · best_id ${d.best_id??'—'} · w_sem ${d.weights?.w_sem??'—'}`;
  if(!cs.length){document.getElementById('frontiers').innerHTML='<div class="muted">No frontier candidates have been published yet.</div>';return;}
  document.getElementById('frontiers').innerHTML=cs.map(c=>{
-   const objs=(c.visible_objects||[]).slice().sort((a,b)=>(b.lost_similarity||0)-(a.lost_similarity||0));
+   // 2026-11-26 WangZX: anchor cache on -> rows carry anchor_score / carrier / room_type / checked; sort by it
+   const anc=(c.visible_objects||[]).some(o=>o&&o.anchor_score!==undefined);
+   const objs=(c.visible_objects||[]).slice().sort((a,b)=>anc?(b.anchor_score||0)-(a.anchor_score||0):(b.lost_similarity||0)-(a.lost_similarity||0));
    const body=objs.length?objs.map(o=>{const score=Math.max(0,Math.min(1,Number(o.lost_similarity)||0));
      const ev=o.evidence||{};
      const graphObject=objectCache[String(o.object_id)]||{};
@@ -2155,9 +2197,10 @@ function render(payload){
      return `<div class="obj"><div class="row"><b>${esc(o.label||'Object')}</b><span class="pill">LOST ${score.toFixed(3)}</span></div>
        <div class="bar"><i style="width:${(score*100).toFixed(1)}%"></i></div>
        <div class="muted">ID ${esc(o.object_id??'—')} · distance ${esc(o.distance_m??'—')} m · room ${esc(o.room_id??'—')}</div>
-       <div class="muted">LOST evidence: ${esc(evidence)}${ev.optional_count===0?' · label only':''}</div></div>`;
+       <div class="muted">LOST evidence: ${esc(evidence)}${ev.optional_count===0?' · label only':''}</div>${anc?`
+       <div class="muted">Anchor score <b>${esc(Number(o.anchor_score||0).toFixed(3))}</b> · carrier ${esc(o.carrier??'—')} · room type ${esc(o.room_type??'—')}${o.checked?' · checked':''}${o.target_match?' · <b>target match</b>':''}</div>`:''}</div>`;
    }).join(''):'<div class="obj muted">No visible objects, or waiting for the scene graph query.</div>';
-   return `<article class="frontier ${c.id===d.best_id?'best':''}"><div class="row"><b>Frontier ${esc(c.id)}${c.id===d.best_id?' · selected':''}</b><span class="pill">S ${Number(c.sem_gain||0).toFixed(3)}</span></div>
+   return `<article class="frontier ${c.id===d.best_id?'best':''}"><div class="row"><b>Frontier ${esc(c.id)}${c.id===d.best_id?' · selected':''}</b><span class="pill">S ${Number(c.sem_gain||0).toFixed(3)}${anc?' (anchor)':''}</span></div>
      <div class="muted">Utility ${esc(c.utility)} · geometric gain ${esc(c.geo_gain_bits)} bits · robot distance ${esc(c.distance_m)} m · reachable ${c.reachable?'yes':'no'}</div>${body}</article>`;
  }).join('');
 }
@@ -2293,8 +2336,15 @@ def _hm3d_root():
     return Path(root) if root and Path(root).is_dir() else None
 
 
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: Navigable = .basis.glb + .basis.navmesh. The fixed SCENES entries only need to be navigable;
+#         scenes added by the scan must also carry .semantic.glb (64 of the 100 HM3D v0.2 val scenes have
+#         no semantic annotation, so ObjectNav ground truth and the evaluation would have nothing to use).
+# *****
 def available_scenes():
-    found = set()
+    found, annotated = set(), set()
     root = _hm3d_root()
     if root is not None:
         for base in (root, root / "val", root / "train", root / "minival"):
@@ -2302,10 +2352,13 @@ def available_scenes():
                 continue
             for d in base.iterdir():
                 m = re.fullmatch(r"(\d{5})-([A-Za-z0-9]+)", d.name)
-                if m and (d / f"{m.group(2)}.basis.glb").is_file():
+                if m and (d / f"{m.group(2)}.basis.glb").is_file() \
+                        and (d / f"{m.group(2)}.basis.navmesh").is_file():
                     found.add(f"hm3d_{m.group(1)}")
+                    if (d / f"{m.group(2)}.semantic.glb").is_file():
+                        annotated.add(f"hm3d_{m.group(1)}")
     known = [s for s in SCENES if not s.startswith("hm3d_") or s in found or root is None]
-    return known + sorted(found - set(known))
+    return known + sorted(annotated - set(known))
 
 # EVERY variable run_sim.sh reads, grouped, each with THE SCRIPT'S OWN DEFAULT as its
 # placeholder. Read out of the script rather than remembered: a form that offers a stale
@@ -3940,7 +3993,17 @@ def build_app(bundle: Path):
             # launch.log's final stamp, sorted to the very end, and the `[-lines:]` below kept
             # nothing but them. The panel showed one source and the owner reported exactly that.
             _last_stamp[0] = 0.0
-            block = [(_line_stamp(ln), f"{tag} {ln}") for ln in tail[-lines:]]
+            # *****
+            # Date: 2026-11-26
+            # Editor: WangZX
+            # Remark: launch.log lines are tagged by the node that wrote them (bridge launch_line_tag:
+            #         `[perception_2.py-3] x` -> `[perception] x`), so the panel's per-module filters work in
+            #         replay as in live; the stamp is still read from the untouched line.
+            # *****
+            if name == "launch.log" and hasattr(m, "launch_line_tag"):
+                block = [(_line_stamp(ln), "[{}] {}".format(*m.launch_line_tag(ln))) for ln in tail[-lines:]]
+            else:
+                block = [(_line_stamp(ln), f"{tag} {ln}") for ln in tail[-lines:]]
             # A source with no stamp anywhere cannot be placed chronologically, and pinning it
             # at 0.0 would bury it just as surely as inheriting someone else's stamp floated it.
             # Its mtime is when its last line was written, so the block is laid out ending

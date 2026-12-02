@@ -1184,10 +1184,38 @@ for (const w of P.openings) {
 }
 
 // ---- agent path ----------------------------------------------------------------------
-if (P.agent && P.agent.path && P.agent.path.length) {
-  const pts = P.agent.path.map(q => new THREE.Vector3(q[0], q[1], q[2]));
-  G.path.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
-    new THREE.LineBasicMaterial({color: 0xf472b6})));
+// *****
+// Date: 2026-11-25
+// Editor: WangZX
+// Remark: The agent path as a white-cased ribbon whose colour runs with time (oldest violet -> magenta ->
+//         red -> orange -> newest yellow, the same ramp as the BEV; no green, so it never reads as a planned
+//         path). WebGL ignores line widths, so the path is two tubes: an unlit inner tube with per-vertex
+//         colours along its length and a wider white tube drawn back faces only, which shows as an outline
+//         around the inner one from every viewing angle. Poses closer than 5 cm are merged first.
+// *****
+function pathRampColor(t) {
+  return new THREE.Color().setHSL(((270 + 140 * t) % 360) / 360, 0.9, 0.55);
+}
+if (P.agent && P.agent.path && P.agent.path.length > 1) {
+  const pts = [];
+  for (const q of P.agent.path) {
+    const v = new THREE.Vector3(q[0], q[1], q[2] + 0.05);
+    if (!pts.length || pts[pts.length - 1].distanceTo(v) >= 0.05) pts.push(v);
+  }
+  if (pts.length > 1) {
+    const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+    const segs = Math.min(4000, pts.length * 3);
+    const inner = new THREE.TubeGeometry(curve, segs, 0.035, 6, false);
+    const uv = inner.attributes.uv, col = new Float32Array(uv.count * 3);
+    for (let i = 0; i < uv.count; i++) {
+      const c = pathRampColor(uv.getX(i));
+      col[3 * i] = c.r; col[3 * i + 1] = c.g; col[3 * i + 2] = c.b;
+    }
+    inner.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    G.path.add(new THREE.Mesh(inner, new THREE.MeshBasicMaterial({vertexColors: true})));
+    G.path.add(new THREE.Mesh(new THREE.TubeGeometry(curve, segs, 0.06, 6, false),
+      new THREE.MeshBasicMaterial({color: 0xffffff, side: THREE.BackSide})));
+  }
 }
 
 // ---- the run's own occupancy map, as a textured ground plane -------------------------

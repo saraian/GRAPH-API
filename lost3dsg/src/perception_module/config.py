@@ -19,6 +19,13 @@ _DEFAULTS = {
     # rather than by the absence of a flag. `PAL_ROBOT_CONNECTED` in the environment does the
     # same thing. `simulation` is untouched: perception reads it for the agent pose.
     "robot_dashboard": False,
+    # *****
+    # Date: 2026-11-25
+    # Editor: WangZX
+    # Remark: Text LLM of the HyLR anchor template cache (llm_utils.py). Every null falls back to `vlm`, so
+    #         today it is the same endpoint and model; set these to replace the LLM without touching the VLM.
+    # *****
+    "llm": {"base_url": None, "model": None, "api_key_env": None, "timeout": 60, "retries": 2},
     "vlm": {
         # GA-209. Crops per VLM request. 0 or 1 keeps the previous behaviour, one call per
         # crop at crop_concurrency. Measured 2026-09-01: five separate calls at concurrency
@@ -673,10 +680,29 @@ _DEFAULTS = {
         # *****
         "executor": "primitive",     # primitive (rtabmap grid planner) | navmesh (ground-truth navmesh follower)
         "max_duration_s": 1800.0,    # timeout fallback for task modes; unused by Building
-        # Target match is a LOST similarity in [0, 1]; this weight makes it comparable to the
-        # geometric gain (bits) while leaving normal Exploration geometric-only.
-        "objectnav": {"target": "", "semantic_weight": 5.0,
-                      "found_threshold": 0.80, "found_label_threshold": 0.75},
+        # *****
+        # Date: 2026-11-24
+        # Editor: WangZX
+        # Remark: semantic_weight removed; the semantic weight is exploration.info_gain.w_sem.
+        # *****
+        "objectnav": {"target": "", "found_threshold": 0.80, "found_label_threshold": 0.75,
+                      "max_pursuits": 3,   # 2026-11-25 WangZX: frontiers tried toward an unreachable target
+                      # 2026-11-26 WangZX: direct pursuit of a confirmed target before frontiers
+                      "direct_pursuit": True, "direct_min_progress_m": 0.5,
+                      # 2026-12-01 WangZX: end the task early when no reachable candidate is left (0 = off)
+                      "give_up_after_s": 60.0,
+                      # *****
+                      # Date: 2026-11-25
+                      # Editor: WangZX
+                      # Remark: HyLR anchor template cache; enabled false = the LOST + geometry behaviour.
+                      # *****
+                      "anchor": {"enabled": False, "cache_path": "", "online_cache_path": "",
+                                 "online_llm": True, "nn_threshold": 0.80, "scan_wait_s": 60.0,
+                                 "vlm_confirm": True, "aligner": "",
+                                 # 2026-11-25 WangZX: controller hold and the online Prompt-B budget
+                                 "hold_s": 60.0, "llm_timeout_s": 30.0, "llm_retries": 1,
+                                 # 2026-11-27 WangZX: template write-back on task success
+                                 "learn": True, "learn_n0_offline": 10.0, "learn_n0_online": 3.0}},
     },
     # *****
     # Date: 2026-11-19
@@ -721,6 +747,11 @@ _DEFAULTS = {
             "distance_decay_per_m": 0.25,
             "unreachable_factor": 0.5,
             "auto_goto": False,
+            # *****
+            # Date: 2026-11-24
+            # Editor: WangZX
+            # Remark: max_range_m is the sensing range of both gains and of the BEV cone (= rtabmap RangeMax).
+            # *****
             "sensor": {"max_range_m": 4.0, "n_beams": 180, "z_step_m": 0.1, "sigma_hit_m": 0.1,
                        "z_hit": 0.7, "z_short": 0.1, "z_max": 0.1, "z_rand": 0.1, "lambda_short": 0.2},
             "belief": {"cell_m": 0.2, "n_bins": 10, "known_confidence": 20.0, "stop_prob": 0.001,
@@ -774,7 +805,9 @@ _DEFAULTS = {
         "negative_obstacles": {
             "enabled": True,
             "cloud_topic": "/rtabmap/cloud_map",
-            "rate_hz": 1.0,
+            # 2026-12-01 WangZX: 1.0 -> 2.0; the BEV draws this map and 1 Hz lagged behind the robot
+            # while process() only costs 19-171 ms (~30 ms median), measured on run 20261201_145622
+            "rate_hz": 2.0,
             "drop_m": 0.15,
             "floor_band_m": 0.10,
             "min_points": 2,

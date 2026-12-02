@@ -137,3 +137,20 @@ def test_timing_25_candidates_on_400x400_grid():
     dt = time.perf_counter() - t0
     print(f"25 candidates on 400x400: {dt * 1000:.0f} ms (reported {out['compute_ms']} ms)")
     assert dt < 3.0
+
+
+# *****
+# Date: 2026-11-24
+# Editor: WangZX
+# Remark: The visibility model must place the camera at its absolute map-frame height (z_m). On a floor at
+#         z=-2.6 (hm3d_00337) a camera at z=1.5 sees nothing within 1.8 m; at z=-1.1 it sees the chair.
+# *****
+def test_visibility_uses_absolute_camera_height():
+    from info_gain import objects_in_camera_view
+    chair = {"object_id": "c", "label": "chair",
+             "bbox": {"x_min": 1.0, "x_max": 1.5, "y_min": -0.25, "y_max": 0.25, "z_min": -2.6, "z_max": -1.7}}
+    cam = {"hfov_deg": 90.0, "vfov_deg": 73.7, "pitch_deg": -30.0, "height_m": 1.5, "max_range_m": 1.8}
+    assert objects_in_camera_view((0.0, 0.0), [chair], cam) == []             # old: camera 4 m above
+    seen = objects_in_camera_view((0.0, 0.0), [chair], dict(cam, z_m=-1.1))
+    assert [r["object_id"] for r in seen] == ["c"]
+    assert objects_in_camera_view((0.0, 0.0), [chair], dict(cam, z_m=None)) == []   # None = old behaviour

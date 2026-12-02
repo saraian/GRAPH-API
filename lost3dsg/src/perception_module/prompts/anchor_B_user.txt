@@ -1,0 +1,26 @@
+# 2026-11-25 WangZX. Prompt B user message (version B-1.0). {{...}} are filled by code.
+# Lines starting with '#' are kept for a future FOUND ontology aligner and are NOT sent.
+TARGET CATEGORY
+  label: {{label}}   known aliases: {{aliases}}
+#  aligned class: {{class}}   ancestors: {{ancestors}}
+
+FOUND PRIORS (measured data)
+  size_class: {{size_class}}   size range (m, sorted axes): {{size_env_m}}
+  suggested anchor_mode: {{anchor_mode_hint}}
+#  room compatibility prior: {{found_room_prior}}
+  feasible_carriers: {{feasible_carriers_json}}
+  confusable candidates (nearest detector labels by meaning): {{confusable_candidates}}
+
+VOCABULARIES
+  room types: {{room_types}}
+  relations: on, in, under, next_to, attached_to
+  movability: static, semi, mobile
+
+SCENE SNAPSHOT (after the initial look-around; may be empty)
+{{scene_json}}
+
+CONSTRAINTS
+{{constraints_json}}
+
+Return JSON in exactly this shape:
+{{reply_schema}}

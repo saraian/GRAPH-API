@@ -1,0 +1,1271 @@
+{
+ "version": "1.0",
+ "prompt_version": "A-1.0",
+ "generated": "2026-11-25T10:55:33",
+ "templates": {
+  "chair": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "chair",
+    "norm_key": "chair",
+    "aliases": [
+     "armchair",
+     "office chair",
+     "dining chair",
+     "seat"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.158,
+      0.35,
+      0.455
+     ],
+     "sorted_hi": [
+      1.016,
+      1.549,
+      2.736
+     ]
+    },
+    "size_support_n": 1654,
+    "size_class": "large",
+    "materials_seen": []
+   },
+   "anchor_mode": "region",
+   "region_prior": {
+    "living_room": 0.234,
+    "dining_room": 0.312,
+    "kitchen": 0.102,
+    "bedroom": 0.1,
+    "office": 0.158,
+    "entryway": 0.004,
+    "garage": 0.008,
+    "balcony": 0.03,
+    "other_region": 0.052
+   },
+   "anchors": {},
+   "confirmation": {
+    "attributes": [
+     "single-person seat with a backrest",
+     "supported by legs, a pedestal, or a wheeled base",
+     "may have armrests or upholstery",
+     "raised seat typically sized for one person",
+     "may have armrests"
+    ],
+    "confusables": [
+     {
+      "class": "stool",
+      "source": "candidate",
+      "cue": "Usually lacks a backrest."
+     },
+     {
+      "class": "sofa",
+      "source": "candidate",
+      "cue": "Wide seat accommodates multiple people."
+     },
+     {
+      "class": "desk",
+      "source": "candidate",
+      "cue": "Broad work surface without a seat and backrest."
+     },
+     {
+      "class": "desk chair",
+      "source": "candidate",
+      "cue": "Chair subtype, typically with a wheeled swivel base and adjustable seat."
+     },
+     {
+      "class": "couch",
+      "source": "candidate",
+      "cue": "Usually has an elongated upholstered seat for multiple people."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "semi",
+    "tau_days": 30
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 5,
+    "agreement": 0.995,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  },
+  "bed": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "bed",
+    "norm_key": "bed",
+    "aliases": [
+     "double bed",
+     "single bed",
+     "twin bed",
+     "platform bed",
+     "queen bed",
+     "king bed"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.103,
+      0.513,
+      0.611
+     ],
+     "sorted_hi": [
+      1.536,
+      2.14,
+      2.34
+     ]
+    },
+    "size_support_n": 210,
+    "size_class": "large",
+    "materials_seen": []
+   },
+   "anchor_mode": "region",
+   "region_prior": {
+    "living_room": 0.022,
+    "bedroom": 0.916,
+    "office": 0.012,
+    "other_region": 0.05
+   },
+   "anchors": {},
+   "confirmation": {
+    "attributes": [
+     "often covered with sheets, blankets, and pillows",
+     "large horizontal sleeping surface with a mattress",
+     "large horizontal sleeping surface, usually rectangular",
+     "usually supported by a frame, sometimes with a headboard",
+     "typically a mattress supported by a frame or base"
+    ],
+    "confusables": [
+     {
+      "class": "nightstand",
+      "source": "candidate",
+      "cue": "Small bedside table with a hard top, often containing drawers."
+     },
+     {
+      "class": "couch",
+      "source": "candidate",
+      "cue": "Usually has an upright backrest and armrests around a narrower seating surface."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "semi",
+    "tau_days": 30
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 5,
+    "agreement": 0.999,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  },
+  "plant": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "plant",
+    "norm_key": "plant",
+    "aliases": [
+     "potted plant",
+     "houseplant",
+     "plant pot",
+     "indoor plant",
+     "pot plant"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.025,
+      0.152,
+      0.61
+     ],
+     "sorted_hi": [
+      0.025,
+      0.152,
+      0.61
+     ]
+    },
+    "size_support_n": 1,
+    "size_class": "medium",
+    "materials_seen": []
+   },
+   "anchor_mode": "surface",
+   "region_prior": {
+    "living_room": 0.304,
+    "dining_room": 0.084,
+    "kitchen": 0.116,
+    "bedroom": 0.104,
+    "bathroom": 0.04,
+    "office": 0.068,
+    "entryway": 0.04,
+    "balcony": 0.144,
+    "other_region": 0.1
+   },
+   "anchors": {
+    "living_room": {
+     "items": [
+      {
+       "id": "lr.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.24,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "lr.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.21,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "lr.on.side_table",
+       "rel": "on",
+       "carrier": "side_table",
+       "p": 0.15,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 0.25
+      },
+      {
+       "id": "lr.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.12,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      },
+      {
+       "id": "lr.on.coffee_table",
+       "rel": "on",
+       "carrier": "coffee_table",
+       "p": 0.08,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.038
+      },
+      {
+       "id": "lr.on.console_table",
+       "rel": "on",
+       "carrier": "console_table",
+       "p": 0.052,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.209
+      }
+     ],
+     "other": 0.148
+    },
+    "dining_room": {
+     "items": [
+      {
+       "id": "dr.on.dining_table",
+       "rel": "on",
+       "carrier": "dining_table",
+       "p": 0.286,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.833
+      },
+      {
+       "id": "dr.on.sideboard",
+       "rel": "on",
+       "carrier": "sideboard",
+       "p": 0.216,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.512
+      },
+      {
+       "id": "dr.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.184,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "dr.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.156,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.158
+    },
+    "kitchen": {
+     "items": [
+      {
+       "id": "kt.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.372,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "kt.on.counter",
+       "rel": "on",
+       "carrier": "counter",
+       "p": 0.246,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "kt.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.112,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      },
+      {
+       "id": "kt.on.kitchen_island",
+       "rel": "on",
+       "carrier": "kitchen_island",
+       "p": 0.1,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.158
+      }
+     ],
+     "other": 0.17
+    },
+    "bedroom": {
+     "items": [
+      {
+       "id": "br.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.284,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "br.on.dresser",
+       "rel": "on",
+       "carrier": "dresser",
+       "p": 0.204,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.599
+      },
+      {
+       "id": "br.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.162,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "br.on.nightstand",
+       "rel": "on",
+       "carrier": "nightstand",
+       "p": 0.108,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 0.406
+      },
+      {
+       "id": "br.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.096,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      }
+     ],
+     "other": 0.146
+    },
+    "office": {
+     "items": [
+      {
+       "id": "of.on.desk",
+       "rel": "on",
+       "carrier": "desk",
+       "p": 0.314,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.365
+      },
+      {
+       "id": "of.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.238,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "of.on.bookshelf",
+       "rel": "on",
+       "carrier": "bookshelf",
+       "p": 0.154,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 11.664
+      },
+      {
+       "id": "of.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.14,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.154
+    },
+    "balcony": {
+     "items": [
+      {
+       "id": "bc.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.45,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "bc.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.18,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      },
+      {
+       "id": "bc.on.table",
+       "rel": "on",
+       "carrier": "table",
+       "p": 0.12,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.018
+      },
+      {
+       "id": "bc.on.rack",
+       "rel": "on",
+       "carrier": "rack",
+       "p": 0.08,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.086
+      }
+     ],
+     "other": 0.17
+    }
+   },
+   "confirmation": {
+    "attributes": [
+     "often rooted in soil inside a pot",
+     "leaves or stems extending from a central base",
+     "may have branching stems, fronds, or succulent leaves",
+     "leaves or stems growing from a pot or planter",
+     "often has visible soil around stem bases"
+    ],
+    "confusables": [
+     {
+      "class": "vase",
+      "source": "llm",
+      "cue": "Vase is a vessel without rooted foliage, sometimes holding cut stems."
+     },
+     {
+      "class": "flower bouquet",
+      "source": "llm",
+      "cue": "Bouquet has grouped cut stems rather than a rooted base."
+     },
+     {
+      "class": "empty flowerpot",
+      "source": "llm",
+      "cue": "Empty flowerpot has no foliage or stems emerging from it."
+     },
+     {
+      "class": "flowerpot",
+      "source": "llm",
+      "cue": "An empty flowerpot lacks growing leaves and stems."
+     },
+     {
+      "class": "artificial plant",
+      "source": "llm",
+      "cue": "May show plastic seams, fabric leaves, or exposed wire stems."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "semi",
+    "tau_days": 30
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 5,
+    "agreement": 0.986,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [
+     {
+      "anchor": "dr.on.shelf",
+      "reason": "present in fewer than 5/2 samples"
+     },
+     {
+      "anchor": "kt.on.table",
+      "reason": "present in fewer than 5/2 samples"
+     },
+     {
+      "anchor": "bc.on.bench",
+      "reason": "present in fewer than 5/2 samples"
+     }
+    ],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  },
+  "toilet": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "toilet",
+    "norm_key": "toilet",
+    "aliases": [
+     "toilet bowl",
+     "commode",
+     "water closet",
+     "lavatory"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.35,
+      0.495,
+      0.734
+     ],
+     "sorted_hi": [
+      0.503,
+      0.771,
+      1.11
+     ]
+    },
+    "size_support_n": 36,
+    "size_class": "medium",
+    "materials_seen": []
+   },
+   "anchor_mode": "surface",
+   "region_prior": {
+    "bathroom": 0.95,
+    "other_region": 0.05
+   },
+   "anchors": {
+    "bathroom": {
+     "items": [
+      {
+       "id": "ba.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.8375,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "ba.attached_to.wall",
+       "rel": "attached_to",
+       "carrier": "wall",
+       "p": 0.0625,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.1
+    }
+   },
+   "confirmation": {
+    "attributes": [
+     "usually has a hinged seat and lid",
+     "ceramic bowl with an oval or round opening",
+     "often has a water tank behind the bowl",
+     "often has a rear water tank or wall-mounted flush control",
+     "deep bowl with an oval or round seat"
+    ],
+    "confusables": [
+     {
+      "class": "stool",
+      "source": "candidate",
+      "cue": "A stool has a solid sitting surface without a plumbing bowl."
+     },
+     {
+      "class": "bath",
+      "source": "candidate",
+      "cue": "A bath has a long basin sized for reclining."
+     },
+     {
+      "class": "seat",
+      "source": "candidate",
+      "cue": "A standalone seat lacks the ceramic bowl and plumbing base."
+     },
+     {
+      "class": "bathroom counter",
+      "source": "candidate",
+      "cue": "A bathroom counter has a broad worktop, often surrounding a sink."
+     },
+     {
+      "class": "wastebasket",
+      "source": "candidate",
+      "cue": "A wastebasket has a deep container opening without a toilet seat or flush hardware."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "static",
+    "tau_days": 365
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 4,
+    "agreement": 0.935,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  },
+  "tvmonitor": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "tv monitor",
+    "norm_key": "tvmonitor",
+    "aliases": [
+     "television",
+     "tv",
+     "monitor",
+     "computer monitor"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.019,
+      0.415,
+      0.6
+     ],
+     "sorted_hi": [
+      0.395,
+      1.218,
+      2.111
+     ]
+    },
+    "size_support_n": 46,
+    "size_class": "large",
+    "materials_seen": []
+   },
+   "anchor_mode": "region",
+   "region_prior": {
+    "living_room": 0.48,
+    "dining_room": 0.016,
+    "kitchen": 0.022,
+    "bedroom": 0.176,
+    "office": 0.25,
+    "garage": 0.004,
+    "other_region": 0.052
+   },
+   "anchors": {},
+   "confirmation": {
+    "attributes": [
+     "flat screen supported by a stand or mounted on a wall",
+     "screen may show images or appear dark when powered off",
+     "large rectangular electronic display",
+     "flat glass screen surrounded by a bezel",
+     "often supported by a stand or mounted on a wall"
+    ],
+    "confusables": [
+     {
+      "class": "tv stand",
+      "source": "candidate",
+      "cue": "Furniture supporting a screen, usually with legs or shelves rather than a display."
+     },
+     {
+      "class": "tv cabinet",
+      "source": "candidate",
+      "cue": "Storage furniture with doors or compartments, not the display panel itself."
+     },
+     {
+      "class": "mirror",
+      "source": "llm",
+      "cue": "Reflects the surrounding room rather than displaying electronic imagery."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "semi",
+    "tau_days": 30
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 5,
+    "agreement": 0.998,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  },
+  "sofa": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "sofa",
+    "norm_key": "sofa",
+    "aliases": [
+     "couch",
+     "settee",
+     "loveseat",
+     "chesterfield"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.33,
+      0.48,
+      0.917
+     ],
+     "sorted_hi": [
+      1.041,
+      1.61,
+      2.583
+     ]
+    },
+    "size_support_n": 973,
+    "size_class": "large",
+    "materials_seen": []
+   },
+   "anchor_mode": "region",
+   "region_prior": {
+    "living_room": 0.822,
+    "dining_room": 0.004,
+    "bedroom": 0.048,
+    "office": 0.04,
+    "garage": 0.002,
+    "other_region": 0.084
+   },
+   "anchors": {},
+   "confirmation": {
+    "attributes": [
+     "wide upholstered seat typically accommodating two or more people",
+     "wide upholstered seat accommodating multiple people",
+     "backrest spanning the seating area",
+     "padded backrest with seat cushions",
+     "usually has armrests at both ends"
+    ],
+    "confusables": [
+     {
+      "class": "armchair",
+      "source": "candidate",
+      "cue": "Single-person seat, substantially narrower than a typical sofa."
+     },
+     {
+      "class": "chair",
+      "source": "candidate",
+      "cue": "Usually seats one person and often has exposed legs and an unpadded frame."
+     },
+     {
+      "class": "desk chair",
+      "source": "candidate",
+      "cue": "Usually has a swivel base, casters, and a single-person seat."
+     },
+     {
+      "class": "sectional",
+      "source": "candidate",
+      "cue": "Multiple joined seating sections, often forming an L or U shape."
+     },
+     {
+      "class": "dining chair",
+      "source": "candidate",
+      "cue": "Single-person upright seat without a sofa's broad cushioned body."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "semi",
+    "tau_days": 30
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 5,
+    "agreement": 0.997,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  },
+  "vase": {
+   "schema_version": "1.0",
+   "key": {
+    "class_iri": null,
+    "label": "vase",
+    "norm_key": "vase",
+    "aliases": [
+     "flower vase",
+     "bud vase",
+     "decorative vase",
+     "flower vessel",
+     "urn"
+    ],
+    "ancestors": [],
+    "align_score": null
+   },
+   "physical": {
+    "size_env_m": {
+     "sorted_lo": [
+      0.089,
+      0.089,
+      0.116
+     ],
+     "sorted_hi": [
+      0.257,
+      0.32,
+      0.991
+     ]
+    },
+    "size_support_n": 51,
+    "size_class": "medium",
+    "materials_seen": []
+   },
+   "anchor_mode": "surface",
+   "region_prior": {
+    "living_room": 0.338,
+    "dining_room": 0.224,
+    "kitchen": 0.094,
+    "bedroom": 0.092,
+    "bathroom": 0.012,
+    "office": 0.018,
+    "hallway": 0.062,
+    "entryway": 0.088,
+    "other_region": 0.072
+   },
+   "anchors": {
+    "living_room": {
+     "items": [
+      {
+       "id": "lr.on.coffee_table",
+       "rel": "on",
+       "carrier": "coffee_table",
+       "p": 0.23,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.038
+      },
+      {
+       "id": "lr.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.168,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      },
+      {
+       "id": "lr.on.side_table",
+       "rel": "on",
+       "carrier": "side_table",
+       "p": 0.164,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 0.25
+      },
+      {
+       "id": "lr.on.mantel",
+       "rel": "on",
+       "carrier": "mantel",
+       "p": 0.134,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "lr.on.console_table",
+       "rel": "on",
+       "carrier": "console_table",
+       "p": 0.1,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.209
+      },
+      {
+       "id": "lr.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.06,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.144
+    },
+    "dining_room": {
+     "items": [
+      {
+       "id": "dr.on.dining_table",
+       "rel": "on",
+       "carrier": "dining_table",
+       "p": 0.512,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.833
+      },
+      {
+       "id": "dr.on.sideboard",
+       "rel": "on",
+       "carrier": "sideboard",
+       "p": 0.2,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.512
+      },
+      {
+       "id": "dr.in.cabinet",
+       "rel": "in",
+       "carrier": "cabinet",
+       "p": 0.092,
+       "observable": false,
+       "feasible": true,
+       "carrier_top_area_m2": 1.765
+      },
+      {
+       "id": "dr.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.03,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.166
+    },
+    "kitchen": {
+     "items": [
+      {
+       "id": "kt.on.counter",
+       "rel": "on",
+       "carrier": "counter",
+       "p": 0.316,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "kt.on.kitchen_island",
+       "rel": "on",
+       "carrier": "kitchen_island",
+       "p": 0.236,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.158
+      },
+      {
+       "id": "kt.in.cabinet",
+       "rel": "in",
+       "carrier": "cabinet",
+       "p": 0.182,
+       "observable": false,
+       "feasible": true,
+       "carrier_top_area_m2": 1.765
+      },
+      {
+       "id": "kt.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.082,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.184
+    },
+    "bedroom": {
+     "items": [
+      {
+       "id": "br.on.dresser",
+       "rel": "on",
+       "carrier": "dresser",
+       "p": 0.374,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.599
+      },
+      {
+       "id": "br.on.nightstand",
+       "rel": "on",
+       "carrier": "nightstand",
+       "p": 0.228,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 0.406
+      },
+      {
+       "id": "br.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.134,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      },
+      {
+       "id": "br.on.windowsill",
+       "rel": "on",
+       "carrier": "windowsill",
+       "p": 0.082,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.182
+    },
+    "hallway": {
+     "items": [
+      {
+       "id": "hw.on.console_table",
+       "rel": "on",
+       "carrier": "console_table",
+       "p": 0.452,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.209
+      },
+      {
+       "id": "hw.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.186,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      },
+      {
+       "id": "hw.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.148,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      }
+     ],
+     "other": 0.214
+    },
+    "entryway": {
+     "items": [
+      {
+       "id": "en.on.console_table",
+       "rel": "on",
+       "carrier": "console_table",
+       "p": 0.532,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 1.209
+      },
+      {
+       "id": "en.on.floor",
+       "rel": "on",
+       "carrier": "floor",
+       "p": 0.138,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": null
+      },
+      {
+       "id": "en.on.side_table",
+       "rel": "on",
+       "carrier": "side_table",
+       "p": 0.098,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 0.25
+      },
+      {
+       "id": "en.on.shelf",
+       "rel": "on",
+       "carrier": "shelf",
+       "p": 0.078,
+       "observable": true,
+       "feasible": true,
+       "carrier_top_area_m2": 3.566
+      }
+     ],
+     "other": 0.154
+    }
+   },
+   "confirmation": {
+    "attributes": [
+     "often has a narrowed neck or decorative body",
+     "may contain cut flowers or stems",
+     "hollow vessel with an open top",
+     "may contain cut flowers or decorative stems",
+     "typically lacks a lid, spout, or carrying handle"
+    ],
+    "confusables": [
+     {
+      "class": "jar",
+      "source": "llm",
+      "cue": "Often has a threaded rim or fitted lid."
+     },
+     {
+      "class": "bottle",
+      "source": "llm",
+      "cue": "Usually has a small closure-ready mouth and pronounced narrow neck."
+     },
+     {
+      "class": "pitcher",
+      "source": "llm",
+      "cue": "Has a pouring spout and usually a side handle."
+     },
+     {
+      "class": "plant pot",
+      "source": "llm",
+      "cue": "Usually contains soil and a rooted plant rather than cut stems."
+     },
+     {
+      "class": "flowerpot",
+      "source": "llm",
+      "cue": "Usually contains soil and may have drainage holes or a saucer."
+     }
+    ]
+   },
+   "dynamics": {
+    "movability": "mobile",
+    "tau_days": 1
+   },
+   "provenance": {
+    "generator": "gpt-6-astra",
+    "prompt_version": "A-1.0",
+    "n_samples": 5,
+    "agreement": 0.982,
+    "region_prior_mix": {
+     "llm": 1.0,
+     "found_room": 0.0,
+     "data": 0.0
+    },
+    "pruned": [],
+    "merged": [
+     {
+      "anchor": "dr.on.shelf",
+      "reason": "present in fewer than 5/2 samples"
+     },
+     {
+      "anchor": "kt.on.table",
+      "reason": "present in fewer than 5/2 samples"
+     },
+     {
+      "anchor": "br.on.desk",
+      "reason": "present in fewer than 5/2 samples"
+     },
+     {
+      "anchor": "hw.on.side_table",
+      "reason": "present in fewer than 5/2 samples"
+     },
+     {
+      "anchor": "hw.on.sideboard",
+      "reason": "present in fewer than 5/2 samples"
+     }
+    ],
+    "found": "envelopes.json only (no ontology aligner, no room prior)",
+    "created": "2026-11-25",
+    "origin": "offline"
+   }
+  }
+ }
+}

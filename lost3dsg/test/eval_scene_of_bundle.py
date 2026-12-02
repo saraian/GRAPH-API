@@ -40,6 +40,21 @@ SCENES = {
 }
 
 
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: Shared lookup of hm3d_NNNNN -> NNNNN-<hash>/<hash>.basis.glb directly under HM3D_ROOT or under its
+#         val/ train/ minival/ folders (run_sim.sh uses the same order). None when nothing matches.
+# *****
+def _split_lookup(root: pathlib.Path, name: str):
+    for base in (root, root / "val", root / "train", root / "minival"):
+        for d in sorted(base.glob(f"{name[5:]}-*")):
+            glb = d / f"{d.name.split('-', 1)[1]}.basis.glb"
+            if glb.is_file():
+                return glb
+    return None
+
+
 def resolve(bundle: pathlib.Path, env=None):
     env = os.environ if env is None else env
     meta = bundle / "run_metadata.json"
@@ -74,7 +89,19 @@ def resolve(bundle: pathlib.Path, env=None):
     if name in SCENES:
         var, rel_scene, rel_cfg = SCENES[name]
         root = env.get(var, "")
+        # *****
+        # Date: 2026-11-25
+        # Editor: WangZX
+        # Remark: The table's flat path (hm3d_example layout) is used when it exists; otherwise the same
+        #         number is searched in the split folders (val/ train/ minival/) of the official layout,
+        #         and only when that finds nothing either is the flat path returned as before.
+        # *****
         if root:
+            flat = pathlib.Path(root) / rel_scene
+            if var == "HM3D_ROOT" and not flat.is_file():
+                hit = _split_lookup(pathlib.Path(root), name)
+                if hit:
+                    return str(hit), f"{root}/{rel_cfg}", f"the name {name!r} found under HM3D_ROOT"
             return f"{root}/{rel_scene}", f"{root}/{rel_cfg}", f"the name {name!r} resolved through {var}"
         return "MISSING", "MISSING", f"the name {name!r}, but {var} is not set"
     # *****
@@ -85,12 +112,10 @@ def resolve(bundle: pathlib.Path, env=None):
     # *****
     if name.startswith("hm3d_") and name[5:].isdigit() and env.get("HM3D_ROOT"):
         root = pathlib.Path(env["HM3D_ROOT"])
-        for base in (root, root / "val", root / "train", root / "minival"):
-            for d in sorted(base.glob(f"{name[5:]}-*")):
-                glb = d / f"{d.name.split('-', 1)[1]}.basis.glb"
-                if glb.is_file():
-                    return (str(glb), f"{root}/{_HM3D_CFG}",
-                            f"the name {name!r} found under HM3D_ROOT")
+        glb = _split_lookup(root, name)
+        if glb:
+            return (str(glb), f"{root}/{_HM3D_CFG}",
+                    f"the name {name!r} found under HM3D_ROOT")
     if name:
         return "MISSING", "MISSING", f"the name {name!r}, which is not in the launcher's table"
     return "MISSING", "MISSING", "no scene recorded"

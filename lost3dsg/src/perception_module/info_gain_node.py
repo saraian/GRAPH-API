@@ -22,14 +22,26 @@ stays idle in Building mode.
 
 import json
 import math
+import os
 import sys
 import threading
 import time
 import traceback
 
 from frontier_extractor import GridInfo
-from info_gain import (DEFAULT_GAIN_PARAMS, SemanticGain, evaluate_candidates,
-                       objects_in_camera_view)
+# *****
+# Date: 2026-11-24
+# Editor: WangZX
+# Remark: objects_in_camera_view is no longer used here (the found check matches scene-graph objects).
+# *****
+from info_gain import DEFAULT_GAIN_PARAMS, SemanticGain, evaluate_candidates
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: HyLR anchor template cache (task.objectnav.anchor.enabled): anchor score, close-range "checked"
+#         carriers and the found check with template aliases need these again.
+# *****
+from info_gain import AnchorGain, objects_in_camera_view
 
 FRONTIERS_TOPIC = "/exploration/frontiers"
 CANDIDATES_TOPIC = "/exploration/candidates"
@@ -50,6 +62,54 @@ def gain_params(icfg):
     for section in (icfg, icfg.get("sensor") or {}, icfg.get("belief") or {}):
         flat.update({k: v for k, v in section.items() if not isinstance(v, dict)})
     return {k: flat.get(k, v) for k, v in DEFAULT_GAIN_PARAMS.items()}
+
+
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: A plain category name ("bed", "fire extinguisher", "tv_monitor") states no attribute, so the VLM
+#         attribute extraction is skipped for it: that call shares the remote VLM with perception and took 5-97 s
+#         in the runs of 2026-11-26, and the anchor cache lookup (and the controller's anchor hold) waited for it.
+#         Plain = at most 3 words of letters, no colour / material / size / shape / relation / number word.
+#         Anything else still goes through the VLM, which returns the clean label and the stated attributes.
+# *****
+_ATTRIBUTE_WORDS = frozenset("""
+red green blue yellow white black brown grey gray orange pink purple beige cream silver golden gold dark light
+colored coloured striped wooden wood metal metallic glass plastic leather fabric ceramic stone marble steel
+cotton wicker rattan velvet small large big tall short long little huge tiny round square rectangular oval
+near on in under next beside with by of at left right behind above below front back between inside outside
+the a an this that my one two three first second third old new open closed empty full""".split())
+
+
+def is_plain_target(text):
+    words = str(text or "").strip().lower().replace("_", " ").replace("-", " ").split()
+    return (0 < len(words) <= 3 and all(w.isalpha() for w in words)
+            and not any(w in _ATTRIBUTE_WORDS for w in words))
+
+
+# *****
+# Date: 2026-11-27
+# Editor: WangZX
+# Remark: Evidence of one successful episode for the template write-back: room type of the reached object
+#         (its box centre in a room.json polygon, via AnchorGain.room_at / rooms; the object's room_id when no
+#         polygon is known), the carrier it rests on (anchor_template.support_carrier) and its measured size.
+# *****
+def success_evidence(found, objects, anchor_gain=None):
+    import anchor_template as at
+    b = found.get("bbox") or {}
+    room_id = found.get("room_id")
+    try:
+        cx = (float(b["x_min"]) + float(b["x_max"])) / 2.0
+        cy = (float(b["y_min"]) + float(b["y_max"])) / 2.0
+        if anchor_gain is not None and anchor_gain.polygons:
+            room_id = anchor_gain.room_at(cx, cy)
+    except (KeyError, TypeError, ValueError):
+        pass
+    room_type = (anchor_gain.rooms.get(room_id) if anchor_gain is not None and room_id is not None else None)
+    carrier, supporter, supporter_label = at.support_carrier(found, objects)
+    return {"object_id": found.get("object_id"), "room_id": room_id, "room_type": room_type, "rel": "on",
+            "carrier": carrier, "supporter": supporter, "supporter_label": supporter_label,
+            "size_class": at.observed_size_class(b)}
 
 
 def _yaw(q):
@@ -76,12 +136,25 @@ def _node_class():
             self.enabled = bool(icfg.get("enabled", True))
             self.min_period = float(icfg.get("min_period_s", 2.0))
             self.params = gain_params(icfg)
+            # *****
+            # Date: 2026-11-24
+            # Editor: WangZX
+            # Remark: One sensing range for the geometric ray casting, the semantic object visibility and the BEV
+            #         cone: exploration.info_gain.sensor.max_range_m (4 m = rtabmap Grid/RangeMax; detections are
+            #         mostly 2.4-3.3 m away, 90% within 4-7 m). perception.fov_max_depth_m (1.8 m) is NOT used
+            #         here: it is only the conservative "seen but gone" removal range.
+            # *****
             objectnav_cfg = ((self.task.get("objectnav") or {})
                              if self.task_mode == "ObjectNav" else {})
             self.objectnav_target = str(objectnav_cfg.get("target") or "").strip()
-            if self.task_mode == "ObjectNav" and self.objectnav_target:
-                self.params["w_sem"] = float(objectnav_cfg.get("semantic_weight", 5.0))
-            elif self.task_mode == "ObjectNav":
+            # *****
+            # Date: 2026-11-24
+            # Editor: WangZX
+            # Remark: w_sem comes from exploration.info_gain.w_sem in graphapi.yaml; the hidden
+            #         task.objectnav.semantic_weight override (code default 5.0) is removed. Without a target
+            #         (Exploration, or ObjectNav with no target) there is nothing to match, so w_sem is 0.
+            # *****
+            if not (self.task_mode == "ObjectNav" and self.objectnav_target):
                 self.params["w_sem"] = 0.0
             self.world = (cfg.get("tf") or {}).get("world_frame", "map")
             self.map_topic = (cfg.get("bev") or {}).get("map_topic", "/rtabmap/map")
@@ -116,15 +189,79 @@ def _node_class():
                     "pitch_deg": float(habitat.get("camera_pitch_deg", 0.0)),
                     "height_m": float(habitat.get("camera_height_m",
                                                   perception.get("floor_fallback_camera_height_m", 1.5))),
-                    "max_range_m": float(perception.get("fov_max_depth_m", 1.8)),
+                    # *****
+                    # Date: 2026-11-24
+                    # Editor: WangZX
+                    # Remark: Same sensing range as the geometric gain: exploration.info_gain.sensor.max_range_m.
+                    # *****
+                    "max_range_m": float(self.params["max_range_m"]),
                 },
             }
+            # *****
+            # Date: 2026-11-24
+            # Editor: WangZX
+            # Remark: The virtual camera of the visibility model needs its absolute map-frame height (the map
+            #         floor is not at z=0). Read it from TF: map -> frames.agent_pose (the camera body), else
+            #         map -> base_link plus the camera height above the base.
+            # *****
+            from tf2_ros import Buffer, TransformListener
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self)
+            self.camera_frame = str((cfg.get("frames") or {}).get("agent_pose") or "habitat_camera")
+            self.base_frame = str((cfg.get("bev") or {}).get("base_frame") or "base_link")
             self.object_query = self.create_client(QueryObjects, "/graph/query_objects")
             self.object_query_period = 2.0
             self.last_object_query = 0.0
             self.object_query_pending = False
+            # *****
+            # Date: 2026-11-26
+            # Editor: WangZX
+            # Remark: A scene-graph object query whose answer never arrives used to leave object_query_pending
+            #         set for the whole run, so no further query was sent and the node saw NO object: run
+            #         20261126_144412 (target pillow) had S = 0 in all 80 rankings and never found any of the 11
+            #         pillows in the graph. A query unanswered after object_query_timeout_s is now dropped and
+            #         re-sent, with a warning; the first answer and every change of the object count are logged.
+            # *****
+            self.object_query_timeout = 10.0
+            self.object_query_future = None
+            self.object_query_count = None
             self.object_generation = 0
             self.target_parse_thread = None
+            # *****
+            # Date: 2026-11-25
+            # Editor: WangZX
+            # Remark: HyLR anchor template cache. One switch, task.objectnav.anchor.enabled: false keeps every
+            #         behaviour above unchanged (no cache, no LLM, no hypotheses, LOST semantic gain); true runs
+            #         the template lookup (mode T / mode L / fallback) after the target is parsed, scores
+            #         frontiers with the anchor score and adds template aliases and a VLM check against
+            #         confusable classes to the found test. Until the initialisation finishes, LOST is used.
+            # *****
+            self.anchor_cfg = dict(objectnav_cfg.get("anchor") or {})
+            self.anchor_enabled = bool(self.task_mode == "ObjectNav" and self.objectnav_target
+                                       and self.anchor_cfg.get("enabled", False))
+            self.anchor = None
+            self.anchor_gain = None
+            # 2026-11-25 WangZX: where the initialisation is (lookup / scan / llm / ready / failed) and since when
+            self.anchor_stage = {"stage": "lookup", "since": time.time()}
+            self.room_labels = {}
+            self.room_polygons = {}
+            self.confirm = {}
+            self.removal_range = float(perception.get("fov_max_depth_m", 1.8))
+            self.scan_done = threading.Event()
+            if self.anchor_enabled:
+                self.create_subscription(String, "/habitat/scan_complete",
+                                         lambda _msg: self.scan_done.set(), 10)
+                # *****
+                # Date: 2026-11-27
+                # Editor: WangZX
+                # Remark: Experience write-back (anchor.learn): the first time the controller reports phase
+                #         target_found (target reached, task_done accepted) the template of the target is updated
+                #         with the room type, carrier and size of the object it reached. Once per run.
+                # *****
+                self.last_found = None
+                self.learned = False
+                self.create_subscription(String, "/exploration/status", self.on_exploration_status, 10)
+                self.get_logger().info(f"HyLR anchor template cache enabled: {self.anchor_cfg}")
             if self.task_mode == "ObjectNav":
                 if self.objectnav_target:
                     fallback_target = {"label": self.objectnav_target,
@@ -178,6 +315,20 @@ def _node_class():
                     f"Word2Vec={bool(getattr(world2vec, 'w2v_model', None))})")
             except Exception as exc:
                 self.get_logger().error(f"ObjectNav LOST similarity unavailable: {type(exc).__name__}: {exc}")
+                self.init_anchor()            # 2026-11-25 WangZX: the template cache does not need LOST
+                return
+
+            # 2026-11-26 WangZX: a plain category name has no attribute to extract: no VLM call, and the
+            # anchor cache lookup starts right after LOST is loaded (see is_plain_target)
+            if is_plain_target(self.objectnav_target):
+                fields = {"label": str(self.objectnav_target).strip(),
+                          "color": None, "material": None, "description": None}
+                self.semantic.set_target(fields)
+                self.sem_context["target_fields"] = fields
+                self.object_generation += 1
+                self.get_logger().info("ObjectNav target is a plain category; attribute extraction skipped: "
+                                       + json.dumps(fields, ensure_ascii=False))
+                self.init_anchor()
                 return
 
             prompt = ("Extract only attributes explicitly stated in this ObjectNav target. Do not infer "
@@ -204,6 +355,207 @@ def _node_class():
                 self.get_logger().warn(
                     f"ObjectNav target attribute extraction failed; using label only: "
                     f"{type(exc).__name__}: {exc}", throttle_duration_sec=10.0)
+            self.init_anchor()                # 2026-11-25 WangZX: after the target label is known
+
+        # *****
+        # Date: 2026-11-25
+        # Editor: WangZX
+        # Remark: Episode initialisation from the anchor template cache (runs in the target worker thread):
+        #         lookup -> mode T, else mode L (waits for the initial 360-degree scan, then one Prompt-B call
+        #         with the scene snapshot) or fallback. The result drives AnchorGain.
+        # *****
+        def init_anchor(self):
+            if not self.anchor_enabled:
+                return
+            try:
+                from anchor_cache import AnchorCache, init_target, load_aligner
+                from llm_utils import llm_call
+                label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+                model = self.sem_context.get("embedding_model")
+                st = getattr(model, "st_model", None)
+                embed_fn = (lambda texts: st.encode(list(texts))) if st is not None else None
+                cache = AnchorCache(self.anchor_cfg.get("cache_path") or None,
+                                    self.anchor_cfg.get("online_cache_path") or None)
+                wait_s = float(self.anchor_cfg.get("scan_wait_s", 60.0))
+                # *****
+                # Date: 2026-11-25
+                # Editor: WangZX
+                # Remark: Stage reporting for the BEV and the controller's hold, and a shorter LLM budget for the
+                #         online Prompt B (anchor.llm_timeout_s x (anchor.llm_retries + 1)) than the offline build.
+                # *****
+                llm_timeout = float(self.anchor_cfg.get("llm_timeout_s", 30.0))
+                llm_retries = int(self.anchor_cfg.get("llm_retries", 1))
+
+                def stage(name):
+                    self.anchor_stage = {"stage": name, "since": time.time()}
+
+                def wait_scan():
+                    stage("scan")
+                    self.scan_done.wait(timeout=wait_s)
+
+                def call_llm(sy, us, t):
+                    stage("llm")
+                    return llm_call(sy, us, temperature=t, timeout=llm_timeout, retries=llm_retries,
+                                    log=self.get_logger().warn)
+
+                res = init_target(
+                    label, cache, llm_fn=call_llm,
+                    embed_fn=embed_fn, online_llm=bool(self.anchor_cfg.get("online_llm", True)),
+                    nn_threshold=float(self.anchor_cfg.get("nn_threshold", 0.80)),
+                    wait_scan=wait_scan, snapshot_fn=self.scene_snapshot,
+                    out_dir=_output_dir(), log=self.get_logger().info,
+                    scene_labels=[o.get("label", "") for o in self.sem_context.get("objects") or []],
+                    aligner=load_aligner(self.anchor_cfg.get("aligner")))
+                objectnav = self.task.get("objectnav") or {}
+                gain = AnchorGain(self.semantic, res["hypotheses"],
+                                  aliases=(res["template"].get("key") or {}).get("aliases") or [],
+                                  found_threshold=float(objectnav.get("found_threshold", 0.80)),
+                                  label_threshold=float(objectnav.get("found_label_threshold", 0.75)),
+                                  anchor_mode=res["template"].get("anchor_mode") or "surface")
+                gain.set_rooms(self.room_labels, self.room_polygons)
+                self.anchor, self.anchor_gain = res, gain
+                stage("ready")
+                self.object_generation += 1
+            except Exception:
+                self.anchor_stage = {"stage": "failed", "since": time.time()}
+                self.get_logger().error("HyLR anchor initialisation failed; LOST semantic gain kept:\n"
+                                        + traceback.format_exc())
+
+        # *****
+        # Date: 2026-11-27
+        # Editor: WangZX
+        # Remark: Template write-back on task success (see anchor_template.apply_success). Runs once per run, in
+        #         a worker thread (file I/O); any failure is logged and never touches the episode.
+        # *****
+        def on_exploration_status(self, msg):
+            if self.learned or not self.anchor_cfg.get("learn", True):
+                return
+            try:
+                phase = (json.loads(msg.data) or {}).get("phase")
+            except (ValueError, AttributeError):
+                return
+            if phase != "target_found" or self.last_found is None or self.anchor is None:
+                return
+            self.learned = True
+            threading.Thread(target=self.learn_from_success, args=(dict(self.last_found),), daemon=True,
+                             name="objectnav-learn").start()
+
+        def learn_from_success(self, found):
+            try:
+                import anchor_template as at
+                from anchor_cache import AnchorCache
+                evidence = success_evidence(found, self.sem_context.get("objects") or [], self.anchor_gain)
+                evidence["run"] = _run_id()
+                label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+                cache = AnchorCache(self.anchor_cfg.get("cache_path") or None,
+                                    self.anchor_cfg.get("online_cache_path") or None)
+                cache.record_success(label, evidence,
+                                     n0_offline=float(self.anchor_cfg.get("learn_n0_offline", at.LEARN_N0["offline"])),
+                                     n0_online=float(self.anchor_cfg.get("learn_n0_online", at.LEARN_N0["online"])),
+                                     log=self.get_logger().info)
+            except Exception:
+                self.get_logger().error("HyLR template write-back failed:\n" + traceback.format_exc())
+
+        def scene_snapshot(self):
+            """Rooms seen (with mapped room types) and carriers seen, for Prompt B. Empty dict if nothing."""
+            import anchor_template as at
+            rooms = [{"id": rid, "type": at.room_type(lbl), "label": lbl}
+                     for rid, lbl in sorted(self.room_labels.items())]
+            carriers = sorted({c for c in (at.bind_carrier(o.get("label", ""))
+                                           for o in self.sem_context.get("objects") or []) if c})
+            if not rooms and not carriers:
+                return {}
+            return {"rooms": rooms, "carriers": carriers, "openings": []}
+
+        def load_room_labels(self):
+            """{room_id: semantic_label} from the run's room.json (written by room_manager)."""
+            try:
+                with open(os.path.join(_output_dir(), "room.json")) as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                return
+            rooms = data.get("rooms") if isinstance(data, dict) else data
+            labels = {r.get("room_id"): r.get("semantic_label") for r in rooms or []
+                      if isinstance(r, dict) and r.get("room_id") and r.get("active", True) is not False}
+            # 2026-11-25 WangZX: region mode -- a room the robot has been inside is checked for a large target
+            current = data.get("current_room_id") if isinstance(data, dict) else None
+            if (self.anchor_gain is not None and self.anchor_gain.region_mode and current
+                    and current not in self.anchor_gain.checked_rooms):
+                self.anchor_gain.checked_rooms.add(current)
+                self.object_generation += 1
+            # 2026-11-25 WangZX: room polygons too -- objects and viewpoints are placed in rooms by geometry
+            polys = {r.get("room_id"): r.get("polygon") for r in rooms or []
+                     if isinstance(r, dict) and r.get("room_id") in labels and r.get("polygon")}
+            if labels != self.room_labels or polys != self.room_polygons:
+                self.room_labels, self.room_polygons = labels, polys
+                if self.anchor_gain is not None:
+                    self.anchor_gain.set_rooms(labels, polys)
+                    self.object_generation += 1
+
+        def update_checked(self, robot_xy, cam_z, grid, gi):
+            """Carriers visible from the current pose within the reliable detection range are 'checked':
+            had the target been on them, perception would have mapped it."""
+            if self.anchor_gain is None or robot_xy is None or cam_z is None:
+                return
+            import anchor_template as at
+            camera = dict(self.sem_context.get("camera") or {}, z_m=cam_z, max_range_m=self.removal_range,
+                          grid=grid, grid_info=gi)
+            for row in objects_in_camera_view(robot_xy, self.sem_context.get("objects"), camera):
+                if at.bind_carrier(row.get("label", "")) and row.get("object_id"):
+                    self.anchor_gain.checked.add(row["object_id"])
+
+        def confirm_target(self, row):
+            """VLM multiple choice between the target and its confusable classes on the object's crop.
+            Returns 'accepted', 'rejected', 'pending' or 'unavailable' (no crop / VLM error -> old rule)."""
+            if not self.anchor_cfg.get("vlm_confirm", True) or self.anchor is None:
+                return "unavailable"
+            confus = ((self.anchor.get("template") or {}).get("confirmation") or {}).get("confusables") or []
+            if not confus:
+                return "unavailable"
+            oid = row.get("object_id")
+            state = self.confirm.get(oid)
+            if state is not None:
+                return state["state"]
+            self.confirm[oid] = {"state": "pending"}
+            threading.Thread(target=self._confirm_worker, args=(oid, confus), daemon=True,
+                             name="objectnav-confirm").start()
+            return "pending"
+
+        def _confirm_worker(self, oid, confus):
+            import base64
+            import urllib.request
+            label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+            attrs = ((self.anchor.get("template") or {}).get("confirmation") or {}).get("attributes") or []
+            letters = "ABCDEFG"
+            options = [(label, "; ".join(attrs))] + [(c["class"], c.get("cue", "")) for c in confus[:5]]
+            text = "\n".join(f"{letters[i]}) {n}" + (f" -- {cue}" if cue else "")
+                             for i, (n, cue) in enumerate(options))
+            none_letter = letters[len(options)]
+            prompt = ("Look at the object in the centre of this image. Which option is it?\n" + text
+                      + f"\n{none_letter}) none of these\n"
+                      'Return JSON {"choice": "<letter>", "reason": "<at most 15 words>"}.')
+            port = os.environ.get("BRIDGE_PORT") or "8081"
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/crop/{oid}", timeout=3.0) as r:
+                    img = base64.b64encode(r.read()).decode()
+            except Exception as exc:
+                self.confirm[oid] = {"state": "unavailable", "reason": f"no crop: {exc}"}
+                self.get_logger().info(f"[HyLR][CONFIRM] {oid}: no crop, old rule applies ({exc})")
+                return
+            try:
+                from cv_utils import vlm_call
+                raw = vlm_call(prompt, encoded_image=img, timeout=30.0, response_format={"type": "json_object"},
+                               image_mime_type="image/jpeg", request_kind="objectnav_confirm")
+                choice = str(json.loads(raw).get("choice") or "").strip().upper()[:1]
+            except Exception as exc:
+                self.confirm[oid] = {"state": "unavailable", "reason": f"VLM: {exc}"}
+                self.get_logger().info(f"[HyLR][CONFIRM] {oid}: VLM failed, old rule applies ({exc})")
+                return
+            state = "accepted" if choice == "A" else "rejected"
+            picked = options[letters.index(choice)][0] if choice in letters[:len(options)] else "none"
+            self.confirm[oid] = {"state": state, "choice": picked}
+            self.get_logger().info(f"[HyLR][CONFIRM] {oid}: VLM picked {picked!r} -> {state}")
+            self.object_generation += 1
 
         @staticmethod
         def _known_target_field(value):
@@ -211,6 +563,26 @@ def _node_class():
                 return None
             value = str(value).strip()
             return value if value and value.lower() not in {"unknown", "none", "n/a", "null"} else None
+
+        # *****
+        # Date: 2026-11-24
+        # Editor: WangZX
+        # Remark: Absolute map-frame camera height, or None when TF has neither the camera nor the base yet.
+        #         Frontier viewpoints are on the robot's floor, so the robot's camera height is used for all.
+        # *****
+        def camera_z(self):
+            from rclpy.time import Time
+            try:
+                return float(self.tf_buffer.lookup_transform(
+                    self.world, self.camera_frame, Time()).transform.translation.z)
+            except Exception:
+                pass
+            try:
+                base = self.tf_buffer.lookup_transform(self.world, self.base_frame, Time())
+                return float(base.transform.translation.z) + float(
+                    self.sem_context["camera"].get("height_m", 1.5))
+            except Exception:
+                return None
 
         def on_map(self, msg):
             self.map = msg
@@ -239,8 +611,19 @@ def _node_class():
         def refresh_scene_objects(self):
             """Refresh persistent scene-graph object boxes without blocking scoring."""
             now = time.monotonic()
+            if self.object_query_pending and now - self.last_object_query > self.object_query_timeout:
+                self.get_logger().warn(
+                    f"scene-graph object query unanswered after {self.object_query_timeout:.0f} s; re-sending",
+                    throttle_duration_sec=10.0)
+                try:
+                    self.object_query.remove_pending_request(self.object_query_future)
+                except Exception:              # noqa: BLE001 - only a cleanup; the re-send is what matters
+                    pass
+                self.object_query_pending = False
             if self.object_query_pending or now - self.last_object_query < self.object_query_period:
                 return
+            if self.anchor_enabled:
+                self.load_room_labels()       # 2026-11-25 WangZX: room types for the anchor score
             if not self.object_query.service_is_ready():
                 return
             req = QueryObjects.Request()
@@ -251,8 +634,11 @@ def _node_class():
             self.object_query_pending = True
             self.last_object_query = now
             future = self.object_query.call_async(req)
+            self.object_query_future = future
 
             def on_done(done):
+                if done is not self.object_query_future:
+                    return                     # 2026-11-26 WangZX: answer to a dropped (timed-out) query
                 self.object_query_pending = False
                 try:
                     response = done.result()
@@ -262,6 +648,10 @@ def _node_class():
                         if objects != self.sem_context.get("objects"):
                             self.sem_context["objects"] = objects
                             self.object_generation += 1
+                        if len(objects) != self.object_query_count:     # 2026-11-26 WangZX
+                            self.get_logger().info(f"scene-graph objects: {len(objects)}",
+                                                   throttle_duration_sec=30.0)
+                            self.object_query_count = len(objects)
                 except Exception as exc:
                     self.get_logger().warn(f"scene-graph object query failed: {exc}",
                                            throttle_duration_sec=10.0)
@@ -274,7 +664,31 @@ def _node_class():
             grid = np.asarray(msg.data, dtype=np.int16).reshape(info.height, info.width)
             gi = GridInfo(info.resolution, info.origin.position.x, info.origin.position.y,
                           _yaw(info.origin.orientation))
-            out = evaluate_candidates(grid, gi, fr, self.params, self.semantic, self.sem_context)
+            # *****
+            # Date: 2026-11-24
+            # Editor: WangZX
+            # Remark: Give the visibility model the absolute camera height. Without it (no TF yet) skip
+            #         visibility for this round instead of placing the camera at z=1.5 in the map frame.
+            #         The shallow copy shares the embedding cache with sem_context.
+            # *****
+            cam_z = self.camera_z()
+            sem_context = dict(self.sem_context)
+            sem_context["camera"] = dict(self.sem_context.get("camera") or {}, z_m=cam_z)
+            if cam_z is None:
+                sem_context["objects"] = None
+                self.get_logger().warn(
+                    f"no TF {self.world}->{self.camera_frame} / {self.base_frame}: "
+                    "object visibility skipped this round", throttle_duration_sec=10.0)
+            # *****
+            # Date: 2026-11-25
+            # Editor: WangZX
+            # Remark: Anchor score instead of LOST once the template initialisation is done (switch on only).
+            # *****
+            scorer = self.semantic
+            if self.anchor_gain is not None:
+                self.update_checked(fr.get("robot"), cam_z, grid, gi)
+                scorer = self.anchor_gain
+            out = evaluate_candidates(grid, gi, fr, self.params, scorer, sem_context)
             target_fields = self.sem_context.get("target_fields") or {}
             out.update({"stamp": time.time(), "frame_id": self.world,
                         "task": self.task_mode,
@@ -282,31 +696,118 @@ def _node_class():
                         "target_fields": {k: target_fields.get(k) for k in
                                           ("label", "color", "material", "description")}
                         if self.task_mode == "ObjectNav" and target_fields else None})
-            # Object detection at the robot's current pose is separate from the predicted visibility
-            # at frontier viewpoints. Only this current-pose check may complete ObjectNav.
+            # *****
+            # Date: 2026-11-24
+            # Editor: WangZX
+            # Remark: Target found = an object already in the scene graph matches the target. Perception put it
+            #         there, so it has been seen; the former extra test (predicted visible from the current pose
+            #         within fov_max_depth_m) left a labelled chair "not found" until the robot was within
+            #         ~1.4 m of it horizontally (camera 1.5 m up, 1.8 m range), while perception had mapped it
+            #         from much farther. Thresholds and the evidence rule are unchanged. Among the matches the
+            #         one nearest to the camera is taken (same floor first); the controller then plans the
+            #         approach to it. Predicted visibility stays in use for the frontier semantic gain only.
+            # *****
             if self.task_mode == "ObjectNav" and self.objectnav_target and fr.get("robot"):
-                camera = dict(self.sem_context.get("camera") or {})
-                camera["grid"], camera["grid_info"] = grid, gi
-                current_visible = objects_in_camera_view(
-                    fr["robot"], self.sem_context.get("objects"), camera, include_nodes=True)
-                _, current_matches = self.semantic.score_visible_objects(current_visible, self.sem_context)
+                rx, ry = float(fr["robot"][0]), float(fr["robot"][1])
+                graph_rows = []
+                for obj in sem_context.get("objects") or []:
+                    box = obj.get("bbox") if isinstance(obj, dict) else None
+                    if not isinstance(box, dict):
+                        continue
+                    try:
+                        c = [(float(box[f"{a}_min"]) + float(box[f"{a}_max"])) / 2.0 for a in "xyz"]
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    dz = (c[2] - cam_z) if cam_z is not None else 0.0
+                    graph_rows.append({"_node": obj, "distance_m": round(math.dist((rx, ry, 0.0),
+                                                                                   (c[0], c[1], dz)), 3)})
+                _, current_matches = self.semantic.score_visible_objects(graph_rows, sem_context)
+                # *****
+                # Date: 2026-11-25
+                # Editor: WangZX
+                # Remark: Switch on: the label similarity also counts the template aliases.
+                # *****
+                if self.anchor_gain is not None:
+                    for row in current_matches:
+                        row["label_similarity"] = round(self.anchor_gain.label_similarity(
+                            row.get("label", ""), sem_context, row.get("label_similarity", 0.0)), 4)
                 target = self.sem_context.get("target_fields") or {}
                 required_fields = ["label"] + [
                     key for key in ("color", "material", "description") if target.get(key)]
                 threshold = float(((self.task.get("objectnav") or {}).get("found_threshold", 0.80)))
                 label_threshold = float(((self.task.get("objectnav") or {}).get(
                     "found_label_threshold", 0.75)))
-                found = next((row for row in sorted(
-                    current_matches, key=lambda item: item.get("lost_similarity", 0.0), reverse=True)
-                    if row.get("lost_similarity", 0.0) >= threshold
-                    and row.get("label_similarity", 0.0) >= label_threshold
-                    and all((row.get("evidence") or {}).get(key) for key in required_fields)), None)
+                passing = [row for row in current_matches
+                           if row.get("lost_similarity", 0.0) >= threshold
+                           and row.get("label_similarity", 0.0) >= label_threshold
+                           and all((row.get("evidence") or {}).get(key) for key in required_fields)]
+                passing.sort(key=lambda row: (row.get("distance_m") or 0.0, -row.get("lost_similarity", 0.0)))
+                found = passing[0] if passing else None
+                # *****
+                # Date: 2026-11-25
+                # Editor: WangZX
+                # Remark: Switch on and the template lists confusable classes: the nearest match must also pass a
+                #         VLM multiple choice on its crop (pending -> not found yet, rejected -> next match,
+                #         no crop / VLM error -> the old rule). One VLM call per object, cached.
+                # *****
+                ok_rows = passing
+                if self.anchor_gain is not None:
+                    ok_rows = []
+                    for row in passing:
+                        state = self.confirm_target(row)
+                        if state in ("accepted", "unavailable"):
+                            ok_rows.append(dict(row, confirm=state))
+                        elif state == "pending":
+                            break
+                    found = ok_rows[0] if ok_rows else None
+                # *****
+                # Date: 2026-11-25
+                # Editor: WangZX
+                # Remark: Every accepted match, nearest first, so the controller can move on to the next one
+                #         when it gives up on an object it cannot reach.
+                # *****
+                out["found_candidates"] = [
+                    {k: r.get(k) for k in ("object_id", "label", "bbox", "distance_m", "lost_similarity")}
+                    for r in ok_rows[:5]]
                 out["target_found"] = found is not None
                 if found is not None:
-                    node = next(row["_node"] for row in current_visible
-                                if row["object_id"] == found["object_id"])
-                    found["bbox"] = node["bbox"]
+                    self.get_logger().info(
+                        f"ObjectNav target in the scene graph: {found['label']} {found['object_id']} "
+                        f"at {found['distance_m']} m (sim {found['lost_similarity']}, "
+                        f"{len(passing)} match(es))", throttle_duration_sec=10.0)
                 out["found_object"] = found
+                if found is not None:
+                    self.last_found = found            # 2026-11-27 WangZX: evidence for the write-back
+            # *****
+            # Date: 2026-11-25
+            # Editor: WangZX
+            # Remark: Anchor initialisation summary for the BEV / replay (switch on only).
+            # *****
+            if self.anchor_enabled:
+                a = self.anchor or {}
+                out["anchor"] = {
+                    "state": ("ready" if self.anchor_gain is not None
+                              else "failed" if self.anchor_stage["stage"] == "failed" else "initialising"),
+                    "stage": self.anchor_stage["stage"],               # 2026-11-25 WangZX: lookup/scan/llm/...
+                    "stage_s": round(time.time() - self.anchor_stage["since"], 1),
+                    "mode": a.get("mode"), "how": a.get("how"), "score": a.get("score"),
+                    "llm_calls": a.get("llm_calls"), "reason": a.get("reason"),
+                    # 2026-11-26 WangZX: init wall time and the mode L steps (dashboard COMPUTATION panel)
+                    "init_s": a.get("latency_s"), "timing": a.get("timing"),
+                    # 2026-11-27 WangZX: how S is scored (template anchor_mode), template origin and experience
+                    "anchor_mode": (self.anchor_gain and ("region" if self.anchor_gain.region_mode else "surface"))
+                    or (a.get("template") or {}).get("anchor_mode"),
+                    "template_origin": ((a.get("template") or {}).get("provenance") or {}).get("origin"),
+                    "experience": (((a.get("template") or {}).get("provenance") or {}).get("experience")
+                                   or {}).get("episodes", 0),
+                    "needs_refresh": bool(((a.get("template") or {}).get("provenance") or {}).get("needs_refresh")),
+                    "hypotheses": [{"hid": h["hid"], "region_type": h["region_type"], "b0": h["b0"],
+                                    "anchors": [[x["carrier"], x["rel"], x["p"]] for x in h["anchors"]],
+                                    "other": h["other"]} for h in a.get("hypotheses") or []],
+                    "checked": sorted(self.anchor_gain.checked) if self.anchor_gain else [],
+                    "checked_rooms": sorted(self.anchor_gain.checked_rooms) if self.anchor_gain else [],
+                    "rooms": dict(self.anchor_gain.rooms) if self.anchor_gain else {},
+                    "confirm": self.confirm}
             best = out["candidates"][0] if out["candidates"] else None
             if best and self.params.get("w_sem", 0.0):
                 best_text = (f"F{best['id']} G={best['geo_gain_bits']:.2f}b "
@@ -362,6 +863,28 @@ def _node_class():
             return arr
 
     return InfoGainNode
+
+
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: Run output directory (room.json, anchor/ logs): the same lookup room_manager uses.
+# *****
+def _run_id():
+    """Run id for the template write-back: GRAPH_API_RUN_ID / RUN_ID, else run_metadata.json (2026-11-27)."""
+    rid = os.environ.get("GRAPH_API_RUN_ID") or os.environ.get("RUN_ID")
+    if rid:
+        return rid
+    try:
+        with open(os.path.join(_output_dir(), "run_metadata.json")) as fh:
+            return json.load(fh).get("run_id")
+    except (OSError, ValueError):
+        return None
+
+
+def _output_dir():
+    return (os.environ.get("GRAPH_API_OUTPUT_DIR") or os.environ.get("LOST3DSG_OUTPUT_DIR")
+            or ("/ws/output" if os.path.isdir("/ws/output") else os.path.join(os.getcwd(), "output")))
 
 
 def _selfcheck():

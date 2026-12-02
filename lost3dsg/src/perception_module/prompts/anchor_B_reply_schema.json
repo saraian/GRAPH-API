@@ -1,0 +1,38 @@
+{
+  "template": {
+    "aliases": ["humidifier", "air humidifier"],
+    "anchor_mode": "surface",
+    "region_prior": { "bedroom": 0.40, "living_room": 0.30, "office": 0.15, "bathroom": 0.05,
+                      "other_region": 0.10 },
+    "anchors": {
+      "bedroom": {
+        "items": [
+          { "rel": "on", "carrier": "floor", "p": 0.35, "rationale": "floor units near the bed" },
+          { "rel": "on", "carrier": "nightstand", "p": 0.25, "rationale": "small units on bedside tables" }
+        ],
+        "other": 0.40
+      }
+    },
+    "confirmation": {
+      "attributes": ["water tank", "mist outlet on top"],
+      "confusables": [{ "class": "air purifier", "cue": "purifier has side grilles, no mist outlet" }]
+    },
+    "movability": "semi"
+  },
+  "hypotheses": [
+    {
+      "hid": "h1", "region_type": "bedroom", "room_instances": [], "b0": 0.40,
+      "anchors": [
+        { "rel": "on", "carrier": "floor", "p": 0.35 },
+        { "rel": "on", "carrier": "nightstand", "p": 0.25 }
+      ],
+      "other": 0.40
+    },
+    {
+      "hid": "h_other", "region_type": "other_region", "room_instances": [], "b0": 0.10,
+      "anchors": [], "other": 1.0
+    }
+  ],
+  "adjustments": [],
+  "confidence": "medium"
+}

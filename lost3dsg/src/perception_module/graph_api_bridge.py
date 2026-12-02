@@ -1930,14 +1930,22 @@ def _write_frame_source_counts(force=False):
             pass                 # the output dir can vanish at run end; the counts stay in /health
 
 
-def _best_frame():
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: live_only=True (/feed?source=live, /frame.jpg?source=live) never answers with perception's own
+#         /image_with_bb frame (current or stale): the dashboard's two-feed view shows the live camera with
+#         the projected world-model boxes on the left and the last perception cycle on the right, and the
+#         left pane no longer flips to the detection frame whenever a cycle lands. Default: unchanged.
+# *****
+def _best_frame(live_only=False):
     """`_best_frame_pick` plus the GA-354 tally; every caller goes through here."""
     # The source used to be read from the process-global `_last_frame_source` after this
     # function returned. `/feed` and `/frame.jpg` can overlap, so another request could change
     # that value between the pick and the guard, causing an already annotated image to be
     # composited again. Keep the source with this request as well as the health badge's global.
     with _FRAME_PICK_LOCK:
-        data = _best_frame_pick()
+        data = _best_frame_pick(live_only)
         source = _last_frame_source
     _FRAME_PICK_LOCAL.source = source
     _FRAME_SOURCE_COUNTS[source or "none"] = _FRAME_SOURCE_COUNTS.get(source or "none", 0) + 1
@@ -1955,7 +1963,7 @@ def _picked_frame_source():
     return getattr(_FRAME_PICK_LOCAL, "source", _last_frame_source)
 
 
-def _best_frame_pick():
+def _best_frame_pick(live_only=False):
     """The freshest frame worth showing, newest source first.
 
     1. the current perception overlay (/image_with_bb) while it is still current
@@ -1974,7 +1982,7 @@ def _best_frame_pick():
     # Editor: WangZX
     # Remark: Also require the annotated frame's capture stamp to be current (_annotated_is_current).
     # *****
-    if (node and node.latest_jpeg and (now - node.last_frame_time) < ANNOTATED_MAX_AGE_SEC
+    if (not live_only and node and node.latest_jpeg and (now - node.last_frame_time) < ANNOTATED_MAX_AGE_SEC
             and _annotated_is_current(node)):
         _last_frame_source = "perception overlay"
         return node.latest_jpeg
@@ -1992,7 +2000,7 @@ def _best_frame_pick():
     if node and node.raw_jpeg and (now - node.last_raw_time) < RAW_MAX_AGE_SEC:
         _last_frame_source = "raw camera"
         return node.raw_jpeg
-    if node and node.latest_jpeg:
+    if not live_only and node and node.latest_jpeg:      # 2026-11-26 WangZX: live_only skips it
         _last_frame_source = "stale overlay"
         return node.latest_jpeg
     composite = _latest_fresh_composite()
@@ -2018,8 +2026,8 @@ def _latest_fresh_composite():
 
 
 @app.get("/frame.jpg")
-def proxy_frame():
-    frame = _best_frame()
+def proxy_frame(source: str = ""):
+    frame = _best_frame(live_only=(source == "live"))      # 2026-11-26 WangZX: ?source=live
     if frame:
         # NOT when perception's own overlay is what answered: that frame already carries the
         # boxes AND the masks, drawn from the detection itself rather than reprojected, and
@@ -2071,11 +2079,13 @@ def last_perception_frame(request: Request = None):
 
 @app.get("/feed")
 @app.get("/feed.mjpg")
-def proxy_feed():
+def proxy_feed(source: str = ""):
+    live_only = source == "live"                           # 2026-11-26 WangZX: ?source=live
+
     def iterfile():
         last, last_sent = None, 0.0
         while True:
-            frame_data = _best_frame()
+            frame_data = _best_frame(live_only)
             if frame_data and _frame_needs_world_overlay(_picked_frame_source()):
                 frame_data = _with_overlay(frame_data)   # see proxy_frame for why the guard
 
@@ -2149,6 +2159,25 @@ def get_bev_map(map_id: str, request: Request = None):
                     headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
 
 
+# *****
+# Date: 2026-11-24
+# Editor: WangZX
+# Remark: The BEV vision cone: range_m is the sensing range (exploration.info_gain.sensor.max_range_m, the
+#         range of both information gains), removal_m the object removal range (perception.fov_max_depth_m),
+#         hfov_deg the camera HFOV. It replaces a radius that filled the canvas.
+# *****
+def _view_cone():
+    perception = _BRIDGE_CFG.get("perception") or {}
+    habitat = _BRIDGE_CFG.get("habitat") or {}
+    sensor = (((_BRIDGE_CFG.get("exploration") or {}).get("info_gain") or {}).get("sensor") or {})
+    try:
+        return {"range_m": float(sensor.get("max_range_m", 4.0)),
+                "removal_m": float(perception.get("fov_max_depth_m", 1.8)),
+                "hfov_deg": float(habitat.get("hfov", 90.0))}
+    except (TypeError, ValueError):
+        return {"range_m": 4.0, "removal_m": 1.8, "hfov_deg": 90.0}
+
+
 @app.get("/bev_data")
 def proxy_bev_data(floor_y: str = None):
     # floor_y arrives from a query string, so it is untrusted. Removing the old
@@ -2200,6 +2229,7 @@ def proxy_bev_data(floor_y: str = None):
             except (OSError, json.JSONDecodeError) as exc:
                 data.setdefault("source_errors", []).append(
                     f"{latency_file}: {type(exc).__name__}: {exc}")
+        data["view_cone"] = _view_cone()  # 2026-11-24 WangZX: effective view range for the BEV cone
         return JSONResponse(content=data)
 
     data = {}
@@ -2349,6 +2379,7 @@ def proxy_bev_data(floor_y: str = None):
     if bev_errors:
         data["source_errors"] = bev_errors
 
+    data["view_cone"] = _view_cone()  # 2026-11-24 WangZX: effective view range for the BEV cone
     return JSONResponse(content=data)
 
 # Incremental line count over the appended latency series: the file only grows,
@@ -2770,6 +2801,64 @@ def get_pipeline_health():
         "stamp": _stamp(),
     }
 
+# *****
+# Date: 2026-11-26
+# Editor: WangZX
+# Remark: Every ROS node of the current stack writes into logs/launch.log (perception.log, om6.log and
+#         bridge.log are created and left empty), so the log panel's PERCEPTION / OBJ MGR / BRIDGE filters
+#         showed nothing and the exploration nodes (frontier, info gain, controller, negative obstacles) were
+#         not in the panel at all. launch.log is now read too, tail only, and each line is tagged by the node
+#         that wrote it (`[perception_2.py-3] ...` -> `[perception] ...`), capped per tag so the chatty
+#         perception output cannot crowd out the sparse controller lines. The dashboard picks which tags to
+#         offer as filters from the task mode. The replay server uses launch_line_tag as well.
+# *****
+_LAUNCH_NODE_TAGS = {
+    "perception_2.py": "perception", "object_manager_6.py": "object_manager", "graph_api_bridge": "bridge",
+    "rtabmap": "rtabmap", "wall_detector.py": "walls", "frontier_node.py": "frontier",
+    "info_gain_node.py": "info_gain", "exploration_controller_node.py": "controller",
+    "negative_obstacle_node.py": "neg_obstacle", "habitat_metrics_collector": "metrics",
+}
+_LAUNCH_PREFIX = re.compile(r"^\[([A-Za-z0-9_.]+)-\d+\]\s?")
+LAUNCH_TAIL_BYTES = 2 * 1024 * 1024
+LAUNCH_LINES_PER_TAG = 150
+
+
+def launch_line_tag(line):
+    """(tag, text) of one launch.log line: the node prefix mapped to a panel tag, else ("launch", line)."""
+    m = _LAUNCH_PREFIX.match(line)
+    if not m:
+        return "launch", line
+    return _LAUNCH_NODE_TAGS.get(m.group(1), m.group(1).replace(".py", "")), line[m.end():]
+
+
+def _tail_text_lines(path, max_bytes):
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        f.seek(max(0, size - max_bytes))
+        if size > max_bytes:
+            f.readline()                       # drop the partial first line
+        return f.read().decode("utf-8", errors="replace").splitlines()
+
+
+def _launch_log_lines(per_tag, problems):
+    """Tagged tail of this run's launch.log, at most `per_tag` lines per tag, in file order."""
+    active = _active_output_dir()
+    p = _pick_run_file([active / "logs", active, Path("/ws/output/logs")], "launch.log", problems)
+    if p is None:
+        return []
+    try:
+        tagged = [launch_line_tag(ln) for ln in _tail_text_lines(p, LAUNCH_TAIL_BYTES) if ln.strip()]
+    except OSError as exc:
+        problems.append(f"{p}: {type(exc).__name__}: {exc}")
+        return []
+    keep, seen = [], collections.Counter()
+    for tag, text in reversed(tagged):
+        if seen[tag] < per_tag:
+            seen[tag] += 1
+            keep.append(f"[{tag}] {text}")
+    return keep[::-1]
+
+
 @app.get("/logs")
 def get_logs(lines: int = 200):
     output = []
@@ -2805,7 +2894,11 @@ def get_logs(lines: int = 200):
         except (urllib.error.URLError, OSError, json.JSONDecodeError, TimeoutError) as exc:
             log_problems.append(f"{FEED_HOST}/logs: {type(exc).__name__}: {exc}")
 
-    if not output:
+    # 2026-11-26 WangZX: the ROS nodes' own output (launch.log), tagged per node; kept out of the
+    # 600-line cap below, which the per-tag cap replaces for this source.
+    launch_lines = _launch_log_lines(LAUNCH_LINES_PER_TAG, log_problems)
+
+    if not output and not launch_lines:
         # This said "[bridge] System active and listening. Log stream initialized." -- an
         # assertion that the system was healthy, emitted exactly when NOTHING could be
         # read, in the panel a person opens to find out what went wrong. The same line was
@@ -2815,7 +2908,7 @@ def get_logs(lines: int = 200):
         if not log_problems:
             output.append("[bridge] every source was reachable and empty")
 
-    return {"logs": output[-600:], "source_errors": log_problems or None}
+    return {"logs": output[-600:] + launch_lines, "source_errors": log_problems or None}
 
 @app.get("/auto_mode")
 def set_auto_mode(enabled: str = "true"):

@@ -739,7 +739,9 @@ def test_transport_bar_is_served_in_both_modes_and_pollers_blocked_only_in_repla
             for page, mode in ((replay, "replay"), (live, "live")):
                 assert 'id="rLive"' in page and "dash-scrub" in page, f"no transport bar on the {mode} page"
                 for fn in ("updateLogs", "updateBEV", "refreshGraph", "updateHealthStatus"):
-                    assert re.search(r"function %s\(\) \{\s*\n\s*if \(window\.REPLAY_DETACHED\) return;" % fn, page), \
+                    # 2026-12-01 WangZX: accept a parameter list. refreshGraph gained `showBusy = false`
+                    # and the empty-parens pattern then failed on a guard that was in fact present.
+                    assert re.search(r"function %s\([^)]*\) \{\s*\n\s*if \(window\.REPLAY_DETACHED\) return;" % fn, page), \
                         f"{mode}: viewer poller {fn} lacks the detach guard as its first statement"
                 assert re.search(r"function checkFeedHeartbeat\(\) \{[^}]*?if \(window\.REPLAY_DETACHED\) \{ heartbeatPaused = true; return; \}", page, re.S), \
                     f"{mode}: the heartbeat must pause on detach and reset its clock on re-attach"
@@ -1309,7 +1311,9 @@ def test_the_log_panel_shows_every_source_not_just_the_loudest():
             assert len(lines) > 0, f"the panel returned nothing: {got}"
             tags = collections.Counter(
                 ln.split("]")[0].lstrip("[") for ln in lines if ln.startswith("["))
-            for want in ("launch", "feed_host", "system_health"):
+            # 2026-11-26 WangZX: launch.log lines are tagged by the node that wrote them, so the launch
+            # source of this fixture (every line from object_manager_6.py) shows as `object_manager`.
+            for want in ("object_manager", "feed_host", "system_health"):
                 assert tags.get(want), (
                     f"{want} is missing from the merged panel; it showed {dict(tags)}")
             # And no single source may own the window: that is the failure wearing its
@@ -1324,6 +1328,33 @@ def test_the_log_panel_shows_every_source_not_just_the_loudest():
                 os.environ["GRAPH_API_RUNS_DIR"] = prev_runs
             _purge_modules(before)
             sys.modules.update(parked)
+
+
+# *****
+# Date: 2026-12-01
+# Editor: WangZX
+# Remark: The live catch-all asks discovered_bridge_port() before forwarding EVERY request, and that walked
+#         the whole operation registry (~700 ms measured with 306 records), so the viewer's BEV poll queued
+#         behind half a second of registry scan per fetch. The answer is cached now: one lookup per
+#         DISCOVERY_TTL_S, and invalidate_bridge_discovery() forces the next one.
+# *****
+def test_bridge_port_discovery_is_cached_instead_of_scanned_per_request():
+    rs = _load_module(HERE / "replay_server.py", "replay_server_ttl_under_test")
+    calls = []
+
+    def fake_active_run():
+        calls.append(1)
+        return {"ports": {"BRIDGE_PORT": 18000, "FEED_CTRL_PORT": 18002}}
+
+    rs._managed_active_run = fake_active_run
+    rs._DISCOVERY.update(at=None, port=None, feed_host=None)
+    assert rs.discovered_bridge_port() == 18000 and len(calls) == 1
+    for _ in range(5):
+        assert rs.discovered_bridge_port() == 18000
+    assert len(calls) == 1, "a cached hit must not walk the registry again"
+    assert rs._INPROC["feed_host"] == "http://127.0.0.1:18002", "the feed side effect survives the cache"
+    rs.invalidate_bridge_discovery()
+    assert rs.discovered_bridge_port() == 18000 and len(calls) == 2
 
 
 if __name__ == "__main__":
@@ -1344,6 +1375,7 @@ if __name__ == "__main__":
     test_feed_host_grade_toggles_filter_and_count()
     test_replay_reads_no_live_service()
     test_discovered_bridge_port_survives_an_empty_runs_dir()
+    test_bridge_port_discovery_is_cached_instead_of_scanned_per_request()
     test_explicit_mode_flag_pins_the_mode()
     test_live_app_serves_what_the_tools_menu_links()
     test_replay_verdicts_are_keyed_the_way_the_page_reads_them()
@@ -1355,6 +1387,6 @@ if __name__ == "__main__":
     test_only_directories_named_like_a_run_are_served()
     test_the_sidebar_is_closed_on_load_and_can_be_clicked_away()
     test_the_log_panel_shows_every_source_not_just_the_loudest()
-    _ran = 22
+    _ran = 23
     print(f"all {_ran} checks passed (viewer fetches {len(fetched)} endpoints: "
           f"{', '.join(fetched)})")

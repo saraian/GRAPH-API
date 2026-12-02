@@ -2101,6 +2101,7 @@ class TaskExecutor:
         self.house_done = False        # set when the task ends; main() then settles and stops the feed
         self.end_reason = None         # task_complete | task_timeout
         self.done_requested = False    # set by /action?act=task_done
+        self.aborted = False           # 2026-12-01 WangZX: set by /action?act=abort (nothing left to explore)
         # *****
         # Date: 2026-11-22
         # Editor: WangZX
@@ -2316,7 +2317,41 @@ def main(sim=None, session_context=None, runtime=None):
     state = habitat_sim.AgentState()
     if have_nav:
         sim.pathfinder.seed(SEED)
-        if TEST_MODE and TEST_SPAWN:
+        # *****
+        # Date: 2026-12-01
+        # Editor: WangZX
+        # Remark: FEED_SPAWN_XYZ="x,y,z" (habitat frame) and FEED_SPAWN_ROT_Q="x,y,z,w" pin the spawn pose of an
+        #         ordinary run, so a benchmark episode can start where its own file says it starts. Without it
+        #         every run spawns at a scene-chosen point and Success/SPL would be measured from a start the
+        #         episode never named. The point is snapped to the navmesh like every other spawn, and the
+        #         correction is printed. FEED_TEST_SPAWN stays what it was: a pinned point that never navigates.
+        # *****
+        _spawn = os.environ.get("FEED_SPAWN_XYZ", "").strip()
+        if _spawn:
+            try:
+                _p = np.array([float(v) for v in _spawn.split(",")], dtype=np.float32)
+                if _p.shape != (3,):
+                    raise ValueError("need exactly three comma-separated values")
+                _snap = np.array(sim.pathfinder.snap_point(_p), dtype=np.float32)
+                _d = float(np.linalg.norm(_snap - _p))
+                state.position = _snap
+                _q = os.environ.get("FEED_SPAWN_ROT_Q", "").strip()
+                if _q:
+                    _qq = [float(v) for v in _q.split(",")]
+                    if len(_qq) != 4:
+                        raise ValueError("FEED_SPAWN_ROT_Q needs four comma-separated values")
+                    state.rotation = np.quaternion(_qq[3], _qq[0], _qq[1], _qq[2])
+                print(f"[feed] spawn pinned to {_spawn}"
+                      + (f" (snapped {_d:.3f} m to the navmesh)" if _d > 1e-3 else "")
+                      + (f", rotation {_q}" if _q else ""), flush=True)
+                if _d > 0.5:
+                    print(f"[feed] !! the pinned spawn moved {_d:.2f} m when snapped — check that the "
+                          f"point belongs to this scene's navmesh", flush=True)
+            except (ValueError, TypeError) as exc:
+                print(f"[feed] !! FEED_SPAWN_XYZ={_spawn!r} is not usable ({exc}); ordinary spawn",
+                      flush=True)
+                state.position = _spawn_point(sim, SPAWN_FLOOR)
+        elif TEST_MODE and TEST_SPAWN:
             try:
                 _p = np.array([float(v) for v in TEST_SPAWN.split(",")], dtype=np.float32)
                 if _p.shape != (3,):
@@ -2585,6 +2620,21 @@ def main(sim=None, session_context=None, runtime=None):
                 print(f"[feed] TASK {TASK_MODE}: task_done received", flush=True)
             else:
                 print("[feed] task_done ignored: Building ends when its schedule is complete", flush=True)
+        # *****
+        # Date: 2026-12-01
+        # Editor: WangZX
+        # Remark: abort ends an unknown-scene task WITHOUT calling it complete: the controller sends it when the
+        #         frontier set is empty and the target was never found, which for ObjectNav is a failure. The
+        #         bundle then records end_reason task_failed instead of task_complete, so a give-up is not
+        #         counted as a success by anything reading the run's own report.
+        # *****
+        elif act == "abort":
+            if UNKNOWN_SCENE_TASK:
+                tour.aborted = True
+                tour.done_requested = True
+                print(f"[feed] TASK {TASK_MODE}: abort received (nothing left to explore)", flush=True)
+            else:
+                print("[feed] abort ignored: Building ends when its schedule is complete", flush=True)
         else:
             print(f"[feed] unknown action: {act}")
 
@@ -2696,7 +2746,8 @@ def main(sim=None, session_context=None, runtime=None):
         if UNKNOWN_SCENE_TASK and not tour.house_done:
             timed_out = TASK_MAX_DURATION_S > 0 and (t0 - t_start) >= TASK_MAX_DURATION_S
             if tour.done_requested or timed_out:
-                tour.end_reason = "task_complete" if tour.done_requested else "task_timeout"
+                tour.end_reason = ("task_failed" if getattr(tour, "aborted", False)
+                                   else "task_complete" if tour.done_requested else "task_timeout")
                 tour.house_done = True
                 tour.revisit = None
                 print(f"[feed] TASK {TASK_MODE} ended: {tour.end_reason} after {t0 - t_start:.0f}s",

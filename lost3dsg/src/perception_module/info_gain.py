@@ -2,14 +2,12 @@
 # *****
 # Date: 2026-11-19
 # Editor: WangZX
-# Remark: Interface skeleton for the information gain module (geometric ray-casting entropy reduction,
-#         GP + BKIO estimator, weighted sum with the semantic gain). Not implemented yet.
+# Remark: Interface skeleton for the information gain module (geometric ray-casting entropy reduction
 # *****
 # *****
 # Date: 2026-11-22
 # Editor: WangZX
-# Remark: Geometric gain implemented as CRMI (Xu et al., RA-L 2021) with the sensor cause model (SCM):
-#         360 deg virtual ray casting from each candidate viewpoint, per-cell mutual information between the
+# Remark: 360 deg virtual ray casting from each candidate viewpoint, per-cell mutual information between the
 #         confidence-rich belief and the virtual measurement. The CR map is approximated from the rtabmap
 #         occupancy grid (belief_from_grid, the replaceable layer). Semantic gain is enabled for
 #         ObjectNav and remains off by default for other tasks. Pure numpy, no ROS import.
@@ -350,6 +348,177 @@ class SemanticGain:
         return self.score_visible_objects(rows, context)[0]
 
 
+# *****
+# Date: 2026-11-25
+# Editor: WangZX
+# Remark: Anchor score of the HyLR template cache (task.objectnav.anchor.enabled). Same interface as
+#         SemanticGain plus score_viewpoint (used by evaluate_candidates when present): for every object visible
+#         from a viewpoint,
+#         P(target at this anchor) = b0(room type) * p(carrier | room type) (marginal over room types when the
+#         room is unclassified), 0 for carriers already checked from close range; the viewpoint score is the sum,
+#         capped at 1, and 1 when the target itself (label or template alias) is visible.
+# *****
+class AnchorGain:
+    def __init__(self, lost, hypotheses, aliases=(), found_threshold=0.80, label_threshold=0.75, vocab=None,
+                 anchor_mode="surface"):
+        import anchor_template as at
+        self.at = at
+        self.vocab = vocab or at.load_vocab()
+        self.lost = lost                      # SemanticGain: LOST similarity of an object to the target
+        self.hypotheses = hypotheses or []
+        self.aliases = [a for a in aliases if a]
+        self.found_threshold = float(found_threshold)
+        self.label_threshold = float(label_threshold)
+        self.rooms = {}                        # room_id -> room type (None = unclassified)
+        self.rooms_of_type = {}
+        self.checked = set()                   # object_ids of carriers seen from close range
+        # *****
+        # Date: 2026-11-25
+        # Editor: WangZX
+        # Remark: Region mode (large targets, no anchors, e.g. chair): a frontier viewpoint scores P(target) of
+        #         the space it reveals: the unexplored prior (mean b0 of the room types not yet checked; every
+        #         frontier borders unknown space), plus the room it stands in if not yet checked, plus every
+        #         other unchecked room it looks into. Rooms the robot has been inside are checked (a large target is seen on entering).
+        #         Rooms come from the room polygons of room.json, NOT from an object's room_id: object_services
+        #         files an object under the room the robot was in when it was detected, so every object sat in a
+        #         visited (checked) room and the region score was 0 almost everywhere (run 20261125_112214).
+        # *****
+        self.region_mode = anchor_mode == "region"
+        self.checked_rooms = set()
+        self.polygons = {}                     # room_id -> [(x, y), ...] in the map frame
+
+    def set_rooms(self, room_labels, polygons=None):
+        """room_labels: {room_id: room_manager semantic_label}; polygons: {room_id: [[x, y], ...]}."""
+        self.rooms = {rid: self.at.room_type(lbl, self.vocab) for rid, lbl in (room_labels or {}).items()}
+        self.polygons = {rid: [(float(p[0]), float(p[1])) for p in poly]
+                         for rid, poly in (polygons or {}).items() if poly and len(poly) >= 3}
+        counts = {}
+        for rt in self.rooms.values():
+            if rt:
+                counts[rt] = counts.get(rt, 0) + 1
+        self.rooms_of_type = counts
+
+    def room_at(self, x, y):
+        """Room whose polygon contains (x, y), or None (ray casting)."""
+        for rid, poly in self.polygons.items():
+            inside, n = False, len(poly)
+            for i in range(n):
+                (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
+                if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                    inside = not inside
+            if inside:
+                return rid
+        return None
+
+    def object_room(self, obj):
+        """Room the object stands in: its box centre in a room polygon; room_id only without polygons."""
+        if not self.polygons:
+            return obj.get("room_id")
+        b = obj.get("bbox") or {}
+        try:
+            return self.room_at((float(b["x_min"]) + float(b["x_max"])) / 2.0,
+                                (float(b["y_min"]) + float(b["y_max"])) / 2.0)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def label_similarity(self, object_label, context, base=0.0):
+        """Max label similarity of an object to the target and its template aliases."""
+        best = float(base or 0.0)
+        compare, model = context.get("semantic_similarity"), context.get("embedding_model")
+        if compare is None or model is None:
+            return best
+        for a in self.aliases:
+            try:
+                best = max(best, float(compare(model, a, object_label)))
+            except Exception:              # noqa: BLE001 - one bad alias must not stop scoring
+                continue
+        return best
+
+    def is_target(self, row, context):
+        if not row:
+            return False
+        lab = self.label_similarity(row.get("label", ""), context, row.get("label_similarity", 0.0))
+        return lab >= self.label_threshold and (row.get("lost_similarity", 0.0) >= self.found_threshold
+                                                or lab >= max(self.found_threshold, self.label_threshold))
+
+    def _mean_b0(self, exclude_types=()):
+        hyps = [h for h in self.hypotheses if h["region_type"] != "other_region"
+                and h["region_type"] not in exclude_types]
+        return sum(h["b0"] for h in hyps) / len(hyps) if hyps else 0.0
+
+    def room_probability(self, room_id):
+        """Region mode: P(target in this room) = b0(room type) / rooms of that type; mean b0 if unclassified."""
+        if room_id is None or room_id in self.checked_rooms:
+            return 0.0
+        rtype = self.rooms.get(room_id)
+        if rtype is None:
+            return self._mean_b0()
+        h = next((x for x in self.hypotheses if x["region_type"] == rtype), None)
+        return h["b0"] / max(1, int(self.rooms_of_type.get(rtype, 1))) if h else 0.0
+
+    def unexplored_probability(self):
+        """Region mode, a viewpoint outside every known room: mean b0 of the room types not yet checked."""
+        done = {self.rooms.get(r) for r in self.checked_rooms if self.rooms.get(r)}
+        return self._mean_b0(done)
+
+    def score_viewpoint(self, viewpoint, visible, context=None):
+        """Score of one frontier viewpoint (called by evaluate_candidates when present)."""
+        base, rooms_scored = 0.0, set()
+        if self.region_mode and viewpoint is not None and len(viewpoint) >= 2:
+            # A frontier borders unknown space by definition, so every frontier reveals some unexplored space:
+            # the unexplored prior, plus its own room when that room has not been checked yet.
+            base = self.unexplored_probability()
+            rooms_scored.add(None)
+            vp_room = self.room_at(float(viewpoint[0]), float(viewpoint[1])) if self.polygons else None
+            if vp_room is not None:
+                base += self.room_probability(vp_room)
+                rooms_scored.add(vp_room)
+        s, rows = self._score(visible, context or {}, rooms_scored)
+        return min(1.0, base + s), rows
+
+    def score_visible_objects(self, visible, context=None):
+        return self._score(visible, context or {}, set())
+
+    def _score(self, visible, context, rooms_scored):
+        _, lost_rows = self.lost.score_visible_objects(visible, context)
+        by_id = {r.get("object_id"): r for r in lost_rows}
+        total, rows, target_seen = 0.0, [], False
+        for row in visible or []:
+            obj = row.get("_node") if isinstance(row, dict) else None
+            if not isinstance(obj, dict):
+                continue
+            oid = obj.get("object_id")
+            label = str(obj.get("label") or "").split("#", 1)[0].strip()
+            carrier = self.at.bind_carrier(label, self.vocab)
+            rid = self.object_room(obj)
+            rtype = self.rooms.get(rid)
+            target = self.is_target(by_id.get(oid), context)
+            checked = oid in self.checked
+            if target:
+                score, target_seen = 1.0, True
+            elif self.region_mode:
+                score = 0.0 if rid in rooms_scored else self.room_probability(rid)
+                rooms_scored.add(rid)
+            elif checked:
+                score = 0.0
+            else:
+                score = self.at.anchor_probability(carrier, rtype, self.hypotheses, self.rooms_of_type)
+            total += score
+            lost = by_id.get(oid) or {}
+            rows.append({"object_id": oid, "label": label, "carrier": carrier, "room_id": rid,
+                         "room_type": rtype, "anchor_score": round(score, 4), "checked": checked,
+                         "target_match": target, "distance_m": row.get("distance_m"),
+                         "lost_similarity": lost.get("lost_similarity"),
+                         "label_similarity": lost.get("label_similarity"), "bbox": obj.get("bbox")})
+        return (1.0 if target_seen else min(1.0, total)), rows
+
+    def evaluate(self, candidate, context=None):
+        context = context or {}
+        rows = objects_in_camera_view(candidate.get("viewpoint", ()), context.get("objects"),
+                                      context.get("camera"), include_nodes=True)
+        return self.score_visible_objects(rows, context)[0]
+
+
 def _ray_box_hit(origin, target, box, eps=1e-6):
     """Whether a segment from camera origin to target enters an AABB before its end."""
     try:
@@ -421,7 +590,16 @@ def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False)
     camera = camera or {}
     try:
         x, y = float(viewpoint[0]), float(viewpoint[1])
-        height = float(camera.get("height_m", 1.5))
+        # *****
+        # Date: 2026-11-24
+        # Editor: WangZX
+        # Remark: Object boxes are in the map frame, whose floor is not at z=0 (hm3d_00337 floor ~ -2.6 m),
+        #         so the camera must sit at its absolute map-frame height. `z_m` is that height (the node
+        #         reads it from TF); `height_m` alone is the old behaviour (height above z=0), kept for
+        #         callers that pass no z_m. With height_m=1.5 every object of 00337 was ~4 m below the
+        #         virtual camera, beyond max_range, so nothing was ever visible and sem_gain stayed 0.
+        # *****
+        height = float(camera["z_m"]) if camera.get("z_m") is not None else float(camera.get("height_m", 1.5))
         hfov = math.radians(float(camera.get("hfov_deg", 90.0)))
         vfov = math.radians(float(camera.get("vfov_deg", 60.0)))
         pitch = math.radians(float(camera.get("pitch_deg", -30.0)))
@@ -577,7 +755,16 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
             camera["grid"], camera["grid_info"] = grid, info
             visible = objects_in_camera_view(fr["viewpoint"], semantic_context["objects"], camera,
                                              include_nodes=use_sem)
-            if use_sem:
+            # *****
+            # Date: 2026-11-25
+            # Editor: WangZX
+            # Remark: A scorer with score_viewpoint (AnchorGain) also gets the viewpoint; SemanticGain has none,
+            #         so the anchor-off path is unchanged.
+            # *****
+            if use_sem and hasattr(semantic, "score_viewpoint"):
+                s, candidate["visible_objects"] = semantic.score_viewpoint(fr["viewpoint"], visible,
+                                                                           semantic_context)
+            elif use_sem:
                 s, candidate["visible_objects"] = semantic.score_visible_objects(visible, semantic_context)
             else:
                 candidate["visible_objects"] = visible
