@@ -3507,6 +3507,26 @@ def build_app(bundle: Path):
 
     _install_decision_reader(m, bundle)
 
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: Ground-truth goal objects of an OVON episode for the BEV overlay, display only. Served HERE, by the
+    #         dashboard process, straight from the feed's /gt_targets (the producer the a12 GT-isolation probe
+    #         allows), so the ROS stack -- graph_api_bridge and every node -- never carries them; a12 refuses a run
+    #         whose bridge names a GT token. Live mode only: a replay answers an empty set.
+    # *****
+    @m.app.get("/gt_targets")
+    def _gt_targets_live():
+        import urllib.request
+        if MODE["mode"] != "live" or not _INPROC.get("feed_host"):
+            return {"objects": []}
+        try:
+            with urllib.request.urlopen(f"{_INPROC['feed_host']}/gt_targets", timeout=0.5) as r:
+                doc = json.loads(r.read())
+            return doc if isinstance(doc, dict) else {"objects": []}
+        except Exception as exc:                  # noqa: BLE001 - an overlay, never an error page
+            return {"objects": [], "error": f"{type(exc).__name__}: {exc}"}
+
     # THE MEASURED FRAME PERIOD, IN REPLAY. The bridge computes it from frame arrivals; here
     # there are no arrivals, but the frames carry their own stamps, so the same number comes
     # from the bundle. Same key, same row on the page, honest in both modes.

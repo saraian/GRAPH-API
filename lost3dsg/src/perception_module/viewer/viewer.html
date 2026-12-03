@@ -2550,6 +2550,17 @@
     setInterval(updateLogs, 1000);
 
     let lastBEVData = null;
+    // 2026-12-03 WangZX: OVON ground-truth goal objects for the BEV overlay, from the dashboard (display only)
+    window.__gtTargets = null;
+    function pollGtTargets() {
+      if (window.REPLAY_DETACHED) return;
+      fetch(PFX + '/gt_targets', { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => { window.__gtTargets = (d && Array.isArray(d.objects) && d.objects.length) ? d : null; })
+        .catch(() => {});
+    }
+    setInterval(pollGtTargets, 5000);
+    setTimeout(pollGtTargets, 1500);
     // *****
     // Date: 2026-12-03
     // Editor: WangZX
@@ -4582,11 +4593,11 @@
       // *****
       // Date: 2026-12-03
       // Editor: WangZX
-      // Remark: Ground-truth goal objects of an OVON episode (data.gt_targets, from the runner via the feed; the
-      //         algorithm never sees them): a green dashed ring with a cross and "GT <category>". Objects more than
+      // Remark: Ground-truth goal objects of an OVON episode (the dashboard's /gt_targets, from the runner via
+      //         the feed; neither the bridge nor any ROS node carries them): a green dashed ring with a cross and "GT <category>". Objects more than
       //         2 m above or more than 1 m below the robot base are on another storey and drawn faded.
       // *****
-      const gtT = data.gt_targets;
+      const gtT = window.__gtTargets;            // polled from the dashboard's /gt_targets (pollGtTargets)
       if (gtT && Array.isArray(gtT.objects) && gtT.objects.length && !frontiersFocused) {
         const agentZ = Number(data.agent && data.agent.z);
         gtT.objects.forEach(o => {
