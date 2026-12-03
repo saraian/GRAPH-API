@@ -2418,11 +2418,48 @@
                  ['object_manager', 'OBJ MGR'], ['bridge', 'BRIDGE']],
       Exploration: [['controller', 'CONTROLLER'], ['frontier', 'FRONTIER'], ['info_gain', 'INFO GAIN'],
                     ['neg_obstacle', 'NEG OBST'], ['rtabmap', 'SLAM'], ['feed', 'FEED']],
-      ObjectNav: [['hylr', 'ANCHOR'], ['controller', 'CONTROLLER'], ['info_gain', 'INFO GAIN'],
+      ObjectNav: [['key', 'KEY EVENTS'], ['hylr', 'ANCHOR'], ['controller', 'CONTROLLER'], ['info_gain', 'INFO GAIN'],
                   ['perception', 'PERCEPTION'], ['object_manager', 'OBJ MGR'], ['frontier', 'FRONTIER'],
                   ['feed', 'FEED']],
     };
     const LOG_FILTER_TOKEN = { hylr: '[HyLR]' };
+    // *****
+    // Date: 2026-12-03
+    // Editor: WangZX
+    // Remark: KEY EVENTS (ObjectNav, on by default; the raw per-node filters start off and stay available):
+    //         only the lines that tell what the task is doing, one compact line each ("HH:MM:SS SRC message"):
+    //         anchor initialisation, every goto with its driver / heading, the feed's arrival heading deviation
+    //         and turn, goto failures, target matches / VLM confirmations / FOUND vetoes, approaches, give-up,
+    //         and each perception cycle's VLM time.
+    // *****
+    const LOG_DEFAULT_OFF = { ObjectNav: ['hylr', 'controller', 'info_gain', 'perception', 'object_manager',
+                                          'frontier', 'feed'] };
+    const KEY_LOG_RULES = [
+      ['controller', 'CTRL', /auto goto ->|: driver (nav2|primitive)|ObjectNav: (approaching|reached|looking)|blacklisted|refused|updating goal to|continuing with the grid planner|aborting the task|abort |holding up to|anchor (ready|failed|still)|pursu|giving up|given up|direct leg/],
+      ['info_gain', 'ANCHOR', /\[HyLR\]\[(TASK|ALIGN|TEMPLATE|PRIOR|INIT|STATE|FOUND|CONFIRM|VETO|LEARN)\]/],
+      ['info_gain', 'TARGET', /ObjectNav target in the scene graph/],
+      ['feed', 'FEED', /TASK goto #\d+ \(|arrived at heading|turn frames; dwell|TASK goto (unreachable|timeout|refused)|goto refused|: driver \S+ -> |task_done|abort|TASK .*(ended|complete|failed)/],
+      ['perception', 'VLM', /Unified VLM scene analysis|unified scene call FAILED/],
+    ];
+    function keyLogLine(line) {
+      for (const [mod, src, re] of KEY_LOG_RULES) {
+        if (!line.includes(`[${mod}]`) || !re.test(line)) continue;
+        let msg = line.replace(/^\[[a-z_]+\]\s*/, '');
+        let hhmmss = '';
+        const ros = msg.match(/^\[(INFO|WARN|WARNING|ERROR|DEBUG)\]\s*\[(\d+(?:\.\d+)?)\]\s*\[[^\]]+\]:\s*/);
+        if (ros) {
+          const d = new Date(Number(ros[2]) * 1000);
+          hhmmss = d.toTimeString().slice(0, 8);
+          msg = (ros[1].startsWith('WARN') || ros[1] === 'ERROR' ? '! ' : '') + msg.slice(ros[0].length);
+        } else {
+          const py = msg.match(/^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2}),\d+ \[\w+\]\s*/);
+          if (py) { hhmmss = py[1]; msg = msg.slice(py[0].length); }
+        }
+        msg = msg.replace(/^\[feed\]\s*/, '').replace(/^\[HyLR\]/, '');
+        return `${(hhmmss || '        ')} ${src.padEnd(6)} ${msg}`;
+      }
+      return null;
+    }
     const logFilterStates = {};
     let logFilterMode = null;
 
@@ -2431,7 +2468,9 @@
       const key = LOG_FILTER_SETS[mode] ? mode : 'Building';
       if (key === logFilterMode) return;
       logFilterMode = key;
-      const states = logFilterStates[key] || (logFilterStates[key] = Object.fromEntries(set.map(([m]) => [m, true])));
+      const off = LOG_DEFAULT_OFF[key] || [];        // 2026-12-03 WangZX: KEY EVENTS alone by default
+      const states = logFilterStates[key] || (logFilterStates[key] = Object.fromEntries(
+        set.map(([m]) => [m, !off.includes(m)])));
       Object.keys(activeLogModules).forEach(k => delete activeLogModules[k]);
       Object.assign(activeLogModules, states);
       const box = document.getElementById('logModuleFilters');
@@ -2463,12 +2502,21 @@
     function renderFilteredLogs() {
       const consoleEl = document.getElementById('logConsole');
       if (!consoleEl) return;
-      const filtered = logHistory.filter(line => {
+      const filtered = [];
+      for (const line of logHistory) {
+        let raw = false;
         for (const mod in activeLogModules) {
-          if (activeLogModules[mod] && line.includes(LOG_FILTER_TOKEN[mod] || `[${mod}]`)) return true;
+          if (mod !== 'key' && activeLogModules[mod] && line.includes(LOG_FILTER_TOKEN[mod] || `[${mod}]`)) {
+            raw = true;
+            break;
+          }
         }
-        return false;
-      });
+        if (raw) { filtered.push(line); continue; }
+        if (activeLogModules.key) {                    // 2026-12-03 WangZX: compact key-event line
+          const k = keyLogLine(line);
+          if (k) filtered.push(k);
+        }
+      }
       const isAtBottom = (consoleEl.scrollHeight - consoleEl.scrollTop - consoleEl.clientHeight) < 60;
       consoleEl.textContent = filtered.slice(-MAX_RENDER_LINES).join('\n');
       if (isAtBottom) consoleEl.scrollTop = consoleEl.scrollHeight;

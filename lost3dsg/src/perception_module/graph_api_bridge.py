@@ -2838,6 +2838,9 @@ _LAUNCH_NODE_TAGS = {
 _LAUNCH_PREFIX = re.compile(r"^\[([A-Za-z0-9_.]+)-\d+\]\s?")
 LAUNCH_TAIL_BYTES = 2 * 1024 * 1024
 LAUNCH_LINES_PER_TAG = 150
+LAUNCH_KEY_LINES = 400
+_LAUNCH_KEY = re.compile(r"\[HyLR\]\[|auto goto ->|: driver (nav2|primitive)|ObjectNav: |ObjectNav target in the "
+                         r"scene graph|blacklisted|aborting the task|continuing with the grid planner")
 
 
 def launch_line_tag(line):
@@ -2868,10 +2871,15 @@ def _launch_log_lines(per_tag, problems):
     except OSError as exc:
         problems.append(f"{p}: {type(exc).__name__}: {exc}")
         return []
-    keep, seen = [], collections.Counter()
+    # 2026-12-03 WangZX: key-event lines (the viewer's KEY EVENTS view) are kept past the per-tag cap, up to
+    # LAUNCH_KEY_LINES, so a page opened late still shows the anchor initialisation and the first gotos
+    keep, seen, key_kept = [], collections.Counter(), 0
     for tag, text in reversed(tagged):
         if seen[tag] < per_tag:
             seen[tag] += 1
+            keep.append(f"[{tag}] {text}")
+        elif key_kept < LAUNCH_KEY_LINES and _LAUNCH_KEY.search(text):
+            key_kept += 1
             keep.append(f"[{tag}] {text}")
     return keep[::-1]
 
