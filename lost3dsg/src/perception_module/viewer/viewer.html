@@ -2435,6 +2435,8 @@
     const LOG_DEFAULT_OFF = { ObjectNav: ['hylr', 'controller', 'info_gain', 'perception', 'object_manager',
                                           'frontier', 'feed'] };
     const KEY_LOG_RULES = [
+      // 2026-12-03 WangZX: the target was found and the robot heads to it (or reached / gave it up)
+      ['controller', '\u2605 GOAL', /ObjectNav: (TARGET FOUND|reached|gave up|heading (directly|toward))/],
       ['controller', 'CTRL', /auto goto ->|: driver (nav2|primitive)|ObjectNav: (approaching|reached|looking)|blacklisted|refused|updating goal to|continuing with the grid planner|aborting the task|abort |holding up to|anchor (ready|failed|still)|pursu|giving up|given up|direct leg/],
       ['info_gain', 'ANCHOR', /\[HyLR\]\[(TASK|ALIGN|TEMPLATE|PRIOR|INIT|STATE|FOUND|CONFIRM|VETO|LEARN)\]/],
       ['info_gain', 'TARGET', /ObjectNav target in the scene graph/],
@@ -2548,6 +2550,28 @@
     setInterval(updateLogs, 1000);
 
     let lastBEVData = null;
+    // *****
+    // Date: 2026-12-03
+    // Editor: WangZX
+    // Remark: Ring the ObjectNav target in the 3DSG graph: the object the controller drives to
+    //         (exploration_status.target_object), else the latched found object (objectnav_found). Graph node
+    //         ids are "n_" + the object id with non-alphanumerics replaced (graph_api_bridge._nid). Re-applied
+    //         on every BEV poll, so a graph re-sync that rebuilds the nodes gets the ring back within a second.
+    // *****
+    let objectNavTargetNodeId = null;
+    function markObjectNavTargetNode(data) {
+      if (!window.cy || !cy.nodes) return;
+      const xs = (data && data.exploration_status) || {};
+      const t = (xs.target_object && xs.target_object.object_id) ? xs.target_object : (data && data.objectnav_found);
+      const oid = t && t.object_id != null ? String(t.object_id) : '';
+      const id = oid ? 'n_' + oid.replace(/[^A-Za-z0-9]/g, '_') : null;
+      const node = id ? cy.getElementById(id) : null;
+      const has = node && node.length && node.hasClass('objectnav-target');
+      if (id === objectNavTargetNodeId && (has || !node || !node.length)) return;
+      cy.nodes('.objectnav-target').removeClass('objectnav-target');
+      objectNavTargetNodeId = id;
+      if (node && node.length) node.addClass('objectnav-target');
+    }
     // *****
     // Date: 2026-12-01
     // Editor: WangZX
@@ -3085,6 +3109,7 @@
             }
           }
           updateTaskBanner(xs, tm);                 // 2026-11-26 WangZX: task success banner
+          markObjectNavTargetNode(data);            // 2026-12-03 WangZX: target ring in the 3DSG graph
           renderAnchorPanel(data && data.anchor);   // 2026-11-25 WangZX: HyLR anchor panel
           renderAnchorTiming(data && data.anchor);  // 2026-11-26 WangZX: COMPUTATION mode L timing
           if (data && data.agent && typeof data.agent.x === 'number' && typeof data.agent.y === 'number') {
@@ -7792,6 +7817,12 @@
               'target-arrow-shape': 'none', 'curve-style': 'straight'
           } },
           { selector: 'node.nolabel', style: { 'text-opacity': 0 } },
+          // 2026-12-03 WangZX: the ObjectNav target the robot is heading to (or has found): a purple ring
+          { selector: 'node.objectnav-target', style: {
+              'border-color': '#c084fc', 'border-width': 6, 'border-style': 'double',
+              'overlay-color': '#c084fc', 'overlay-opacity': 0.18, 'overlay-padding': 9,
+              'z-index': 9999, 'font-weight': 'bold', 'color': '#e9d5ff'
+          } },
           { selector: 'node.lifecycle-moved', style: {
               'background-color': '#d97706', 'border-color': '#fde68a',
               'border-width': 3.5, 'opacity': 1

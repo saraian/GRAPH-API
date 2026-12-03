@@ -797,6 +797,7 @@ def _node_class():
                            start_dist=math.dist(robot[:2], goal))
             self.object_pursuit = pursuit
             self.auto_target = self.sent_at = self.prev_seq = None
+            self.mark_target(robot, found, "heading straight to it (stand-off area not mapped yet)")
             msg = (f"ObjectNav: heading directly to {found['label']} (stand-off area not mapped yet) "
                    f"[{pursuit['tries'] + 1}/{self.max_pursuits}]")
             self.state.update(phase="pursue", message=msg)
@@ -832,6 +833,7 @@ def _node_class():
                            direct=False)   # 2026-11-26 WangZX: a frontier leg
             self.object_pursuit = pursuit
             self.auto_target = self.sent_at = self.prev_seq = None
+            self.mark_target(robot, found, f"not reachable yet, via F{best[1].get('id')}")
             msg = (f"ObjectNav: heading toward {found['label']} (not reachable yet), via F{best[1].get('id')} "
                    f"[{pursuit['tries'] + 1}/{self.max_pursuits}]")
             self.state.update(phase="pursue", message=msg)
@@ -841,6 +843,7 @@ def _node_class():
         def give_up(self, found, why):
             self.object_given_up.add(found["object_id"])
             self.object_pursuit = None
+            self.state["target_object"] = None          # 2026-12-03 WangZX
             self.goto_end = time.monotonic()
             self.state.update(phase="idle", message=f"ObjectNav: gave up {found['label']} ({why}); searching")
             self.get_logger().warn(f"ObjectNav: gave up {found['label']} {found['object_id']}: {why}")
@@ -898,9 +901,30 @@ def _node_class():
             self.give_up(found, "no reachable frontier toward it")
             return False
 
+        # *****
+        # Date: 2026-12-03
+        # Editor: WangZX
+        # Remark: The object the controller is driving to (approach or pursuit) goes into its status as
+        #         target_object {object_id, label}, so the viewer can mark that node in the 3DSG graph, and the
+        #         first leg toward a new object logs one "ObjectNav: TARGET FOUND ..." line (KEY EVENTS).
+        # *****
+        def mark_target(self, robot, found, how):
+            oid = found.get("object_id")
+            first = (self.state.get("target_object") or {}).get("object_id") != oid
+            self.state["target_object"] = {"object_id": oid, "label": found.get("label")}
+            if first:
+                b = found.get("bbox") or {}
+                try:
+                    c = ((b["x_min"] + b["x_max"]) / 2.0, (b["y_min"] + b["y_max"]) / 2.0)
+                    where = f" at ({c[0]:.2f}, {c[1]:.2f}), {math.dist(robot[:2], c):.1f} m away"
+                except (KeyError, TypeError):
+                    where = ""
+                self.get_logger().info(f"ObjectNav: TARGET FOUND {found.get('label')} {oid}{where}; {how}")
+
         def start_approach(self, robot, found, goal):
             if not self.send_goto(robot, goal, None):
                 return False
+            self.mark_target(robot, found, f"approaching the stand-off ({goal[0]:.2f}, {goal[1]:.2f})")
             # 2026-12-02 WangZX: Sara's approach record; started_at / confirmation_deadline drive the arrival check
             self.object_approach = {"goal": goal, "object": found, "sent": time.monotonic(),
                                     "started_at": self.get_clock().now().nanoseconds * 1e-9, "seq": None,
