@@ -805,7 +805,9 @@ class CtrlHandler(BaseHTTPRequestHandler):
             self._json({"success": True, "auto_mode": CTRL.auto_mode})
         elif path == "/action":
             act = q.get("act") or q.get("action") or ""
-            params = {k: float(q[k]) for k in ("x", "y", "z", "amount") if q.get(k)}
+            # 2026-12-03 WangZX: + yaw (ObjectNav heading mode); it was dropped here, so a heading goto fell back
+            # to an in-place scan of `amount` frames, always counter-clockwise
+            params = {k: float(q[k]) for k in ("x", "y", "z", "amount", "yaw") if q.get(k)}
             # `resume` stays a string: it is a flag, and float("0") would make "false" raise.
             if q.get("resume") is not None:
                 params["resume"] = q["resume"]
@@ -2480,7 +2482,14 @@ class TaskExecutor:
         # *****
         if r.yaw is not None and not r.partial_resume:
             if not r.turned:
-                action = heading_action(self._ros_yaw(agent), r.yaw, TURN_STEP_DEG)
+                current = self._ros_yaw(agent)
+                action = heading_action(current, r.yaw, TURN_STEP_DEG)
+                if r.turn_frames == 0:
+                    # 2026-12-03 WangZX: the deviation at arrival decides the turn direction (the short way)
+                    dev = (r.yaw - current + math.pi) % (2.0 * math.pi) - math.pi
+                    print(f"[feed] TASK goto #{r.seq}: arrived at heading {math.degrees(current):.0f} deg, target "
+                          f"{math.degrees(r.yaw):.0f} deg, deviation {math.degrees(dev):+.0f} deg -> "
+                          f"{action or 'no turn'}", flush=True)
                 if action is not None and r.turn_frames < int(round(360.0 / TURN_STEP_DEG)):
                     agent.act(action)
                     r.turn_frames += 1
