@@ -3558,7 +3558,7 @@
         const el = (cls, text) => { const d = document.createElement('div'); d.className = cls; d.textContent = text; return d; };
         const o = h.o, a = h.agent || {};
         const dist = (isFinite(Number(a.x)) && isFinite(Number(a.y))) ? Math.hypot(o[0] - a.x, o[1] - a.y) : NaN;
-        tip.appendChild(el('bct-head', `GT ${h.category || 'target'} #${h.i + 1}`));
+        tip.appendChild(el('bct-head', `TO: ${h.category || 'target'} #${h.i + 1}  (Target Object, ground truth)`));
         tip.appendChild(el('bct-row', `position (${o[0].toFixed(2)}, ${o[1].toFixed(2)}${o.length > 2 ? ', ' + Number(o[2]).toFixed(2) : ''}) m, map frame`));
         tip.appendChild(el('bct-row', isFinite(dist) ? `${dist.toFixed(1)} m from the robot (straight line)` : 'robot pose unknown'));
         tip.appendChild(el('bct-sub', 'ground truth, display only: the algorithm never sees it'));
@@ -4655,7 +4655,7 @@
       // Date: 2026-12-03
       // Editor: WangZX
       // Remark: Ground-truth goal objects of an OVON episode (the dashboard's /gt_targets, from the runner via
-      //         the feed; neither the bridge nor any ROS node carries them): a red dashed ring with a cross (2026-12-03: red, green was too close to the object boxes) and "GT <category>". Objects more than
+      //         the feed; neither the bridge nor any ROS node carries them): a red dashed ring with a cross (2026-12-03: red, green was too close to the object boxes) and "TO: <category>" (Target Object). Objects more than
       //         2 m above or more than 1 m below the robot base are on another storey and drawn faded.
       // *****
       const gtT = window.__gtTargets;            // polled from the dashboard's /gt_targets (pollGtTargets)
@@ -4682,7 +4682,8 @@
           ctx.setTransform(1, 0, 0, 1, 0, 0);
           const q = bevRotateScreen(gx, gy, cx, cy);
           canvas.__gtHits.push({ x: q[0], y: q[1], i: gi, o, category: gtT.category, agent: data.agent });
-          const txt = 'GT ' + (gtT.category || 'target') + (other ? ' (other floor)' : '');
+          // 2026-12-03 WangZX: "TO" = Target Object (ground truth)
+          const txt = 'TO: ' + (gtT.category || 'target') + (other ? ' (other floor)' : '');
           ctx.font = '700 10px ui-monospace, monospace';
           const w = ctx.measureText(txt).width + 6;
           ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
@@ -7930,11 +7931,11 @@
               'target-arrow-shape': 'none', 'curve-style': 'straight'
           } },
           { selector: 'node.nolabel', style: { 'text-opacity': 0 } },
-          // 2026-12-03 WangZX: the ObjectNav target the robot is heading to (or has found): a purple ring
+          // 2026-12-03 WangZX: the ObjectNav target the robot is heading to (or has found): a hollow red ring
+          // (the node's own fill is kept, only its border becomes the ring)
           { selector: 'node.objectnav-target', style: {
-              'border-color': '#c084fc', 'border-width': 6, 'border-style': 'double',
-              'overlay-color': '#c084fc', 'overlay-opacity': 0.18, 'overlay-padding': 9,
-              'z-index': 9999, 'font-weight': 'bold', 'color': '#e9d5ff'
+              'border-color': '#ef4444', 'border-width': 5, 'border-style': 'solid', 'border-opacity': 1,
+              'z-index': 9999, 'font-weight': 'bold', 'color': '#fecaca'
           } },
           { selector: 'node.lifecycle-moved', style: {
               'background-color': '#d97706', 'border-color': '#fde68a',
