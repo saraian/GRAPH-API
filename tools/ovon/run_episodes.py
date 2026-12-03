@@ -236,10 +236,13 @@ def spawn_env(episode):
     # *****
     env.pop("FEED_GT_TARGETS", None)
     # same-floor goal objects only (2026-12-03 WangZX): the other storeys are out of scope for now
-    objects = [o["position"] for o in episode.get("goal_objects") or [] if o.get("same_floor") is not False]
-    if objects:
-        env["FEED_GT_TARGETS"] = json.dumps({"category": episode.get("target"),
-                                             "objects": [[round(v, 3) for v in p] for p in objects]})
+    kept = [o for o in episode.get("goal_objects") or [] if o.get("same_floor") is not False]
+    if kept:
+        env["FEED_GT_TARGETS"] = json.dumps({
+            "category": episode.get("target"),
+            "objects": [[round(v, 3) for v in o["position"]] for o in kept],
+            # view point per object (habitat frame) the hover image is rendered from; null = feed picks one
+            "views": [[round(v, 3) for v in o["view"]] if o.get("view") else None for o in kept]})
     return env
 
 

@@ -3540,10 +3540,71 @@
     //         and label similarities. Rows are sorted by their score. All text is set with textContent (labels
     //         come from the VLM and the scene graph).
     // *****
+    function bevGtTip(h, e) {
+      const cand = document.getElementById('bevCandTip');
+      if (cand) cand.hidden = true;
+      let tip = document.getElementById('bevGtTip');
+      if (!tip) {
+        tip = document.createElement('div');
+        tip.id = 'bevGtTip';
+        tip.className = 'bev-cand-tip';
+        tip.style.maxWidth = '500px';
+        document.body.appendChild(tip);
+      }
+      const key = `${h.category}|${h.i}|${h.o.join(',')}`;
+      if (tip.dataset.key !== key) {
+        tip.dataset.key = key;
+        tip.replaceChildren();
+        const el = (cls, text) => { const d = document.createElement('div'); d.className = cls; d.textContent = text; return d; };
+        const o = h.o, a = h.agent || {};
+        const dist = (isFinite(Number(a.x)) && isFinite(Number(a.y))) ? Math.hypot(o[0] - a.x, o[1] - a.y) : NaN;
+        tip.appendChild(el('bct-head', `GT ${h.category || 'target'} #${h.i + 1}`));
+        tip.appendChild(el('bct-row', `position (${o[0].toFixed(2)}, ${o[1].toFixed(2)}${o.length > 2 ? ', ' + Number(o[2]).toFixed(2) : ''}) m, map frame`));
+        tip.appendChild(el('bct-row', isFinite(dist) ? `${dist.toFixed(1)} m from the robot (straight line)` : 'robot pose unknown'));
+        tip.appendChild(el('bct-sub', 'ground truth, display only: the algorithm never sees it'));
+        const img = document.createElement('img');
+        img.style.cssText = 'display:block;width:480px;max-width:100%;margin-top:6px;border-radius:4px;background:#0f172a;min-height:60px';
+        img.alt = 'rendering the view ...';
+        const note = el('bct-row bct-dim', 'rendering the view ...');
+        img.onload = () => { note.remove(); place(); };
+        img.onerror = () => { note.textContent = 'no view available'; img.remove(); place(); };
+        img.src = PFX + '/gt_view?i=' + h.i + '&k=' + encodeURIComponent(key);
+        tip.appendChild(note);
+        tip.appendChild(img);
+      }
+      tip.hidden = false;
+      function place() {
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const r = tip.getBoundingClientRect();
+        tip.style.left = Math.max(4, Math.min(e.clientX + 14, vw - r.width - 4)) + 'px';
+        tip.style.top = Math.max(4, Math.min(e.clientY + 14, vh - r.height - 4)) + 'px';
+      }
+      place();
+    }
+
     function bevCandidateTip(canvas, e) {
       let tip = document.getElementById('bevCandTip');
-      if (!canvas || !e) { if (tip) tip.hidden = true; return; }
+      if (!canvas || !e) {
+        if (tip) tip.hidden = true;
+        const gt = document.getElementById('bevGtTip');
+        if (gt) gt.hidden = true;
+        return;
+      }
       const p = bevCanvasPoint(canvas, e);
+      // *****
+      // Date: 2026-12-03
+      // Editor: WangZX
+      // Remark: A ground-truth goal marker under the pointer wins: its position, its distance to the robot and a
+      //         view rendered by the feed's capture camera (dashboard /gt_view; fetched once per object).
+      // *****
+      let gtHit = null, gtBest = 14;
+      (canvas.__gtHits || []).forEach(h => {
+        const d = Math.hypot(p.x - h.x, p.y - h.y);
+        if (d < gtBest) { gtBest = d; gtHit = h; }
+      });
+      if (gtHit) { bevGtTip(gtHit, e); return; }
+      const gtTip = document.getElementById('bevGtTip');
+      if (gtTip) gtTip.hidden = true;
       let hit = null, dBest = 12;
       (canvas.__candHits || []).forEach(hb => {
         if (p.x >= hb.bx && p.x <= hb.bx + hb.w && p.y >= hb.by && p.y <= hb.by + hb.h) { hit = hb; dBest = 0; return; }
@@ -4598,9 +4659,10 @@
       //         2 m above or more than 1 m below the robot base are on another storey and drawn faded.
       // *****
       const gtT = window.__gtTargets;            // polled from the dashboard's /gt_targets (pollGtTargets)
+      canvas.__gtHits = [];                      // 2026-12-03 WangZX: hover hit points (bevCandidateTip)
       if (gtT && Array.isArray(gtT.objects) && gtT.objects.length && !frontiersFocused) {
         const agentZ = Number(data.agent && data.agent.z);
-        gtT.objects.forEach(o => {
+        gtT.objects.forEach((o, gi) => {
           if (!Array.isArray(o) || o.length < 2) return;
           const gx = cx + (o[0] - ax) * scale, gy = cy + (o[1] - az) * scale;
           const other = isFinite(agentZ) && o.length > 2 && (Number(o[2]) - agentZ > 2.0 || agentZ - Number(o[2]) > 1.0);
@@ -4619,6 +4681,7 @@
           ctx.stroke();
           ctx.setTransform(1, 0, 0, 1, 0, 0);
           const q = bevRotateScreen(gx, gy, cx, cy);
+          canvas.__gtHits.push({ x: q[0], y: q[1], i: gi, o, category: gtT.category, agent: data.agent });
           const txt = 'GT ' + (gtT.category || 'target') + (other ? ' (other floor)' : '');
           ctx.font = '700 10px ui-monospace, monospace';
           const w = ctx.measureText(txt).width + 6;

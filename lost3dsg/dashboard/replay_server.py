@@ -3515,6 +3515,20 @@ def _gt_targets_from_feed():
         return {"objects": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _gt_view_from_feed(i):
+    """The feed's rendered view of GT object i (JPEG bytes) or None (2026-12-03 WangZX, BEV hover)."""
+    import urllib.request
+    discovered_bridge_port()
+    feed = _INPROC.get("feed_host")
+    if not feed:
+        return None
+    try:
+        with urllib.request.urlopen(f"{feed}/gt_view?i={int(i)}", timeout=10.0) as r:
+            return r.read()
+    except Exception:                             # noqa: BLE001 - no image is shown as "no view"
+        return None
+
+
 def build_app(bundle: Path):
     os.environ["GRAPH_API_OUTPUT_DIR"] = str(bundle)
     _install_ros_stubs()
@@ -3540,6 +3554,12 @@ def build_app(bundle: Path):
         if MODE["mode"] != "live":
             return {"objects": []}
         return _gt_targets_from_feed()
+
+    @m.app.get("/gt_view")
+    def _gt_view_inproc(i: int = 0):
+        jpeg = _gt_view_from_feed(i) if MODE["mode"] == "live" else None
+        return (Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+                if jpeg else JSONResponse(status_code=404, content={"ok": False}))
 
     # THE MEASURED FRAME PERIOD, IN REPLAY. The bridge computes it from frame arrivals; here
     # there are no arrivals, but the frames carry their own stamps, so the same number comes
@@ -4337,6 +4357,13 @@ def build_live_app(bundle: Path):
     @app.get("/gt_targets")
     def _gt_targets_live():
         return _gt_targets_from_feed()
+
+    @app.get("/gt_view")
+    def _gt_view_live(i: int = 0):
+        from fastapi.responses import Response as _Response
+        jpeg = _gt_view_from_feed(i)
+        return (_Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+                if jpeg else JSONResponse(status_code=404, content={"ok": False}))
 
     # --- the catch-all, registered LAST on purpose (see the docstring) ---------------
     @app.api_route("/{path:path}",

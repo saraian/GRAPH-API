@@ -162,17 +162,19 @@ def _goal_objects(ep, goals_by_category=None, start_y=None):
         position = goal.get("position") if isinstance(goal, dict) else None
         if not (isinstance(position, (list, tuple)) and len(position) >= 3):
             continue
-        same = None
+        same, views = None, []
+        for view_point in goal.get("view_points") or []:
+            state = (view_point or {}).get("agent_state") or {}
+            point = state.get("position") or (view_point or {}).get("position")
+            if isinstance(point, (list, tuple)) and len(point) >= 3:
+                views.append([float(v) for v in point[:3]])
         if start_y is not None:
-            heights = []
-            for view_point in goal.get("view_points") or []:
-                state = (view_point or {}).get("agent_state") or {}
-                point = state.get("position") or (view_point or {}).get("position")
-                if isinstance(point, (list, tuple)) and len(point) >= 2:
-                    heights.append(float(point[1]))
-            same = (any(abs(h - start_y) <= SAME_FLOOR_TOL_M for h in heights) if heights
+            same = (any(abs(v[1] - start_y) <= SAME_FLOOR_TOL_M for v in views) if views
                     else -SAME_FLOOR_TOL_M <= float(position[1]) - start_y <= 2.5)
-        out.append({"position": [float(v) for v in position[:3]], "same_floor": same})
+        # 2026-12-03 WangZX: one view point (on the start's storey when there is one) for the BEV hover image
+        near = [v for v in views if start_y is None or abs(v[1] - start_y) <= SAME_FLOOR_TOL_M] or views
+        view = min(near, key=lambda v: math.dist(v, position[:3])) if near else None
+        out.append({"position": [float(v) for v in position[:3]], "same_floor": same, "view": view})
     return out
 
 

@@ -264,9 +264,11 @@ def test_goal_objects_and_gt_env():
            "object_category": "bed",
            "goals": [{"position": [1.0, 0.5, 2.0], "view_points": [{"agent_state": {"position": [1, 0, 1]}}]}]}
     e = ep_mod.normalise(raw)
-    assert e["goal_objects"] == [{"position": [1.0, 0.5, 2.0], "same_floor": True}] and len(e["goals"]) == 2
+    assert e["goal_objects"] == [{"position": [1.0, 0.5, 2.0], "same_floor": True, "view": [1.0, 0.0, 1.0]}]
+    assert len(e["goals"]) == 2
     env = run_mod.spawn_env(e)
-    assert _json.loads(env["FEED_GT_TARGETS"]) == {"category": "bed", "objects": [[1.0, 0.5, 2.0]]}
+    assert _json.loads(env["FEED_GT_TARGETS"]) == {"category": "bed", "objects": [[1.0, 0.5, 2.0]],
+                                                   "views": [[1.0, 0.0, 1.0]]}
 
 
 # 2026-12-03 WangZX: same-floor filter -- an episode counts when one goal object has a view point at the start height

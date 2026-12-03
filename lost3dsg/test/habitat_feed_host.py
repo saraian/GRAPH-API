@@ -469,6 +469,8 @@ _GT_TARGETS = None
 # 2026-12-03 WangZX: fallback for runs not started by the OVON runner -- the feed's ground-truth bbox catalog
 # (semantic annotation, val scenes) and the storey the floor guard holds; set in main()
 _GT_FALLBACK = {"catalog": None, "floor_guard": None}
+_GT_HAB = {"objects": [], "views": []}     # habitat-frame centres and view points of the served objects
+_GT_VIEW_CACHE = {}
 
 
 def _norm_category(text):
@@ -484,6 +486,7 @@ def _gt_targets_from_catalog():
     if not want or not catalog:
         return out
     floor = getattr(guard, "floor_y", None)
+    hab = []
     for item in catalog:
         if _norm_category(item.get("category_name")) != want:
             continue
@@ -492,7 +495,33 @@ def _gt_targets_from_catalog():
             continue
         ros = habitat_pose_to_ros((low + high) / 2.0)[0]
         out["objects"].append([round(float(v), 3) for v in ros[:3]])
+        hab.append([float(v) for v in (low + high) / 2.0])
+    _GT_HAB.update(objects=hab, views=[None] * len(hab))
     return out
+
+
+def _gt_view_jpeg(i):
+    """JPEG of GT object i rendered by the auxiliary capture camera (simulator thread, agent untouched)."""
+    _gt_targets()
+    objects, views = _GT_HAB["objects"], _GT_HAB["views"]
+    if not 0 <= i < len(objects):
+        return None
+    key = (i, tuple(round(v, 3) for v in objects[i]))
+    if key in _GT_VIEW_CACHE:
+        return _GT_VIEW_CACHE[key]
+    guard = _GT_FALLBACK["floor_guard"]
+    command = {"action": "gt_view", "position": objects[i], "view": views[i],
+               "floor_y": getattr(guard, "floor_y", None)}
+    done = threading.Event()
+    item = {"command": command, "done": done, "result": None}
+    CTRL.object_commands.append(item)
+    if not done.wait(timeout=8.0):
+        item["cancelled"] = True
+        return None
+    jpeg = (item["result"] or {}).get("jpeg")
+    if jpeg:
+        _GT_VIEW_CACHE[key] = jpeg
+    return jpeg
 
 
 def _gt_targets():
@@ -506,9 +535,12 @@ def _gt_targets():
             try:
                 doc = json.loads(raw)
                 out["category"] = doc.get("category")
-                for p in doc.get("objects") or []:
-                    ros = habitat_pose_to_ros(np.asarray(p[:3], dtype=np.float64))[0]
+                hab = [[float(v) for v in p[:3]] for p in doc.get("objects") or []]
+                for p in hab:
+                    ros = habitat_pose_to_ros(np.asarray(p, dtype=np.float64))[0]
                     out["objects"].append([round(float(v), 3) for v in ros[:3]])
+                views = list(doc.get("views") or [])
+                _GT_HAB.update(objects=hab, views=(views + [None] * len(hab))[:len(hab)])
             except (ValueError, TypeError, IndexError) as exc:
                 out["error"] = f"FEED_GT_TARGETS unusable: {exc}"
         _GT_TARGETS = out
@@ -855,6 +887,23 @@ class CtrlHandler(BaseHTTPRequestHandler):
         # 2026-12-03 WangZX: ground-truth goal objects (FEED_GT_TARGETS from the OVON runner), BEV display only
         elif path == "/gt_targets":
             self._json(_gt_targets())
+        # 2026-12-03 WangZX: rendered view of GT object i (BEV hover), from the simulator thread
+        elif path == "/gt_view":
+            try:
+                jpeg = _gt_view_jpeg(int(q.get("i", "0")))
+            except (TypeError, ValueError) as exc:
+                jpeg, why = None, str(exc)
+            else:
+                why = "no such object or no view"
+            if not jpeg:
+                self._json({"success": False, "message": why}, code=404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(jpeg)
         elif path == "/logs":
             self._json({"logs": list(_log_ring)})
         elif path == "/object_catalog":
@@ -1185,11 +1234,53 @@ class DynamicObjectController:
                     zlib.compress(rgb.tobytes(), level=1)).decode("ascii"),
                 "rgb_width": int(rgb.shape[1]), "rgb_height": int(rgb.shape[0])}
 
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: BEV hover image of a ground-truth goal object: the capture camera at the object's view point (OVON),
+    #         or at a navigable point 1.2-1.8 m from it on the current storey, 1.25 m up, looking at its centre.
+    #         Same camera and restore path as `capture`; the agent and its sensors are not moved. Returns a
+    #         JPEG (max 480 px wide) in "jpeg" (bytes; never serialised as JSON).
+    # *****
+    def gt_view(self, command):
+        center = np.asarray(command["position"], dtype=np.float64)
+        floor = command.get("floor_y")
+        floor = float(floor) if floor is not None else float(center[1]) - 0.5
+        eye = None
+        if command.get("view") is not None:
+            eye = np.asarray(command["view"], dtype=np.float64) + np.array([0.0, 1.25, 0.0])
+        else:
+            pf = self.sim.pathfinder
+            for radius in (1.5, 1.2, 1.8, 2.2):
+                for k in range(12):
+                    a = 2.0 * math.pi * k / 12
+                    want = np.array([center[0] + radius * math.cos(a), floor, center[2] + radius * math.sin(a)])
+                    got = np.asarray(pf.snap_point(want), dtype=np.float64) if pf.is_loaded else want
+                    if (np.all(np.isfinite(got)) and abs(got[1] - floor) < 0.35
+                            and math.hypot(got[0] - want[0], got[2] - want[2]) < 0.4):
+                        eye = got + np.array([0.0, 1.25, 0.0])
+                        break
+                if eye is not None:
+                    break
+        if eye is None:
+            raise ValueError("no navigable point near the object to view it from")
+        shot = self.capture({"position": [float(v) for v in center], "capture_eye": [float(v) for v in eye]})
+        rgb = np.frombuffer(zlib.decompress(base64.b64decode(shot["rgb_zlib"])), dtype=np.uint8).reshape(
+            shot["rgb_height"], shot["rgb_width"], 3)
+        import cv2
+        scale = min(1.0, 480.0 / rgb.shape[1])
+        if scale < 1.0:
+            rgb = cv2.resize(rgb, (int(rgb.shape[1] * scale), int(rgb.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+        ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            raise RuntimeError("JPEG encoding failed")
+        return {"success": True, "action": "gt_view", "jpeg": enc.tobytes()}
+
     def execute(self, command):
         action = str(command.get("action", "")).lower()
         try:
             handler = {"spawn": self.spawn, "move": self.move,
-                       "remove": self.remove, "capture": self.capture}.get(action)
+                       "remove": self.remove, "capture": self.capture, "gt_view": self.gt_view}.get(action)
             if handler is None:
                 raise ValueError(f"unsupported object action {action!r}")
             result = handler(command)
