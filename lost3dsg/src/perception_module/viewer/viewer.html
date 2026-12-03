@@ -4655,7 +4655,7 @@
       // Date: 2026-12-03
       // Editor: WangZX
       // Remark: Ground-truth goal objects of an OVON episode (the dashboard's /gt_targets, from the runner via
-      //         the feed; neither the bridge nor any ROS node carries them): a green dashed ring with a cross and "GT <category>". Objects more than
+      //         the feed; neither the bridge nor any ROS node carries them): a red dashed ring with a cross (2026-12-03: red, green was too close to the object boxes) and "GT <category>". Objects more than
       //         2 m above or more than 1 m below the robot base are on another storey and drawn faded.
       // *****
       const gtT = window.__gtTargets;            // polled from the dashboard's /gt_targets (pollGtTargets)
@@ -4668,7 +4668,7 @@
           const other = isFinite(agentZ) && o.length > 2 && (Number(o[2]) - agentZ > 2.0 || agentZ - Number(o[2]) > 1.0);
           ctx.save();
           ctx.globalAlpha = other ? 0.35 : 1.0;
-          ctx.strokeStyle = '#22c55e';
+          ctx.strokeStyle = '#ef4444';
           ctx.lineWidth = 2.5;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
@@ -4687,7 +4687,7 @@
           const w = ctx.measureText(txt).width + 6;
           ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
           ctx.fillRect(q[0] + 12, q[1] - 18, w, 13);
-          ctx.fillStyle = '#4ade80';
+          ctx.fillStyle = '#f87171';
           ctx.fillText(txt, q[0] + 15, q[1] - 8);
           ctx.restore();
         });
