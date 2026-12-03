@@ -391,6 +391,17 @@ task:
     # *****
     give_up_when_exhausted: true
     # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: Heading mode. fov: every candidate is scored per heading (12 x 30 deg; the CRMI beams inside the
+    #         camera's horizontal FOV + the objects visible from that heading) and keeps its best heading; the
+    #         robot turns to it on arrival and holds still heading_dwell_frames frames instead of a 360 deg scan.
+    #         The initial scan, scans in place, partial-path recovery scans and object approaches stay 360 deg.
+    #         scan360: the previous behaviour. Exploration always scans 360 deg.
+    # *****
+    heading_mode: fov
+    heading_dwell_frames: 6
+    # *****
     # Date: 2026-11-25
     # Editor: WangZX
     # Remark: HyLR anchor template cache (anchor_cache.py / anchor_template.py, design spec 2026-11-19).

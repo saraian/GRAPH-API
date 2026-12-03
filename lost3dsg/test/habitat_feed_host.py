@@ -69,7 +69,7 @@ import hm3d_ground_truth_manifest as _gt_manifest  # noqa: E402
 # Remark: Executor "primitive": pure-pursuit path follower (ROS-free). The habitat quaternion helper is imported
 #         where it is used, so test_ctrl_server's habitat_sim stub keeps working.
 # *****
-from path_follower import blocked_motion_contact, follow_step, progress_timed_out  # noqa: E402
+from path_follower import blocked_motion_contact, follow_step, heading_action, progress_timed_out  # noqa: E402
 # FullTurnDetector (scan_hook.py) counted a full turn for the SAMPLING tour, which turned in
 # 10-degree steps and had no idea when a circle closed. A schedule states its scan angle per
 # stop, so ScheduledTour fires the same hook from its own scan counter at :1597 and the
@@ -2102,6 +2102,11 @@ class RevisitState:
         self.phase = self.TRAVEL
         self.frames_travelled = 0
         self.scan_left = int(scan_frames)
+        # 2026-12-03 WangZX: ObjectNav heading mode -- turn to `yaw` (ROS map frame, radians) on arrival and
+        # hold still for scan_frames frames instead of turning them; None = the usual in-place scan
+        self.yaw = None
+        self.turned = False
+        self.turn_frames = 0
 
     def status(self):
         return {"phase": self.phase, "target_ros": list(self.target_ros),
@@ -2110,7 +2115,7 @@ class RevisitState:
                 "retrace": self.retrace,
                 "arrival_stamp": self.arrival_stamp,
                 "resume": self.resume, "snap_distance_m": round(self.snap_distance_m, 3),
-                "seq": self.seq}
+                "seq": self.seq, "yaw": self.yaw}
 
 
 # *****
@@ -2384,6 +2389,12 @@ class TaskExecutor:
                 return "unreachable"
         return None
 
+    def _ros_yaw(self, agent):
+        """The agent's heading in the ROS map frame (Habitat looks along -z; ROS yaw = atan2(-fx, -fz))."""
+        from habitat_sim.utils.common import quat_rotate_vector
+        fwd = quat_rotate_vector(agent.get_state().rotation, np.array([0.0, 0.0, -1.0]))
+        return math.atan2(-float(fwd[0]), -float(fwd[2]))
+
     def planned_path_ros(self, agent):
         """Remaining primitive path from the robot, as ROS [x, y, z] points; [] when not travelling."""
         r = self.revisit
@@ -2427,8 +2438,11 @@ class TaskExecutor:
                     r.partial_scan_count += 1
                     r.partial_resume = True
                     r.phase = RevisitState.SCAN
-                    r.scan_left = r.scan_frames
-                    self.scan_left = r.scan_frames
+                    # 2026-12-03 WangZX: a recovery scan at the edge of mapped space stays a full turn in
+                    # heading mode, where scan_frames is only the dwell at the goal
+                    frames = REVISIT_SCAN_FRAMES if r.yaw is not None else r.scan_frames
+                    r.scan_left = frames
+                    self.scan_left = frames
                     return
                 self.leg["why"] = "frontier still unreachable after partial-path recovery"
                 verdict = "unreachable"
@@ -2452,12 +2466,30 @@ class TaskExecutor:
                                 r.seq)
             scan.phase = RevisitState.SCAN
             scan.retrace = getattr(r, "retrace", False)
+            scan.yaw = r.yaw
             scan.arrival_stamp = r.arrival_stamp
             scan.frames_travelled = self.leg["frames"]
             self.scan_left = r.scan_frames
             self.revisit = scan
             return
-        agent.act("turn_left")
+        # *****
+        # Date: 2026-12-03
+        # Editor: WangZX
+        # Remark: Heading mode: turn the short way to the requested heading (bounded to one full turn), then
+        #         stand still for the remaining scan frames (the dwell); a partial-path recovery scan turns.
+        # *****
+        if r.yaw is not None and not r.partial_resume:
+            if not r.turned:
+                action = heading_action(self._ros_yaw(agent), r.yaw, TURN_STEP_DEG)
+                if action is not None and r.turn_frames < int(round(360.0 / TURN_STEP_DEG)):
+                    agent.act(action)
+                    r.turn_frames += 1
+                    return
+                r.turned = True
+                print(f"[feed] TASK goto #{r.seq}: heading {math.degrees(r.yaw):.0f} deg after "
+                      f"{r.turn_frames} turn frames; dwell {self.scan_left} frames", flush=True)
+        else:
+            agent.act("turn_left")
         self.scan_left -= 1
         r.scan_left = self.scan_left
         if self.scan_left <= 0:
@@ -2466,6 +2498,7 @@ class TaskExecutor:
                                        r.saved_tour_i, r.snap_distance_m, r.seq,
                                        r.partial_scan_count)
                 resumed.frames_travelled = r.frames_travelled
+                resumed.yaw = r.yaw
                 self.leg = {"frames": 0}
                 self.path_ros = []
                 self.path_partial = False
@@ -2920,6 +2953,13 @@ def main(sim=None, session_context=None, runtime=None):
         revisit = tour.start_revisit(target, ros, scan, resume, snap_distance)
         if retrace and revisit is not None:
             revisit.retrace = True
+        # 2026-12-03 WangZX: ObjectNav heading mode -- turn to this ROS-frame yaw on arrival, then dwell
+        if revisit is not None and p.get("yaw") not in (None, ""):
+            try:
+                yaw = float(p.get("yaw"))
+                revisit.yaw = yaw if math.isfinite(yaw) else None
+            except (TypeError, ValueError):
+                revisit.yaw = None
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

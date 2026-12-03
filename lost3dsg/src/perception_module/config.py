@@ -692,6 +692,8 @@ _DEFAULTS = {
                       "direct_pursuit": True, "direct_min_progress_m": 0.5,
                       # 2026-12-03 WangZX: end the task as soon as nothing selectable is left (event-based)
                       "give_up_when_exhausted": True,
+                      # 2026-12-03 WangZX: heading mode (fov | scan360) and the dwell at the heading
+                      "heading_mode": "fov", "heading_dwell_frames": 6,
                       # *****
                       # Date: 2026-11-25
                       # Editor: WangZX

@@ -103,3 +103,17 @@ def follow_step(pose_xy, yaw, path, params=None):
     if err < -half:
         return "turn_right", pts
     return "move_forward", pts
+
+
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: ObjectNav heading mode: the in-place turn toward a requested heading (map-frame yaws, radians,
+#         counter-clockwise positive like Habitat's turn_left). Returns "turn_left", "turn_right", or None once
+#         the heading is within half a turn step.
+# *****
+def heading_action(yaw, target_yaw, step_deg):
+    diff = (float(target_yaw) - float(yaw) + math.pi) % (2.0 * math.pi) - math.pi
+    if abs(diff) <= math.radians(float(step_deg)) / 2.0:
+        return None
+    return "turn_left" if diff > 0 else "turn_right"

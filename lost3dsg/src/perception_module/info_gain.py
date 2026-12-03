@@ -72,7 +72,29 @@ DEFAULT_GAIN_PARAMS = {
     "stop_prob": 1e-3,             # cells the beam reaches with lower probability are skipped
     "dedup_cells": True,
     "beam_batch": 30,
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: Heading mode (ObjectNav, task.objectnav.heading_mode). "scan360" scores the 360 deg scan the
+    #         robot makes at every stop (unchanged). "fov" also scores heading_yaws headings per candidate:
+    #         the geometric gain of the beams inside the camera's horizontal FOV around each heading and the
+    #         semantic score of the objects visible from it; the candidate keeps its best heading (best_yaw)
+    #         and that heading's utility, and the robot turns to it instead of scanning.
+    # *****
+    "heading_mode": "scan360",
+    "heading_yaws": 12,
+    "hfov_deg": 90.0,
 }
+
+
+def heading_angles(n):
+    """n headings in the map frame (radians, counter-clockwise from +x), 0 first."""
+    n = max(1, int(n))
+    return [2.0 * math.pi * k / n for k in range(n)]
+
+
+def _angle_diff(a, b):
+    return abs((a - b + math.pi) % (2.0 * math.pi) - math.pi)
 
 OBJECT_NAV_OBSERVATION_MAX_AGE_S = 20.0
 
@@ -249,8 +271,12 @@ class GeometricGain:
         lx, ly = c * dx + s * dy, -s * dx + c * dy
         return ly / self.cell, lx / self.cell
 
-    def evaluate(self, viewpoint_xy):
-        """Gain in bits at a viewpoint (map-frame metres). Requires set_grid() first."""
+    def evaluate(self, viewpoint_xy, headings=None, hfov_deg=90.0):
+        """Gain in bits at a viewpoint (map-frame metres). Requires set_grid() first.
+
+        2026-12-03 WangZX: with `headings` (map-frame yaws, radians) returns (total, [gain per heading]):
+        each cell's information is credited to the beam that reaches it with the most, and a heading sums
+        the beams within +-hfov/2 of it. The 360 deg total is unchanged."""
         p = self.p
         H, W = self.rows.shape
         o_rc = self._origin_rc(viewpoint_xy)
@@ -258,7 +284,7 @@ class GeometricGain:
         angles = np.linspace(0.0, 2 * math.pi, int(p["n_beams"]), endpoint=False)
         rays = [ray_cells(o_rc, a, n_steps, 0.5) for a in angles]
         L = max(1, max(len(r[0]) for r in rays))
-        keys_all, mi_all = [], []
+        keys_all, mi_all, beam_all = [], [], []
         batch = max(1, int(p["beam_batch"]))
         for s in range(0, len(rays), batch):
             chunk = rays[s:s + batch]
@@ -277,16 +303,34 @@ class GeometricGain:
             keep = I > 0
             keys_all.append((rr[keep] + 100000) * 1000003 + (cc[keep] + 100000))
             mi_all.append(I[keep])
+            beam_all.append(np.broadcast_to(np.arange(s, s + B)[:, None], (B, L))[keep])
         keys = np.concatenate(keys_all) if keys_all else np.zeros(0, np.int64)
         mis = np.concatenate(mi_all) if mi_all else np.zeros(0)
+        beams = np.concatenate(beam_all) if beam_all else np.zeros(0, np.int64)
+        per_heading = headings is not None
         if not len(mis):
-            return 0.0
+            return (0.0, [0.0] * len(headings)) if per_heading else 0.0
         if p["dedup_cells"]:
             uniq, inv = np.unique(keys, return_inverse=True)
             best = np.zeros(len(uniq))
             np.maximum.at(best, inv, mis)
-            return float(best.sum())
-        return float(mis.sum())
+            total = float(best.sum())
+            if not per_heading:
+                return total
+            # the entry holding each cell's maximum keeps the cell (first such entry on ties)
+            order = np.lexsort((-mis, inv))
+            first = np.ones(len(order), bool)
+            first[1:] = inv[order][1:] != inv[order][:-1]
+            mis, beams = mis[order][first], beams[order][first]
+        else:
+            total = float(mis.sum())
+            if not per_heading:
+                return total
+        per_beam = np.bincount(beams, weights=mis, minlength=len(angles))
+        world = angles + float(self.info.yaw)              # beam angles are in the grid frame
+        half = math.radians(float(hfov_deg)) / 2.0
+        gains = [float(per_beam[[_angle_diff(a, h) <= half for a in world]].sum()) for h in headings]
+        return total, gains
 
 
 class SemanticGain:
@@ -660,13 +704,17 @@ def _map_occludes(origin, point, box, grid, info, threshold=65):
         return False
 
 
-def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False):
+def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False, headings=None):
     """Return persistent object nodes visible in at least one pose of a 360-degree scan.
 
     The camera is modelled with its configured HFOV/pitch and a panoramic sequence of yaw poses.
     A target is included when part of its 3D AABB projects inside the image and a ray to that
     visible part is not blocked by known occupied map cells or another scene-graph object's AABB.
     This is a geometric first pass; the camera pans through a full 360-degree scan.
+
+    2026-12-03 WangZX: with `headings` (map-frame yaws, radians) the camera takes exactly those poses, and
+    each visible row carries "headings": the indices of the headings it is visible from. The occlusion by
+    other objects' boxes does not depend on the yaw, so it is computed once per point (lazily).
     """
     camera = camera or {}
     try:
@@ -720,6 +768,7 @@ def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False)
         if distance > max_range:
             continue
         seen = False
+        seen_headings = set()
         for point in points:
             ray = tuple(point[i] - origin[i] for i in range(3))
             rng = math.sqrt(sum(v * v for v in ray))
@@ -728,7 +777,10 @@ def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False)
             if _map_occludes(origin, point, bounds, camera.get("grid"), camera.get("grid_info"),
                              camera.get("occ_thresh", 65)):
                 continue
-            for yaw in (i * yaw_step for i in range(int(math.ceil(2 * math.pi / yaw_step)))):
+            yaws = (list(enumerate(headings)) if headings is not None
+                    else [(None, i * yaw_step) for i in range(int(math.ceil(2 * math.pi / yaw_step)))])
+            blocked = None
+            for k, yaw in yaws:
                 # Camera optical axes: forward is horizontal yaw with the configured down pitch.
                 forward = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw),
                            math.sin(pitch))
@@ -742,13 +794,17 @@ def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False)
                 py = sum(ray[i] * up[i] for i in range(3)) / z
                 if abs(px) > math.tan(hfov / 2) or abs(py) > math.tan(vfov / 2):
                     continue
-                blocked = any(other is not obj and
-                              _ray_box_hit(origin, point, other_box)
-                              for other, other_box, _, _ in rows)
-                if not blocked:
-                    seen = True
+                if blocked is None:
+                    blocked = any(other is not obj and
+                                  _ray_box_hit(origin, point, other_box)
+                                  for other, other_box, _, _ in rows)
+                if blocked:
+                    break                                     # the same for every yaw of this point
+                seen = True
+                if k is None:
                     break
-            if seen:
+                seen_headings.add(k)
+            if seen and headings is None:
                 break
         if seen:
             row = {"object_id": obj.get("object_id"), "label": obj.get("label", ""),
@@ -756,6 +812,8 @@ def objects_in_camera_view(viewpoint, objects, camera=None, include_nodes=False)
                    "distance_m": round(distance, 3)}
             if include_nodes:
                 row["_node"] = obj
+            if headings is not None:
+                row["headings"] = sorted(seen_headings)
             visible.append(row)
     return visible
 
@@ -1005,11 +1063,19 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
     robot = frontier_payload.get("robot")
     use_sem = semantic is not None and p["w_sem"] != 0.0
     semantic_context = context or {}
+    # 2026-12-03 WangZX: heading mode (see DEFAULT_GAIN_PARAMS heading_mode)
+    fov_mode = str(p.get("heading_mode") or "scan360") == "fov"
+    headings = heading_angles(p.get("heading_yaws", 12)) if fov_mode else None
+    hfov = float((semantic_context.get("camera") or {}).get("hfov_deg") or p.get("hfov_deg", 90.0))
     semantic_context.setdefault("room_min_target_samples", p.get("room_min_target_samples", 30))
     out = []
     for fr in frontier_payload.get("frontiers") or []:
-        g = geo.evaluate(fr["viewpoint"])
+        if fov_mode:
+            g, g_heading = geo.evaluate(fr["viewpoint"], headings, hfov)
+        else:
+            g = geo.evaluate(fr["viewpoint"])
         s = 0.0
+        s_heading = None
         d = candidate_distance(fr, robot)
         room_gain, room_evidence = 0.0, None
         room_prior = semantic_context.get("room_prior")
@@ -1037,7 +1103,7 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
             camera = dict(semantic_context.get("camera") or {})
             camera["grid"], camera["grid_info"] = grid, info
             visible = objects_in_camera_view(fr["viewpoint"], semantic_context["objects"], camera,
-                                             include_nodes=use_sem)
+                                             include_nodes=use_sem, headings=headings)
             # *****
             # Date: 2026-11-25
             # Editor: WangZX
@@ -1051,10 +1117,42 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
                 s, candidate["visible_objects"] = semantic.score_visible_objects(visible, semantic_context)
             else:
                 candidate["visible_objects"] = visible
+            # *****
+            # Date: 2026-12-03
+            # Editor: WangZX
+            # Remark: Heading mode: the semantic score per heading uses only the objects visible from it; the
+            #         anchor's region base (unexplored prior, the viewpoint's own room) does not depend on the
+            #         heading and comes with every call of score_viewpoint.
+            # *****
+            if fov_mode and use_sem:
+                s_heading = []
+                for k in range(len(headings)):
+                    seen = [r for r in visible if k in (r.get("headings") or ())]
+                    if hasattr(semantic, "score_viewpoint"):
+                        s_heading.append(semantic.score_viewpoint(fr["viewpoint"], seen, semantic_context)[0])
+                    else:
+                        s_heading.append(semantic.score_visible_objects(seen, semantic_context)[0])
+                for row in candidate.get("visible_objects") or []:
+                    row.pop("headings", None)
+            for row in visible:
+                row.pop("headings", None)
+        if fov_mode and s_heading is None and use_sem and hasattr(semantic, "score_viewpoint"):
+            # no object list yet: the region base alone, the same for every heading
+            s_heading = [semantic.score_viewpoint(fr["viewpoint"], [], semantic_context)[0]] * len(headings)
+        reachable = bool(fr.get("reachable"))
+        if fov_mode:
+            s_heading = s_heading or [0.0] * len(headings)
+            u_heading = [utility(gk, sk + room_gain, d, reachable, p) for gk, sk in zip(g_heading, s_heading)]
+            k = max(range(len(headings)), key=lambda i: u_heading[i])
+            candidate.update(best_yaw=round(headings[k], 4), geo_gain_360_bits=round(g, 3),
+                             geo_gain_bits=round(g_heading[k], 3),
+                             heading_utilities=[round(u, 4) for u in u_heading])
+            s = s_heading[k]
         semantic_gain = s + room_gain
         candidate["sem_gain"] = round(semantic_gain, 4)
         candidate["lost_sem_gain"] = round(s, 4)
-        candidate["utility"] = round(utility(g, semantic_gain, d, bool(fr.get("reachable")), p), 4)
+        g_used = g_heading[k] if fov_mode else g
+        candidate["utility"] = round(utility(g_used, semantic_gain, d, reachable, p), 4)
         out.append(candidate)
     out.sort(key=lambda c: c["utility"], reverse=True)
     for rank, c in enumerate(out):
@@ -1062,5 +1160,6 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
     return {"candidates": out, "best_id": out[0]["id"] if out else None,
             "compute_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "frontier_stamp": frontier_payload.get("stamp"),
+            "heading_mode": "fov" if fov_mode else "scan360",
             "weights": {"w_geo": p["w_geo"], "w_sem": p["w_sem"],
                         "room_min_target_samples": p.get("room_min_target_samples", 30)}}

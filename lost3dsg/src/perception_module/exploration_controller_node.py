@@ -303,6 +303,16 @@ def _node_class():
             self.give_up_when_exhausted = bool(objectnav.get("give_up_when_exhausted", True))
             self.gave_up = False
             self.viewpoints_need_utility = bool(acfg.get("viewpoints_need_utility", True))   # 2026-12-03
+            # *****
+            # Date: 2026-12-03
+            # Editor: WangZX
+            # Remark: ObjectNav heading mode: a candidate goto carries the candidate's best_yaw; the feed turns
+            #         to it on arrival and holds still for heading_dwell_frames instead of scanning 360 deg. The
+            #         initial scan, scans in place, recovery and object approaches keep the full scan.
+            # *****
+            self.heading_mode = (str(objectnav.get("heading_mode") or "fov")
+                                 if self.task_mode == "ObjectNav" else "scan360")
+            self.heading_dwell_frames = max(1, int(objectnav.get("heading_dwell_frames", 6)))
             # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
             self.observation_max_age = float(objectnav.get(
                 "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
@@ -913,7 +923,7 @@ def _node_class():
                 return False
             if (now - self.last_plan >= NAV2_RETARGET_INTERVAL_S
                     and received - proposal[1] >= NAV2_RETARGET_STABLE_S
-                    and self.send_goto(robot, best["viewpoint"], best["id"])):
+                    and self.goto_candidate(robot, best)):
                 self.nav2_replaced_targets.append(tuple(target))
                 self.nav2_follower.sync(None)
                 self.get_logger().info(f"goto #{active['seq']}: updating goal to frontier {best['id']}")
@@ -1117,7 +1127,7 @@ def _node_class():
             vp = pick["viewpoint"]
             if pick.get("source") == "pose_graph_view":
                 self.graph_goal_targets.add((round(float(vp[0]), 1), round(float(vp[1]), 1)))
-            self.send_goto(robot, vp, pick.get("id"))
+            self.goto_candidate(robot, pick)
 
         # *****
         # Date: 2026-12-01
@@ -1228,10 +1238,21 @@ def _node_class():
             self.state.update(phase="blocked", candidate_id=None,
                               message="AUTO: no selectable frontiers after recovery; waiting for new candidates")
 
-        def send_goto(self, robot, xy, cid, retrace=False):
+        def goto_candidate(self, robot, cand):
+            """Goto to a ranked candidate; in heading mode with its best heading (2026-12-03 WangZX)."""
+            yaw = cand.get("best_yaw")
+            if getattr(self, "heading_mode", "scan360") == "fov" and isinstance(yaw, (int, float)):
+                return self.send_goto(robot, cand["viewpoint"], cand.get("id"), yaw=float(yaw),
+                                      dwell=self.heading_dwell_frames)
+            return self.send_goto(robot, cand["viewpoint"], cand.get("id"))
+
+        def send_goto(self, robot, xy, cid, retrace=False, yaw=None, dwell=None):
             params = {"act": "goto", "x": f"{xy[0]:.3f}", "y": f"{xy[1]:.3f}", "z": f"{robot[2]:.3f}"}
             if retrace:
                 params["retrace"] = 1
+            if yaw is not None:                         # 2026-12-03 WangZX: heading mode
+                params["yaw"] = f"{yaw:.4f}"
+                params["amount"] = int(dwell or 1)
             q = urllib.parse.urlencode(params)
             try:
                 result = self._http("/action?" + q)
@@ -1247,8 +1268,11 @@ def _node_class():
             self.sent_at = time.monotonic()
             self.goto_end = time.monotonic() + 1e6
             self.state.update(candidate_id=cid, target=[round(xy[0], 2), round(xy[1], 2)],
+                              target_yaw=None if yaw is None else round(float(yaw), 4),
                               message=f"AUTO: goto {'F%s' % cid if cid is not None else 'here'}")
             description = f"F{cid}" if cid is not None else "recovery waypoint"
+            if yaw is not None:
+                description += f", heading {math.degrees(yaw):.0f} deg, dwell {int(dwell or 1)} frames"
             if retrace:
                 description = "local retrace"
             elif cid is None and math.dist(robot[:2], xy[:2]) <= self.goal_tol:

@@ -395,3 +395,18 @@ def test_give_up_off_keeps_recovering():
     c.give_up_when_exhausted, c.nav2_idle_scan = False, (0.0, 0.0)
     c.auto_step((0.0, 0.0, 0.0))
     assert not c.gave_up and c.actions == [("goto", None)]
+
+
+# 2026-12-03 WangZX: heading mode -- candidate gotos carry the best heading and the dwell
+def test_goto_candidate_sends_heading_only_in_fov_mode():
+    c = _controller()
+    calls = []
+    c.send_goto = lambda robot, xy, cid, retrace=False, yaw=None, dwell=None: calls.append((cid, yaw, dwell)) or True
+    c.heading_dwell_frames = 6
+    cand = {"id": 4, "viewpoint": [1.0, 2.0], "best_yaw": 1.5708}
+    c.heading_mode = "fov"
+    c.goto_candidate((0.0, 0.0, 0.0), cand)
+    c.goto_candidate((0.0, 0.0, 0.0), {"id": 5, "viewpoint": [1.0, 2.0]})       # no heading: full scan
+    c.heading_mode = "scan360"
+    c.goto_candidate((0.0, 0.0, 0.0), cand)
+    assert calls == [(4, 1.5708, 6), (5, None, None), (4, None, None)]

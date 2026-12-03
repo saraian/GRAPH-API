@@ -157,6 +157,16 @@ def _node_class():
             # *****
             if not (self.task_mode == "ObjectNav" and self.objectnav_target):
                 self.params["w_sem"] = 0.0
+            # *****
+            # Date: 2026-12-03
+            # Editor: WangZX
+            # Remark: ObjectNav heading mode (task.objectnav.heading_mode fov | scan360): candidates are scored
+            #         per heading and carry best_yaw. Exploration keeps the 360 deg scan.
+            # *****
+            self.heading_mode = (str(objectnav_cfg.get("heading_mode") or "fov")
+                                 if self.task_mode == "ObjectNav" else "scan360")
+            self.params["heading_mode"] = self.heading_mode
+            self.params["hfov_deg"] = float((cfg.get("habitat") or {}).get("hfov", 90.0))
             self.world = (cfg.get("tf") or {}).get("world_frame", "map")
             self.map_topic = (cfg.get("bev") or {}).get("map_topic", "/rtabmap/map")
             self.active = self.enabled and self.task_mode != "Building"
@@ -616,7 +626,18 @@ def _node_class():
             import anchor_template as at
             camera = dict(self.sem_context.get("camera") or {}, z_m=cam_z, max_range_m=self.removal_range,
                           grid=grid, grid_info=gi)
-            for row in objects_in_camera_view(robot_xy, self.sem_context.get("objects"), camera):
+            # 2026-12-03 WangZX: heading mode turns to one heading instead of scanning, so only the carriers in
+            # the camera's view at the robot's current yaw are checked (360 deg would zero unseen carriers)
+            headings = None
+            if self.heading_mode == "fov":
+                yaw = self.robot_yaw()
+                if yaw is None:
+                    return
+                headings = [yaw]
+            for row in objects_in_camera_view(robot_xy, self.sem_context.get("objects"), camera,
+                                              headings=headings):
+                if headings is not None and not row.get("headings"):
+                    continue
                 if at.bind_carrier(row.get("label", "")) and row.get("object_id"):
                     self.anchor_gain.checked.add(row["object_id"])
 
@@ -726,6 +747,15 @@ def _node_class():
         # Remark: Absolute map-frame camera height, or None when TF has neither the camera nor the base yet.
         #         Frontier viewpoints are on the robot's floor, so the robot's camera height is used for all.
         # *****
+        def robot_yaw(self):
+            """Map-frame yaw of the base (2026-12-03 WangZX: heading mode), None without TF."""
+            from rclpy.time import Time
+            try:
+                q = self.tf_buffer.lookup_transform(self.world, self.base_frame, Time()).transform.rotation
+            except Exception:
+                return None
+            return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
         def camera_z(self):
             from rclpy.time import Time
             try:

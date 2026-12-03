@@ -4521,6 +4521,33 @@
             ctx.strokeStyle = '#facc15';
             ctx.lineWidth = 3;
             ctx.stroke();
+            // *****
+            // Date: 2026-12-03
+            // Editor: WangZX
+            // Remark: ObjectNav heading mode: an arrow from the chosen candidate along the heading the robot
+            //         will turn to (exploration_status.target_yaw, map frame), only while that goto is active.
+            //         Drawn in the same map->canvas transform as the ring, so the BEV rotation applies to it.
+            // *****
+            const tyaw = Number(xst && xst.target_yaw);
+            if (xTarget && xst && xst.target_yaw !== null && xst.target_yaw !== undefined && isFinite(tyaw)) {
+              const len = 0.9;                                    // metres
+              const tx = cx + (vp[0] + len * Math.cos(tyaw) - ax) * scale;
+              const ty = cy + (vp[1] + len * Math.sin(tyaw) - az) * scale;
+              const ang = Math.atan2(ty - vy, tx - vx), head = Math.max(6, 0.25 * len * scale);
+              ctx.beginPath();
+              ctx.moveTo(vx, vy);
+              ctx.lineTo(tx, ty);
+              ctx.strokeStyle = '#facc15';
+              ctx.lineWidth = 3;
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.moveTo(tx, ty);
+              ctx.lineTo(tx - head * Math.cos(ang - 0.45), ty - head * Math.sin(ang - 0.45));
+              ctx.lineTo(tx - head * Math.cos(ang + 0.45), ty - head * Math.sin(ang + 0.45));
+              ctx.closePath();
+              ctx.fillStyle = '#facc15';
+              ctx.fill();
+            }
           }
           if (!best) {
             const hq = bevRotateScreen(vx, vy, cx, cy);

@@ -154,3 +154,54 @@ def test_visibility_uses_absolute_camera_height():
     seen = objects_in_camera_view((0.0, 0.0), [chair], dict(cam, z_m=-1.1))
     assert [r["object_id"] for r in seen] == ["c"]
     assert objects_in_camera_view((0.0, 0.0), [chair], dict(cam, z_m=None)) == []   # None = old behaviour
+
+
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: ObjectNav heading mode: per-heading geometric gain, per-heading visibility, best_yaw of a candidate,
+#         and scan360 output unchanged.
+# *****
+def test_heading_gain_points_at_the_open_side_and_total_is_unchanged():
+    from info_gain import heading_angles
+    geo = GeometricGain()
+    geo.set_grid(_room(open_side=True), INFO)
+    total = geo.evaluate((5.7, 4.0))
+    headings = heading_angles(12)
+    total2, gains = geo.evaluate((5.7, 4.0), headings, 90.0)
+    assert math.isclose(total, total2, rel_tol=1e-9)
+    assert max(range(12), key=lambda k: gains[k]) in (11, 0, 1)                # east = +x = yaw 0
+    assert gains[0] > 3 * gains[6]                                             # west faces the known room
+    assert sum(gains) <= 3.0 * total + 1e-9                                    # 90 deg windows, 30 deg apart
+
+
+def test_visibility_per_heading():
+    from info_gain import heading_angles, objects_in_camera_view
+    chair = {"object_id": "c", "label": "chair",
+             "bbox": {"x_min": 1.0, "x_max": 1.5, "y_min": -0.25, "y_max": 0.25, "z_min": 0.0, "z_max": 0.9}}
+    cam = {"hfov_deg": 90.0, "vfov_deg": 73.7, "pitch_deg": 0.0, "z_m": 1.2, "max_range_m": 4.0}
+    rows = objects_in_camera_view((0.0, 0.0), [chair], cam, headings=heading_angles(12))
+    assert rows and 0 in rows[0]["headings"] and 6 not in rows[0]["headings"]
+    assert "headings" not in objects_in_camera_view((0.0, 0.0), [chair], cam)[0]
+
+
+def test_fov_candidates_carry_best_yaw_scan360_unchanged():
+    g = _room(open_side=True)
+    payload = {"stamp": 1.0, "robot": [4.0, 4.0], "frontiers": [
+        {"id": 0, "viewpoint": [5.7, 4.0], "reachable": True, "path_dist_m": 1.7}]}
+    base = evaluate_candidates(g, INFO, payload)
+    assert "best_yaw" not in base["candidates"][0] and base["heading_mode"] == "scan360"
+    fov = evaluate_candidates(g, INFO, payload, dict(DEFAULT_GAIN_PARAMS, heading_mode="fov"))
+    c = fov["candidates"][0]
+    assert fov["heading_mode"] == "fov" and len(c["heading_utilities"]) == 12
+    yaw = c["best_yaw"]
+    assert min(abs(yaw), abs(yaw - 2 * math.pi)) <= math.radians(30) + 1e-3
+    assert c["geo_gain_bits"] < c["geo_gain_360_bits"] and c["utility"] == max(c["heading_utilities"])
+
+
+def test_heading_action_turns_the_short_way():
+    from path_follower import heading_action
+    assert heading_action(0.0, math.radians(90), 10) == "turn_left"
+    assert heading_action(0.0, math.radians(-90), 10) == "turn_right"
+    assert heading_action(math.radians(170), math.radians(-170), 10) == "turn_left"   # across +-pi
+    assert heading_action(0.0, math.radians(4), 10) is None
