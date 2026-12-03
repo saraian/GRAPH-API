@@ -235,9 +235,11 @@ def spawn_env(episode):
     #         /gt_targets endpoint, which only the bridge's /bev_data reads; no ROS topic or node sees them.
     # *****
     env.pop("FEED_GT_TARGETS", None)
-    if episode.get("goal_objects"):
+    # same-floor goal objects only (2026-12-03 WangZX): the other storeys are out of scope for now
+    objects = [o["position"] for o in episode.get("goal_objects") or [] if o.get("same_floor") is not False]
+    if objects:
         env["FEED_GT_TARGETS"] = json.dumps({"category": episode.get("target"),
-                                             "objects": [[round(v, 3) for v in p] for p in episode["goal_objects"]]})
+                                             "objects": [[round(v, 3) for v in p] for p in objects]})
     return env
 
 
@@ -388,6 +390,19 @@ def cmd_run(args):
         episodes = [e for e in episodes if e["scene"] in wanted]
     if args.episode:
         episodes = _select_episodes(episodes, args.episode)
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: Same-floor episodes only (default): the pipeline runs on the start's storey, so an episode whose
+    #         every goal object is on another storey cannot be solved. --all-floors keeps them. Applied before
+    #         --one-per-scene, so a scene contributes its first same-floor episode.
+    # *****
+    if not args.all_floors:
+        before = len(episodes)
+        episodes = [e for e in episodes if ep_mod.same_floor(e)]
+        if before != len(episodes):
+            print(f"same-floor episodes only: {before - len(episodes)} of {before} skipped "
+                  f"(every goal object on another storey; --all-floors keeps them)")
     if args.one_per_scene:
         first = {}
         for episode in episodes:
@@ -406,6 +421,7 @@ def cmd_run(args):
             "episodes_file": str(Path(args.episodes).resolve()),
             "mode": args.mode, "repeats": args.repeats, "splits": args.splits,
             "executor": args.executor or "config default",
+            "floors": "all" if args.all_floors else "same floor as the start only",   # 2026-12-03 WangZX
             "distance": "euclidean", "d0": "episode geodesic_distance when present",
             "bundle_roots": [str(r) for r in roots]}
     rows = []
@@ -489,6 +505,8 @@ def main(argv=None):
     run.add_argument("--executor", default="", choices=("", "hybrid", "nav2", "primitive", "navmesh"),
                      help="ObjectNav motion executor; empty = task.executor of the config (hybrid)")
     run.add_argument("--local", default="", help="alternate config/local.yaml")
+    run.add_argument("--all-floors", action="store_true",
+                     help="also run episodes whose goal objects are all on another storey (default: skipped)")
     run.add_argument("--dry-run", action="store_true")
     run.set_defaults(func=cmd_run)
 

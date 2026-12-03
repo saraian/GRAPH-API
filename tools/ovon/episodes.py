@@ -143,9 +143,15 @@ def _positions_from_goals(goals):
 # *****
 # Date: 2026-12-03
 # Editor: WangZX
-# Remark: The goal objects' own centres (no view points), habitat frame, for the BEV ground-truth overlay only.
+# Remark: The goal objects' own centres (no view points), habitat frame, each with `same_floor`: the object has a
+#         view point (an agent position on the navmesh, so at floor level) within SAME_FLOOR_TOL_M of the start
+#         height; an object without view points is judged by its centre, 0.5 m below to 2.5 m above the start.
+#         Used for the same-floor episode filter and the BEV ground-truth overlay.
 # *****
-def _goal_objects(ep, goals_by_category=None):
+SAME_FLOOR_TOL_M = 0.5
+
+
+def _goal_objects(ep, goals_by_category=None, start_y=None):
     goals = [g for g in (ep.get("goals") or []) if isinstance(g, dict)]
     if not goals:
         scene = Path(str(ep.get("scene_id") or "")).name
@@ -154,9 +160,25 @@ def _goal_objects(ep, goals_by_category=None):
     out = []
     for goal in goals:
         position = goal.get("position") if isinstance(goal, dict) else None
-        if isinstance(position, (list, tuple)) and len(position) >= 3:
-            out.append([float(v) for v in position[:3]])
+        if not (isinstance(position, (list, tuple)) and len(position) >= 3):
+            continue
+        same = None
+        if start_y is not None:
+            heights = []
+            for view_point in goal.get("view_points") or []:
+                state = (view_point or {}).get("agent_state") or {}
+                point = state.get("position") or (view_point or {}).get("position")
+                if isinstance(point, (list, tuple)) and len(point) >= 2:
+                    heights.append(float(point[1]))
+            same = (any(abs(h - start_y) <= SAME_FLOOR_TOL_M for h in heights) if heights
+                    else -SAME_FLOOR_TOL_M <= float(position[1]) - start_y <= 2.5)
+        out.append({"position": [float(v) for v in position[:3]], "same_floor": same})
     return out
+
+
+def same_floor(episode):
+    """True when at least one goal object of the episode is on the start's storey (see _goal_objects)."""
+    return any(o.get("same_floor") for o in episode.get("goal_objects") or [])
 
 
 def _goal_positions(ep, goals_by_category=None):
@@ -205,7 +227,8 @@ def normalise(ep, index=0, goals_by_category=None):
         "start_rotation": [float(v) for v in (ep.get("start_rotation") or [0.0, 0.0, 0.0, 1.0])],
         "target": _target_category(ep),
         "goals": goals,
-        "goal_objects": _goal_objects(ep, goals_by_category),   # 2026-12-03 WangZX: BEV display only
+        # 2026-12-03 WangZX: goal object centres + same-floor flag (episode filter, BEV display only)
+        "goal_objects": _goal_objects(ep, goals_by_category, float(start[1])),
         "d0_hint": float(d0) if isinstance(d0, (int, float)) else None,
         "d0_source": d0_source,
         "success_distance": float(distance),

@@ -264,6 +264,22 @@ def test_goal_objects_and_gt_env():
            "object_category": "bed",
            "goals": [{"position": [1.0, 0.5, 2.0], "view_points": [{"agent_state": {"position": [1, 0, 1]}}]}]}
     e = ep_mod.normalise(raw)
-    assert e["goal_objects"] == [[1.0, 0.5, 2.0]] and len(e["goals"]) == 2
+    assert e["goal_objects"] == [{"position": [1.0, 0.5, 2.0], "same_floor": True}] and len(e["goals"]) == 2
     env = run_mod.spawn_env(e)
     assert _json.loads(env["FEED_GT_TARGETS"]) == {"category": "bed", "objects": [[1.0, 0.5, 2.0]]}
+
+
+# 2026-12-03 WangZX: same-floor filter -- an episode counts when one goal object has a view point at the start height
+def test_same_floor_episode_filter():
+    from tools.ovon import episodes as ep_mod
+    from tools.ovon import run_episodes as run_mod
+
+    def ep(view_y, centre_y=None):
+        goal = {"position": [1.0, centre_y if centre_y is not None else view_y + 0.5, 2.0]}
+        if centre_y is None:
+            goal["view_points"] = [{"agent_state": {"position": [1.0, view_y, 1.0]}}]
+        return ep_mod.normalise({"episode_id": 1, "scene_id": "hm3d/val/00800-x/x.basis.glb",
+                                 "start_position": [0.0, 0.1, 0.0], "object_category": "bed", "goals": [goal]})
+    assert ep_mod.same_floor(ep(0.2)) and not ep_mod.same_floor(ep(3.1))
+    assert ep_mod.same_floor(ep(None, centre_y=1.2)) and not ep_mod.same_floor(ep(None, centre_y=-2.5))
+    assert "FEED_GT_TARGETS" not in run_mod.spawn_env(ep(3.1))              # nothing on this storey to show
