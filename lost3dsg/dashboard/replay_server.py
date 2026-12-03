@@ -3495,6 +3495,26 @@ def _install_decision_reader(m, bundle: Path):
     _cached_records()          # warm the startup bundle, and print its counts as before
 
 
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: Shared by both dashboard assemblies: the running feed's /gt_targets (OVON ground-truth goal objects, BEV
+#         overlay only). The feed host comes from the same registry lookup that finds the bridge.
+# *****
+def _gt_targets_from_feed():
+    import urllib.request
+    discovered_bridge_port()
+    feed = _INPROC.get("feed_host")
+    if not feed:
+        return {"objects": [], "error": "no running feed found"}
+    try:
+        with urllib.request.urlopen(f"{feed}/gt_targets", timeout=0.5) as r:
+            doc = json.loads(r.read())
+        return doc if isinstance(doc, dict) else {"objects": []}
+    except Exception as exc:                      # noqa: BLE001 - an overlay, never an error page
+        return {"objects": [], "error": f"{type(exc).__name__}: {exc}"}
+
+
 def build_app(bundle: Path):
     os.environ["GRAPH_API_OUTPUT_DIR"] = str(bundle)
     _install_ros_stubs()
@@ -3516,16 +3536,10 @@ def build_app(bundle: Path):
     #         whose bridge names a GT token. Live mode only: a replay answers an empty set.
     # *****
     @m.app.get("/gt_targets")
-    def _gt_targets_live():
-        import urllib.request
-        if MODE["mode"] != "live" or not _INPROC.get("feed_host"):
+    def _gt_targets_inproc():
+        if MODE["mode"] != "live":
             return {"objects": []}
-        try:
-            with urllib.request.urlopen(f"{_INPROC['feed_host']}/gt_targets", timeout=0.5) as r:
-                doc = json.loads(r.read())
-            return doc if isinstance(doc, dict) else {"objects": []}
-        except Exception as exc:                  # noqa: BLE001 - an overlay, never an error page
-            return {"objects": [], "error": f"{type(exc).__name__}: {exc}"}
+        return _gt_targets_from_feed()
 
     # THE MEASURED FRAME PERIOD, IN REPLAY. The bridge computes it from frame arrivals; here
     # there are no arrivals, but the frames carry their own stamps, so the same number comes
@@ -4318,6 +4332,11 @@ def build_live_app(bundle: Path):
         return HTMLResponse(page)
 
     _install_launcher(app, _index, _bundles, lambda: bundle.name)
+
+    # 2026-12-03 WangZX: BEV ground-truth overlay straight from the feed, never through the bridge (a12)
+    @app.get("/gt_targets")
+    def _gt_targets_live():
+        return _gt_targets_from_feed()
 
     # --- the catch-all, registered LAST on purpose (see the docstring) ---------------
     @app.api_route("/{path:path}",

@@ -466,10 +466,39 @@ def habitat_pose_to_ros(position, quat_xyzw=(0.0, 0.0, 0.0, 1.0)):
 #         /gt_targets for the BEV overlay. Nothing in the feed's own logic reads it.
 # *****
 _GT_TARGETS = None
+# 2026-12-03 WangZX: fallback for runs not started by the OVON runner -- the feed's ground-truth bbox catalog
+# (semantic annotation, val scenes) and the storey the floor guard holds; set in main()
+_GT_FALLBACK = {"catalog": None, "floor_guard": None}
+
+
+def _norm_category(text):
+    t = " ".join(str(text or "").lower().replace("_", " ").replace("-", " ").split())
+    return t[:-1] if t.endswith("s") and not t.endswith("ss") else t
+
+
+def _gt_targets_from_catalog():
+    """Instances of the task target in the GT catalog whose box overlaps the current storey (ROS frame)."""
+    catalog, guard = _GT_FALLBACK["catalog"], _GT_FALLBACK["floor_guard"]
+    want = _norm_category(TASK_TARGET)
+    out = {"category": TASK_TARGET or None, "objects": [], "source": "semantic annotation"}
+    if not want or not catalog:
+        return out
+    floor = getattr(guard, "floor_y", None)
+    for item in catalog:
+        if _norm_category(item.get("category_name")) != want:
+            continue
+        low, high = np.asarray(item["aabb_min_m"]), np.asarray(item["aabb_max_m"])
+        if floor is not None and (high[1] < floor - 0.5 or low[1] > floor + 2.5):
+            continue
+        ros = habitat_pose_to_ros((low + high) / 2.0)[0]
+        out["objects"].append([round(float(v), 3) for v in ros[:3]])
+    return out
 
 
 def _gt_targets():
     global _GT_TARGETS
+    if _GT_TARGETS is None and not os.environ.get("FEED_GT_TARGETS", "").strip():
+        return _gt_targets_from_catalog()          # recomputed: the storey can change
     if _GT_TARGETS is None:
         out = {"category": None, "objects": []}
         raw = os.environ.get("FEED_GT_TARGETS", "").strip()
@@ -2593,6 +2622,7 @@ def main(sim=None, session_context=None, runtime=None):
     if gt_bbox_catalog is None:
         gt_bbox_catalog = _ground_truth_bbox_catalog()
         runtime["ground_truth_bbox_catalog"] = gt_bbox_catalog
+    _GT_FALLBACK["catalog"] = gt_bbox_catalog          # 2026-12-03 WangZX: BEV GT overlay fallback
     agent = sim.initialize_agent(0)
     # Apply the requested pitch to the live sensor nodes as well as to their
     # specifications. Some Habitat builds expose the sensor specification in
@@ -2837,6 +2867,7 @@ def main(sim=None, session_context=None, runtime=None):
     # than to wherever the spawn landed, so it holds the storey and not the spawn point.
     _anchor = min(scene_floors, key=lambda f: abs(f - floor_ref)) if scene_floors else floor_ref
     floor_guard = FloorGuard(_anchor, floor_tol, str(hab_cfg.get("floor_confinement", "teleport")))
+    _GT_FALLBACK["floor_guard"] = floor_guard          # 2026-12-03 WangZX: storey of the BEV GT overlay
     print(f"[feed] floor guard: anchor {_anchor:+.2f}, tolerance {floor_tol:.2f} m, "
           f"mode {floor_guard.mode}", flush=True)
 
