@@ -285,3 +285,34 @@ def test_same_floor_episode_filter():
     assert ep_mod.same_floor(ep(0.2)) and not ep_mod.same_floor(ep(3.1))
     assert ep_mod.same_floor(ep(None, centre_y=1.2)) and not ep_mod.same_floor(ep(None, centre_y=-2.5))
     assert "FEED_GT_TARGETS" not in run_mod.spawn_env(ep(3.1))              # nothing on this storey to show
+
+
+
+# 2026-12-03 WangZX: wait for the GPU before a launch; a launch refused as busy is retried
+def test_runner_waits_for_the_gpu_and_retries_a_refused_launch(tmp_path, monkeypatch):
+    from tools.ovon import run_episodes as run_mod
+    states = [["op1 hm3d_00800 DRAINING"], []]
+    monkeypatch.setattr(run_mod, "running_sims", lambda: states.pop(0) if len(states) > 1 else states[0])
+    assert run_mod.wait_for_free_gpu(60, sleep=lambda s: None) == []
+    monkeypatch.setattr(run_mod, "running_sims", lambda: ["op9 hm3d_00337 RUNNING"])
+    assert run_mod.wait_for_free_gpu(0, sleep=lambda s: None) == ["op9 hm3d_00337 RUNNING"]
+
+    episode = {"episode_id": "7", "scene": "hm3d_00802", "target": "window", "start": [0.0, 0.0, 0.0],
+               "start_rotation": [0, 0, 0, 1], "goal_objects": []}
+    calls = []
+
+    def fake_run(command, env=None, cwd=None, stdout=None, stderr=None, timeout=None):
+        calls.append(1)
+        if len(calls) == 1:
+            stdout.write("graphapi: requested GPU/robot/resource is owned by another GRAPH-API operation\n")
+            stdout.flush()
+            return type("P", (), {"returncode": 2})()
+        return type("P", (), {"returncode": 0})()
+    monkeypatch.setattr(run_mod, "running_sims", lambda: [])
+    monkeypatch.setattr(run_mod.subprocess, "run", fake_run)
+    run = run_mod._run_once(episode, "objectnav", tmp_path, 1, "", 30, busy_wait_s=0)
+    assert len(calls) == 2 and run["exit_code"] == 0 and run["note"] is None
+
+    monkeypatch.setattr(run_mod, "running_sims", lambda: ["op9 hm3d_00337 RUNNING"])
+    run = run_mod._run_once(episode, "objectnav", tmp_path, 2, "", 30, busy_wait_s=0)
+    assert run["exit_code"] is None and run["note"].startswith("not started: GPU busy")

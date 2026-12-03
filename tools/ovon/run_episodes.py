@@ -358,7 +358,46 @@ def stop_scene_operations(scene, before=None):
     return stopped
 
 
-def _run_once(episode, mode, out, repeat, config, timeout, executor=""):
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: Wait for the GPU before each launch. `graphapi stop` returns before the stopped sim has released its
+#         lease, so the episode after a timed-out one was refused ("resource is owned by another GRAPH-API
+#         operation", exit 2 in ~1 s) -- three episodes in a row on 2026-12-03 never started. The runner now
+#         waits until no sim operation is listed (any scene: one GPU), and a launch refused for that reason is
+#         retried after another wait. A sim that stays up longer than busy_wait_s (someone else's run) makes the
+#         episode "not started: GPU busy" rather than a failed search.
+# *****
+BUSY_MARK = "owned by another GRAPH-API operation"
+LAUNCH_RETRIES = 3
+
+
+def running_sims():
+    """-> ["<operation> <scene> <state>", ...] for every sim operation `graphapi status` lists as active."""
+    try:
+        status = subprocess.run([str(ROOT / "graphapi"), "status"], cwd=str(ROOT),
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in (status.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == "sim" and parts[2] in ("PREPARING", "RUNNING", "DRAINING"):
+            out.append(f"{parts[0]} {parts[3]} {parts[2]}")
+    return out
+
+
+def wait_for_free_gpu(limit_s, poll_s=5.0, sleep=time.sleep):
+    """-> [] once no sim operation is active, else the ones still active after limit_s."""
+    deadline = time.monotonic() + max(0.0, float(limit_s))
+    while True:
+        busy = running_sims()
+        if not busy or time.monotonic() >= deadline:
+            return busy
+        sleep(poll_s)
+
+
+def _run_once(episode, mode, out, repeat, config, timeout, executor="", busy_wait_s=180.0):
     schedule = write_schedule(episode, out) if mode == "schedule" else None
     command = command_for(episode, mode, schedule, config, executor)
     log_dir = out / "runs" / _safe(episode["episode_id"])
@@ -366,12 +405,31 @@ def _run_once(episode, mode, out, repeat, config, timeout, executor=""):
     log = log_dir / f"{repeat}.log"
     started = time.time()
     exit_code, note = None, None
+    busy = wait_for_free_gpu(busy_wait_s)
+    if busy:
+        log.write_text(" ".join(command) + "\n" + f"not started: GPU busy after {busy_wait_s:.0f}s: {busy}\n")
+        return {"exit_code": None, "note": f"not started: GPU busy ({', '.join(busy)})", "log": str(log),
+                "started": started, "duration_s": round(time.time() - started, 1)}
     with log.open("w") as fh:
         fh.write(" ".join(command) + "\n")
         try:
-            proc = subprocess.run(command, env=spawn_env(episode), cwd=str(ROOT),
-                                  stdout=fh, stderr=subprocess.STDOUT, timeout=timeout)
-            exit_code = proc.returncode
+            for attempt in range(1, LAUNCH_RETRIES + 1):
+                started = time.time()
+                mark = fh.tell()
+                proc = subprocess.run(command, env=spawn_env(episode), cwd=str(ROOT),
+                                      stdout=fh, stderr=subprocess.STDOUT, timeout=timeout)
+                exit_code = proc.returncode
+                fh.flush()
+                with log.open() as tail:
+                    tail.seek(mark)
+                    refused = BUSY_MARK in tail.read()
+                if exit_code == 0 or not refused or attempt == LAUNCH_RETRIES:
+                    if refused:
+                        note = f"not started: GPU still busy after {attempt} launch attempts"
+                    break
+                fh.write(f"\n>>> launch refused (GPU busy), waiting and retrying ({attempt}/{LAUNCH_RETRIES})\n")
+                fh.flush()
+                wait_for_free_gpu(busy_wait_s)
         except subprocess.TimeoutExpired:
             note = f"timeout after {timeout}s"
             # Killing this process does NOT stop the sim container it started; the container keeps
@@ -379,6 +437,9 @@ def _run_once(episode, mode, out, repeat, config, timeout, executor=""):
             # GRAPH-API operation". Stop the operation by name, and say whether that worked.
             stopped = stop_scene_operations(episode["scene"], before=started)
             note += f"; stopped {stopped} operation(s)"
+            left = wait_for_free_gpu(busy_wait_s)   # 2026-12-03 WangZX: released before the next episode
+            if left:
+                note += f"; still active after {busy_wait_s:.0f}s: {left}"
         except OSError as exc:
             note = f"{type(exc).__name__}: {exc}"
     return {"exit_code": exit_code, "note": note, "log": str(log),
@@ -445,7 +506,8 @@ def cmd_run(args):
                 continue
             print(f"[{done}/{total}] {episode['episode_id']} run {repeat}/{args.repeats} ...",
                   flush=True)
-            run = _run_once(episode, args.mode, out, repeat, args.config, args.timeout, args.executor)
+            run = _run_once(episode, args.mode, out, repeat, args.config, args.timeout, args.executor,
+                            args.busy_wait)
             # A run that was stopped or timed out still walked a path and is scored from it; only a
             # launch that left no bundle of this scene (stale lease, missing scene, no key) is
             # "did not start". Scoring that one would report a failed START as a failed SEARCH.
@@ -454,7 +516,8 @@ def cmd_run(args):
             if not poses:
                 score = {"success": None, "spl": None, "soft_spl": None, "dtg_m": None,
                          "d0_m": None, "path_m": None, "poses": 0,
-                         "reason": f"run did not start (exit {run['exit_code']}, no trajectory)"}
+                         "reason": (run["note"] if str(run.get("note") or "").startswith("not started")
+                                    else f"run did not start (exit {run['exit_code']}, no trajectory)")}
             else:
                 score = ep_mod.score_episode(episode, poses)
             row_end = end_reason(bundle)
@@ -502,6 +565,8 @@ def main(argv=None):
     run.add_argument("--one-per-scene", action="store_true",
                      help="take the first episode of every selected scene (one object per scene)")
     run.add_argument("--limit", type=int, default=0)
+    run.add_argument("--busy-wait", type=float, default=180.0,
+                     help="seconds to wait for a running sim (any scene) to release the GPU before a launch")
     run.add_argument("--timeout", type=int, default=1200,
                      help="seconds per run; a timed-out run is killed and scored as it stands")
     run.add_argument("--config", default="", help="run config to pass to --config")
