@@ -2570,18 +2570,30 @@
     //         on every BEV poll, so a graph re-sync that rebuilds the nodes gets the ring back within a second.
     // *****
     let objectNavTargetNodeId = null;
+    // 2026-12-03 WangZX: written as a style BYPASS, not only a class. applyClassColours / applyRoomColours set
+    // border-color and border-width on every object node as bypasses, which beat any stylesheet class, so the
+    // class alone never showed. Re-applied on every BEV poll (one node), so a re-colouring pass after a graph
+    // sync loses the ring for at most one poll; the previous target's bypass is removed when the target changes.
+    const OBJECTNAV_RING = { 'border-color': '#ef4444', 'border-width': 5, 'border-style': 'solid', 'border-opacity': 1 };
     function markObjectNavTargetNode(data) {
       if (!window.cy || !cy.nodes) return;
       const xs = (data && data.exploration_status) || {};
       const t = (xs.target_object && xs.target_object.object_id) ? xs.target_object : (data && data.objectnav_found);
       const oid = t && t.object_id != null ? String(t.object_id) : '';
       const id = oid ? 'n_' + oid.replace(/[^A-Za-z0-9]/g, '_') : null;
-      const node = id ? cy.getElementById(id) : null;
-      const has = node && node.length && node.hasClass('objectnav-target');
-      if (id === objectNavTargetNodeId && (has || !node || !node.length)) return;
-      cy.nodes('.objectnav-target').removeClass('objectnav-target');
+      if (objectNavTargetNodeId && objectNavTargetNodeId !== id) {
+        const old = cy.getElementById(objectNavTargetNodeId);
+        if (old && old.length) {
+          old.removeClass('objectnav-target');
+          old.removeStyle('border-color border-width border-style border-opacity');
+        }
+      }
       objectNavTargetNodeId = id;
-      if (node && node.length) node.addClass('objectnav-target');
+      const node = id ? cy.getElementById(id) : null;
+      if (node && node.length) {
+        node.addClass('objectnav-target');
+        node.style(OBJECTNAV_RING);
+      }
     }
     // *****
     // Date: 2026-12-01
