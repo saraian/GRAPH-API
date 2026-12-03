@@ -4579,6 +4579,45 @@
         ctx.fill();
         ctx.restore();
       }
+      // *****
+      // Date: 2026-12-03
+      // Editor: WangZX
+      // Remark: Ground-truth goal objects of an OVON episode (data.gt_targets, from the runner via the feed; the
+      //         algorithm never sees them): a green dashed ring with a cross and "GT <category>". Objects more than
+      //         2 m above or more than 1 m below the robot base are on another storey and drawn faded.
+      // *****
+      const gtT = data.gt_targets;
+      if (gtT && Array.isArray(gtT.objects) && gtT.objects.length && !frontiersFocused) {
+        const agentZ = Number(data.agent && data.agent.z);
+        gtT.objects.forEach(o => {
+          if (!Array.isArray(o) || o.length < 2) return;
+          const gx = cx + (o[0] - ax) * scale, gy = cy + (o[1] - az) * scale;
+          const other = isFinite(agentZ) && o.length > 2 && (Number(o[2]) - agentZ > 2.0 || agentZ - Number(o[2]) > 1.0);
+          ctx.save();
+          ctx.globalAlpha = other ? 0.35 : 1.0;
+          ctx.strokeStyle = '#22c55e';
+          ctx.lineWidth = 2.5;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.arc(gx, gy, 11, 0, 2 * Math.PI);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(gx - 6, gy); ctx.lineTo(gx + 6, gy);
+          ctx.moveTo(gx, gy - 6); ctx.lineTo(gx, gy + 6);
+          ctx.stroke();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          const q = bevRotateScreen(gx, gy, cx, cy);
+          const txt = 'GT ' + (gtT.category || 'target') + (other ? ' (other floor)' : '');
+          ctx.font = '700 10px ui-monospace, monospace';
+          const w = ctx.measureText(txt).width + 6;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+          ctx.fillRect(q[0] + 12, q[1] - 18, w, 13);
+          ctx.fillStyle = '#4ade80';
+          ctx.fillText(txt, q[0] + 15, q[1] - 8);
+          ctx.restore();
+        });
+      }
       // 2026-11-26 WangZX (kept in the 2026-12-02 merge): screen hit boxes for the hover tooltip (bevCandidateTip)
       canvas.__candHits = [];
       if (Array.isArray(data.candidates) && data.candidates.length) {

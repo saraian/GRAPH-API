@@ -459,6 +459,33 @@ def habitat_pose_to_ros(position, quat_xyzw=(0.0, 0.0, 0.0, 1.0)):
     return ros_position, np.array([x, y, z, w], dtype=np.float64)
 
 # --- belief overlay: ROS map frame (z-up) -> habitat (y-up) -> camera pixels ---
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: FEED_GT_TARGETS (OVON runner): {"category", "objects": [[x, y, z] habitat]} -> ROS map frame, served on
+#         /gt_targets for the BEV overlay. Nothing in the feed's own logic reads it.
+# *****
+_GT_TARGETS = None
+
+
+def _gt_targets():
+    global _GT_TARGETS
+    if _GT_TARGETS is None:
+        out = {"category": None, "objects": []}
+        raw = os.environ.get("FEED_GT_TARGETS", "").strip()
+        if raw:
+            try:
+                doc = json.loads(raw)
+                out["category"] = doc.get("category")
+                for p in doc.get("objects") or []:
+                    ros = habitat_pose_to_ros(np.asarray(p[:3], dtype=np.float64))[0]
+                    out["objects"].append([round(float(v), 3) for v in ros[:3]])
+            except (ValueError, TypeError, IndexError) as exc:
+                out["error"] = f"FEED_GT_TARGETS unusable: {exc}"
+        _GT_TARGETS = out
+    return _GT_TARGETS
+
+
 def ros_to_habitat(p):
     # inverse of habitat_pose_to_ros: ros = (-hz, -hx, hy)
     return np.array([-p[1], p[2], -p[0]], dtype=np.float64)
@@ -796,6 +823,9 @@ class CtrlHandler(BaseHTTPRequestHandler):
                 time.sleep(max(1.0 / FPS, 0.1))
         elif path == "/bev_data":
             self._json(CTRL.bev)
+        # 2026-12-03 WangZX: ground-truth goal objects (FEED_GT_TARGETS from the OVON runner), BEV display only
+        elif path == "/gt_targets":
+            self._json(_gt_targets())
         elif path == "/logs":
             self._json({"logs": list(_log_ring)})
         elif path == "/object_catalog":

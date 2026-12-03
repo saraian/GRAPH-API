@@ -253,3 +253,17 @@ class ExecutorTest(unittest.TestCase):
         cmd = rx.command_for(record, "objectnav", None, "", "primitive")
         self.assertEqual(cmd[cmd.index("--executor") + 1], "primitive")
         self.assertNotIn("--executor", rx.command_for(record, "objectnav", None, ""))
+
+
+# 2026-12-03 WangZX: goal object centres for the BEV ground-truth overlay, passed to the feed only
+def test_goal_objects_and_gt_env():
+    import json as _json
+    from tools.ovon import episodes as ep_mod
+    from tools.ovon import run_episodes as run_mod
+    raw = {"episode_id": 1, "scene_id": "hm3d/val/00800-x/x.basis.glb", "start_position": [0, 0, 0],
+           "object_category": "bed",
+           "goals": [{"position": [1.0, 0.5, 2.0], "view_points": [{"agent_state": {"position": [1, 0, 1]}}]}]}
+    e = ep_mod.normalise(raw)
+    assert e["goal_objects"] == [[1.0, 0.5, 2.0]] and len(e["goals"]) == 2
+    env = run_mod.spawn_env(e)
+    assert _json.loads(env["FEED_GT_TARGETS"]) == {"category": "bed", "objects": [[1.0, 0.5, 2.0]]}

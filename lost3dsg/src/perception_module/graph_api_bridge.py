@@ -2178,6 +2178,28 @@ def _view_cone():
         return {"range_m": 4.0, "removal_m": 1.8, "hfov_deg": 90.0}
 
 
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: The episode's ground-truth goal objects (OVON runner -> feed /gt_targets), fetched once and attached to
+#         /bev_data for the BEV overlay. Display only: no ROS node reads them. None when the run has none.
+# *****
+_GT_CACHE = {"value": None, "tries": 0}
+
+
+def _gt_targets():
+    if _GT_CACHE["value"] is None and _GT_CACHE["tries"] < 5:
+        _GT_CACHE["tries"] += 1
+        try:
+            with urllib.request.urlopen(f"{FEED_HOST}/gt_targets", timeout=0.3) as r:
+                doc = json.loads(r.read())
+            _GT_CACHE["value"] = doc if isinstance(doc, dict) else {}
+        except Exception:
+            return None
+    value = _GT_CACHE["value"]
+    return value if value and value.get("objects") else None
+
+
 @app.get("/bev_data")
 def proxy_bev_data(floor_y: str = None):
     # floor_y arrives from a query string, so it is untrusted. Removing the old
@@ -2230,6 +2252,9 @@ def proxy_bev_data(floor_y: str = None):
                 data.setdefault("source_errors", []).append(
                     f"{latency_file}: {type(exc).__name__}: {exc}")
         data["view_cone"] = _view_cone()  # 2026-11-24 WangZX: effective view range for the BEV cone
+        gt = _gt_targets()                # 2026-12-03 WangZX: ground-truth goal objects, display only
+        if gt:
+            data["gt_targets"] = gt
         return JSONResponse(content=data)
 
     data = {}

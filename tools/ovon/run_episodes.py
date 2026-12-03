@@ -228,6 +228,16 @@ def spawn_env(episode):
     rotation = episode.get("start_rotation") or []
     if len(rotation) == 4:
         env["FEED_SPAWN_ROT_Q"] = ",".join(f"{float(v):.6f}" for v in rotation)
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: Ground-truth goal objects of the episode for the BEV overlay ONLY. The feed serves them on its own
+    #         /gt_targets endpoint, which only the bridge's /bev_data reads; no ROS topic or node sees them.
+    # *****
+    env.pop("FEED_GT_TARGETS", None)
+    if episode.get("goal_objects"):
+        env["FEED_GT_TARGETS"] = json.dumps({"category": episode.get("target"),
+                                             "objects": [[round(v, 3) for v in p] for p in episode["goal_objects"]]})
     return env
 
 

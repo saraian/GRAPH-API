@@ -140,6 +140,25 @@ def _positions_from_goals(goals):
     return out
 
 
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: The goal objects' own centres (no view points), habitat frame, for the BEV ground-truth overlay only.
+# *****
+def _goal_objects(ep, goals_by_category=None):
+    goals = [g for g in (ep.get("goals") or []) if isinstance(g, dict)]
+    if not goals:
+        scene = Path(str(ep.get("scene_id") or "")).name
+        category = str(ep.get("object_category") or "")
+        goals = (goals_by_category or {}).get(f"{scene}_{category}") or []
+    out = []
+    for goal in goals:
+        position = goal.get("position") if isinstance(goal, dict) else None
+        if isinstance(position, (list, tuple)) and len(position) >= 3:
+            out.append([float(v) for v in position[:3]])
+    return out
+
+
 def _goal_positions(ep, goals_by_category=None):
     goals = _positions_from_goals(ep.get("goals"))
     if goals:
@@ -186,6 +205,7 @@ def normalise(ep, index=0, goals_by_category=None):
         "start_rotation": [float(v) for v in (ep.get("start_rotation") or [0.0, 0.0, 0.0, 1.0])],
         "target": _target_category(ep),
         "goals": goals,
+        "goal_objects": _goal_objects(ep, goals_by_category),   # 2026-12-03 WangZX: BEV display only
         "d0_hint": float(d0) if isinstance(d0, (int, float)) else None,
         "d0_source": d0_source,
         "success_distance": float(distance),
