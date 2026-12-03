@@ -381,7 +381,15 @@ task:
     #         normal failed episode. 0 disables the early give-up. Old: the controller only printed
     #         "exploration complete" and waited for the 1800 s cap.
     # *****
-    give_up_after_s: 60.0
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: Event-based give-up (replaces give_up_after_s: 60 s): abort (task_failed) as soon as a ranking
+    #         computed after the last goto ended offers no frontier and no viewpoint above
+    #         exploration.auto.min_candidate_utility, the viewpoint request was answered (nav2 / hybrid) and the
+    #         robot has already scanned in place there. false = never give up (wait for max_duration_s).
+    # *****
+    give_up_when_exhausted: true
     # *****
     # Date: 2026-11-25
     # Editor: WangZX
@@ -538,6 +546,8 @@ exploration:
     poll_hz: 5.0                # controller loop rate (feed status polling)
     candidate_wait_s: 8.0       # after a goto, wait at most this long for a fresh candidate ranking
     min_candidate_utility: 0.0   # continue while a frontier has positive weighted geometric + semantic gain
+    # 2026-12-03 WangZX: viewpoints (V) too must exceed min_candidate_utility; false = Sara's rule (always pickable)
+    viewpoints_need_utility: true
     max_failures: 2             # a candidate failing this many times is blacklisted
     blacklist_radius_m: 0.5     # candidates this close to a blacklisted point are skipped
     lookahead_m: 0.4            # path follower pursuit distance

@@ -61,15 +61,26 @@ def feed_url(cfg):
     return os.environ.get("FEED_HOST") or f"http://{svc.get('feed_host', '127.0.0.1')}:{svc.get('feed_port', 7790)}"
 
 
-def choose_candidate(candidates, blacklist, radius_m, min_utility=0.0, require_reachable=False):
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: exempt_sources: candidate sources picked even at or below min_utility. Sara's version always exempted
+#         the viewpoints (pose_graph_view / sampled_view), so after the frontiers ran out the robot visited every
+#         sampled viewpoint of the explored rooms, gain or not, and each pick restarted the give-up wait. The
+#         controller now passes them only when exploration.auto.viewpoints_need_utility is false.
+# *****
+VIEWPOINT_SOURCES = frozenset({"pose_graph_view", "sampled_view"})
+
+
+def choose_candidate(candidates, blacklist, radius_m, min_utility=0.0, require_reachable=False,
+                     exempt_sources=()):
     """Prefer reachable candidates, then rank by combined geometric/semantic utility."""
     ranked = sorted(candidates or [], key=lambda c: (
         not bool(c.get("reachable", False)), -float(c.get("utility", 0.0))))
     for c in ranked:
         if require_reachable and not c.get("reachable"):
             continue
-        if (float(c.get("utility", 0.0)) <= min_utility
-                and c.get("source") not in {"pose_graph_view", "sampled_view"}):
+        if float(c.get("utility", 0.0)) <= min_utility and c.get("source") not in exempt_sources:
             continue
         vp = c.get("viewpoint") or []
         if len(vp) < 2:
@@ -280,9 +291,18 @@ def _node_class():
             #         of sitting until task.max_duration_s. `empty_since` is the first tick of that condition and
             #         `gave_up` makes the abort request happen once.
             # *****
-            self.give_up_after_s = float(objectnav.get("give_up_after_s", 60.0))
-            self.empty_since = None
+            # *****
+            # Date: 2026-12-03
+            # Editor: WangZX
+            # Remark: The give-up is now event-based, no timer (give_up_after_s retired): ObjectNav aborts as soon
+            #         as a ranking computed after the last goto ended -- and, under nav2 / hybrid, after the
+            #         controller's viewpoint request was answered -- offers nothing selectable while the robot has
+            #         already scanned in place at this spot. Before, any pick restarted a 60 s wait and the
+            #         recovery (three backtracks, scans) ran first. give_up_when_exhausted false = never give up.
+            # *****
+            self.give_up_when_exhausted = bool(objectnav.get("give_up_when_exhausted", True))
             self.gave_up = False
+            self.viewpoints_need_utility = bool(acfg.get("viewpoints_need_utility", True))   # 2026-12-03
             # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
             self.observation_max_age = float(objectnav.get(
                 "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
@@ -1051,12 +1071,11 @@ def _node_class():
                     break
             if pick is None:
                 pick = choose_candidate(cands, self.blacklist + self.reached, self.blacklist_radius,
-                                        self.min_candidate_utility, require_reachable=nav2)
+                                        self.min_candidate_utility, require_reachable=nav2,
+                                        exempt_sources=() if self.viewpoints_need_utility else VIEWPOINT_SOURCES)
             if pick is None:
-                # 2026-12-02 WangZX: ObjectNav gives up (act=abort, task_failed) once neither frontiers nor
-                # Sara's sampled viewpoints have offered anything for give_up_after_s; her recovery below
-                # (viewpoint request, backtrack, scan in place) runs until then
-                if self.give_up_if_stuck():
+                # 2026-12-03 WangZX: event-based give-up (see give_up_when_exhausted), checked before recovery
+                if self.give_up_if_exhausted(robot, ranking, fresh):
                     return
                 remaining_gain = any(float(c.get("utility", 0.0)) > self.min_candidate_utility
                                      for c in cands)
@@ -1072,12 +1091,19 @@ def _node_class():
                             self.state.update(phase="waiting_viewpoints",
                                               message="AUTO: scoring new viewpoints in reachable free space")
                             return
-                        self.recover_nav2(robot)
+                        # 2026-12-03 WangZX: an ObjectNav that may give up skips the backtracks unless the
+                        # executor is strict nav2 (reachable-only, where another pose changes reachability)
+                        self.recover_nav2(robot, backtrack=not self.may_give_up() or self.task_executor == "nav2")
                         return
                     # Pose-graph viewpoints are published by info_gain_node and pass through
                     # the same geometric + semantic scoring as frontier candidates. If none
                     # remain selectable, rescan here and wait for refreshed observations.
+                    if self.may_give_up() and self.scanned_here(robot):
+                        self.state.update(phase="blocked", candidate_id=None,
+                                          message="AUTO: nothing selectable after a scan here; waiting for the ranking")
+                        return
                     if self.send_goto(robot, robot, None):
+                        self.nav2_idle_scan = tuple(robot[:2])
                         self.state.update(message="AUTO: no selectable viewpoint; scanning here")
                         self.get_logger().info(
                             "no selectable gain viewpoint before task deadline; requesting an in-place scan",
@@ -1088,7 +1114,6 @@ def _node_class():
                 self.state.update(phase="idle", candidate_id=None,
                                   message=f"AUTO: task time budget expired; {reason}; waiting for feed timeout")
                 return
-            self.empty_since = None
             vp = pick["viewpoint"]
             if pick.get("source") == "pose_graph_view":
                 self.graph_goal_targets.add((round(float(vp[0]), 1), round(float(vp[1]), 1)))
@@ -1097,22 +1122,32 @@ def _node_class():
         # *****
         # Date: 2026-12-01
         # Editor: WangZX
-        # Remark: A ranking with no reachable candidate left is the end of the search. For ObjectNav that is a
-        #         failure, and waiting out task.max_duration_s changes nothing: the frontier set is empty, so no
-        #         later tick can produce a candidate. After give_up_after_s the controller sends
+        # Remark: A ranking with nothing selectable left is the end of the search. For ObjectNav that is a
+        #         failure, and waiting out task.max_duration_s changes nothing. The controller sends
         #         /action?act=abort and the feed ends the task with reason task_failed, which the episode runner
-        #         scores as an ordinary failed episode. give_up_after_s = 0 keeps the old behaviour.
+        #         scores as an ordinary failed episode.
+        #         2026-12-03: event-based instead of a 60 s timer, see give_up_when_exhausted.
         # *****
-        def give_up_if_stuck(self):
-            """True once the task has been (or is being) aborted; False = keep recovering (2026-12-02 WangZX)."""
+        def may_give_up(self):
+            return self.task_mode == "ObjectNav" and self.give_up_when_exhausted
+
+        def scanned_here(self, robot):
+            return (robot is not None and self.nav2_idle_scan is not None
+                    and math.dist(robot[:2], self.nav2_idle_scan) <= self.goal_tol)
+
+        def give_up_if_exhausted(self, robot, ranking, fresh):
+            """True once the task has been (or is being) aborted; False = keep recovering."""
             if self.gave_up:
                 return True
-            now = time.monotonic()
-            if self.empty_since is None:
-                self.empty_since = now
-            waited = now - self.empty_since
-            if self.give_up_after_s <= 0 or self.task_mode != "ObjectNav" or waited < self.give_up_after_s:
+            if not self.may_give_up() or not fresh or not self.scanned_here(robot):
                 return False
+            if self.uses_nav2:
+                # the sampled viewpoints must have been offered too: the ranking answered this request, or
+                # info_gain had twice the candidate wait to do so
+                request = self.nav2_fallback_request
+                if request is None or (ranking.get("viewpoint_request") != request
+                                       and time.monotonic() - request < 2.0 * self.candidate_wait_s):
+                    return False
             self.gave_up = True
             try:
                 result = self._http("/action?act=abort")
@@ -1124,7 +1159,8 @@ def _node_class():
                 self.gave_up = False
                 self.state.update(candidate_id=None, message="AUTO: abort refused by the feed")
                 return False
-            self.get_logger().info(f"no selectable candidate for {waited:.0f}s: aborting the task")
+            self.get_logger().info("no frontier or viewpoint above the utility threshold after a scan in place: "
+                                   "aborting the task")
             self.state.update(phase="failed", candidate_id=None, target=None,
                               message="AUTO: gave up (nothing left to explore)")
             return True
@@ -1182,8 +1218,8 @@ def _node_class():
             self.state.update(message="AUTO: backtracking to a visited pose")
             return True
 
-        def recover_nav2(self, robot):
-            if self.try_backtrack_nav2(robot):
+        def recover_nav2(self, robot, backtrack=True):
+            if backtrack and self.try_backtrack_nav2(robot):
                 return
             if self.nav2_idle_scan is None or math.dist(robot[:2], self.nav2_idle_scan) > self.goal_tol:
                 if self.send_goto(robot, robot, None):

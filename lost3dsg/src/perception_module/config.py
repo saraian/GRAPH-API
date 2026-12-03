@@ -690,8 +690,8 @@ _DEFAULTS = {
                       "max_pursuits": 3,   # 2026-11-25 WangZX: frontiers tried toward an unreachable target
                       # 2026-11-26 WangZX: direct pursuit of a confirmed target before frontiers
                       "direct_pursuit": True, "direct_min_progress_m": 0.5,
-                      # 2026-12-01 WangZX: end the task early when no reachable candidate is left (0 = off)
-                      "give_up_after_s": 60.0,
+                      # 2026-12-03 WangZX: end the task as soon as nothing selectable is left (event-based)
+                      "give_up_when_exhausted": True,
                       # *****
                       # Date: 2026-11-25
                       # Editor: WangZX
@@ -803,6 +803,7 @@ _DEFAULTS = {
             "poll_hz": 5.0,
             "candidate_wait_s": 8.0,
             "min_candidate_utility": 0.0,
+            "viewpoints_need_utility": True,   # 2026-12-03 WangZX: viewpoints must exceed min_candidate_utility too
             "max_failures": 2,
             "blacklist_radius_m": 0.5,
             "lookahead_m": 0.4,

@@ -144,7 +144,9 @@ def _held_controller(hold_s=60.0):
     # *****
     c.nav2_retrace_needed, c.topology_retry_targets, c.task_executor = False, [], "primitive"
     c.min_candidate_utility, c.graph_goal_targets = 0.0, set()
-    c.empty_since, c.gave_up, c.give_up_after_s, c.task_mode = None, False, 60.0, "ObjectNav"
+    c.gave_up, c.give_up_when_exhausted, c.task_mode = False, True, "ObjectNav"
+    c.viewpoints_need_utility, c.uses_nav2, c.nav2_idle_scan, c.nav2_fallback_request = True, False, None, None
+    c.goal_tol, c.max_duration_s, c.task_started = 0.3, 0.0, time.monotonic()
     return c
 
 
@@ -339,3 +341,57 @@ def test_arrival_at_standoff_ends_the_task_without_a_new_detection():
         active = {"seq": 4, "phase": "scan", "target_ros": [8.4, 0.5, 0.0], "arrival_stamp": 150.0}
         assert c.object_step((8.45, 0.5, 0.0), active, {"last": {}}) is True
         assert (actions == ["/action?act=task_done"]) == done and c.target_found_sent == done
+
+
+# *****
+# Date: 2026-12-03
+# Editor: WangZX
+# Remark: Viewpoints need utility above the threshold; event-based give-up (no timer).
+# *****
+def test_viewpoints_below_the_threshold_are_not_picked():
+    import exploration_controller_node as ec
+    cands = [{"id": 9, "viewpoint": [2.0, 0.0], "reachable": True, "utility": 0.0, "source": "sampled_view"}]
+    assert ec.choose_candidate(cands, [], 0.5, 0.0) is None
+    assert ec.choose_candidate(cands, [], 0.5, 0.0, exempt_sources=ec.VIEWPOINT_SOURCES)["id"] == 9
+    cands[0]["utility"] = 0.2
+    assert ec.choose_candidate(cands, [], 0.5, 0.0)["id"] == 9
+
+
+def _exhausted_controller(uses_nav2):
+    c = _held_controller(hold_s=0.0)
+    c.uses_nav2 = uses_nav2
+    c.task_executor = "hybrid" if uses_nav2 else "primitive"
+    c.candidates = (time.monotonic(), {"candidates": [
+        {"id": 9, "viewpoint": [2.0, 0.0], "reachable": True, "utility": 0.0, "source": "sampled_view"}]})
+    c.actions = []
+    c._http = lambda path, body=None, timeout=0.5: c.actions.append(path) or {"success": True}
+    c.try_backtrack_nav2 = lambda robot: c.actions.append("backtrack") or True
+    c.send_goto = lambda robot, xy, cid, retrace=False: c.actions.append(("goto", cid)) or True
+    return c
+
+
+def test_give_up_needs_a_scan_here_then_aborts_at_once():
+    c = _exhausted_controller(uses_nav2=False)
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.actions == [("goto", None)] and not c.gave_up                  # first: scan in place here
+    c.goto_end = time.monotonic() - 1.0
+    c.candidates = (time.monotonic(), c.candidates[1])                        # fresh ranking after the scan
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.actions[-1] == "/action?act=abort" and c.gave_up
+
+
+def test_hybrid_give_up_waits_for_the_viewpoint_answer_and_skips_backtracks():
+    c = _exhausted_controller(uses_nav2=True)
+    c.nav2_idle_scan = (0.0, 0.0)                                             # already scanned here
+    c.auto_step((0.0, 0.0, 0.0))
+    assert not c.gave_up and c.nav2_fallback_request is not None             # viewpoint request sent
+    c.candidates = (time.monotonic(), dict(c.candidates[1], viewpoint_request=c.nav2_fallback_request))
+    c.auto_step((0.0, 0.0, 0.0))
+    assert c.gave_up and "backtrack" not in c.actions and c.actions[-1] == "/action?act=abort"
+
+
+def test_give_up_off_keeps_recovering():
+    c = _exhausted_controller(uses_nav2=False)
+    c.give_up_when_exhausted, c.nav2_idle_scan = False, (0.0, 0.0)
+    c.auto_step((0.0, 0.0, 0.0))
+    assert not c.gave_up and c.actions == [("goto", None)]
