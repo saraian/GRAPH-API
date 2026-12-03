@@ -712,6 +712,8 @@ _DEFAULTS = {
                       "observation_max_age_s": 20.0,
                       # 2026-12-02 WangZX: FOUND disjointness veto on target matches
                       "disjoint_veto": True,
+                      # 2026-12-03 WangZX: same-group candidates judged by the VLM (yes/no)
+                      "group_candidates": True, "group_label_threshold": 0.6,
                       # 2026-12-02 WangZX: re-observation on arrival off (pre-merge rule)
                       "arrival_reobserve": False},
     },

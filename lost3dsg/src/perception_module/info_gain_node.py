@@ -271,6 +271,8 @@ def _node_class():
             self.confirm = {}
             self.veto_aligner = None          # 2026-12-02 WangZX: FOUND disjointness veto (disjoint_veto)
             self.vetoed = {}
+            self.group_judge = {}             # 2026-12-03 WangZX: object_id -> VLM yes/no verdict (same-group)
+            self.group_member = {}
             self.removal_range = float(perception.get("fov_max_depth_m", 1.8))
             self.scan_done = threading.Event()
             if self.anchor_enabled:
@@ -660,12 +662,8 @@ def _node_class():
             key = (row.get("object_id"), label)
             if key in self.vetoed:
                 return self.vetoed[key]
-            inner = self.sem_context.get("ontology_aligner")
-            if inner is None or not callable(getattr(inner, "disjoint", None)):
+            if self.found_aligner(need="disjoint") is None:
                 return False
-            if self.veto_aligner is None:
-                from found_anchor_aligner import FoundAnchorAligner
-                self.veto_aligner = FoundAnchorAligner(inner)
             target = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
             if not label or label.casefold() == str(target or "").casefold():
                 self.vetoed[key] = False
@@ -676,6 +674,87 @@ def _node_class():
                 self.get_logger().info(f"[HyLR][VETO] {row.get('object_id')} {label!r} is not a {target!r}: "
                                        f"FOUND disjoint classes ({why}); no VLM check")
             return bool(verdict)
+
+        def found_aligner(self, need=None):
+            """FOUND's aligner wrapped once (FoundAnchorAligner), or None without FOUND (2026-12-03 WangZX)."""
+            inner = self.sem_context.get("ontology_aligner")
+            if inner is None or (need and not callable(getattr(inner, need, None))):
+                return None
+            if self.veto_aligner is None:
+                from found_anchor_aligner import FoundAnchorAligner
+                self.veto_aligner = FoundAnchorAligner(inner)
+            return self.veto_aligner
+
+        # *****
+        # Date: 2026-12-03
+        # Editor: WangZX
+        # Remark: Same-group candidates (task.objectnav.group_candidates). A detection whose label misses the
+        #         found thresholds but is close enough (label similarity >= group_label_threshold) and that FOUND
+        #         puts in the target's confusability group -- the HM3D "wardrobe" the VLM called a "dresser" -- is
+        #         a candidate the slow system has to accept: a yes/no VLM judgement on its crop ("could this be
+        #         called a <target>?"), once per object, in a worker thread, so detection and navigation never
+        #         wait for it. Only an explicit yes accepts; no crop / VLM failure does not. The verdict is kept
+        #         here, never written into the scene graph.
+        # *****
+        def in_target_group(self, row):
+            label = str(row.get("label") or "").split("#", 1)[0].strip()
+            key = (row.get("object_id"), label)
+            if key not in self.group_member:
+                aligner = self.found_aligner()
+                target = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+                verdict, why = (aligner.same_group(label, target) if aligner is not None and label
+                                else (None, "no FOUND aligner"))
+                self.group_member[key] = bool(verdict)
+                if verdict:
+                    self.get_logger().info(f"[HyLR][CONFIRM] {row.get('object_id')} {label!r}: same-group candidate "
+                                           f"for {target!r} ({why}); asking the VLM judge")
+            return self.group_member[key]
+
+        def judge_group(self, row):
+            oid = row.get("object_id")
+            state = self.group_judge.get(oid)
+            if state is not None:
+                return state["state"]
+            self.group_judge[oid] = {"state": "pending"}
+            threading.Thread(target=self._judge_group_worker, args=(oid, row.get("label")), daemon=True,
+                             name="objectnav-group-judge").start()
+            return "pending"
+
+        def _judge_group_worker(self, oid, seen_label):
+            import base64
+            import urllib.request
+            t0 = time.perf_counter()
+            target = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+            aliases = list(((self.anchor or {}).get("template") or {}).get("key", {}).get("aliases") or [])[:4]
+            port = os.environ.get("BRIDGE_PORT") or "8081"
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/crop/{oid}", timeout=3.0) as r:
+                    img = base64.b64encode(r.read()).decode()
+            except Exception as exc:
+                self.group_judge[oid] = {"state": "rejected", "reason": f"no crop: {exc}"}
+                self.get_logger().info(f"[HyLR][CONFIRM] {oid}: no crop for the group judge, not accepted ({exc})")
+                return
+            prompt = (f"Look at the object in the centre of this image. It was detected as "
+                      f"\"{str(seen_label).split('#', 1)[0]}\". Could this object reasonably be called a "
+                      f"\"{target}\"" + (f" (also known as: {', '.join(aliases)})" if aliases else "") + "?\n"
+                      'Return JSON {"answer": "yes" or "no", "reason": "<at most 15 words>"}.')
+            try:
+                from cv_utils import vlm_call
+                raw = vlm_call(prompt, encoded_image=img, timeout=30.0, response_format={"type": "json_object"},
+                               image_mime_type="image/jpeg", request_kind="objectnav_group_judge")
+                reply = json.loads(raw)
+                answer = str(reply.get("answer") or "").strip().lower()
+            except Exception as exc:
+                self.group_judge[oid] = {"state": "rejected", "reason": f"VLM: {exc}"}
+                self.get_logger().info(f"[HyLR][CONFIRM] {oid}: group judge failed, not accepted ({exc}) "
+                                       f"({time.perf_counter() - t0:.1f} s)")
+                return
+            state = "accepted" if answer.startswith("y") else "rejected"
+            self.group_judge[oid] = {"state": state, "reason": str(reply.get("reason") or "")[:120]}
+            self.get_logger().info(f"[HyLR][CONFIRM] {oid}: group judge -- is {seen_label!r} a {target!r}? "
+                                   f"{answer or '?'} -> {state} ({time.perf_counter() - t0:.1f} s): "
+                                   f"{self.group_judge[oid]['reason']}")
+            self.object_generation += 1
 
         def confirm_target(self, row):
             """VLM multiple choice between the target and its confusable classes on the object's crop.
@@ -708,6 +787,7 @@ def _node_class():
                       + f"\n{none_letter}) none of these\n"
                       'Return JSON {"choice": "<letter>", "reason": "<at most 15 words>"}.')
             port = os.environ.get("BRIDGE_PORT") or "8081"
+            t0 = time.perf_counter()                        # 2026-12-03 WangZX: latency in the CONFIRM line
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/crop/{oid}", timeout=3.0) as r:
                     img = base64.b64encode(r.read()).decode()
@@ -727,7 +807,8 @@ def _node_class():
             state = "accepted" if choice == "A" else "rejected"
             picked = options[letters.index(choice)][0] if choice in letters[:len(options)] else "none"
             self.confirm[oid] = {"state": state, "choice": picked}
-            self.get_logger().info(f"[HyLR][CONFIRM] {oid}: VLM picked {picked!r} -> {state}")
+            self.get_logger().info(f"[HyLR][CONFIRM] {oid}: VLM picked {picked!r} -> {state} "
+                                   f"({time.perf_counter() - t0:.1f} s)")
             self.object_generation += 1
 
             target_fields = self.sem_context.get("target_fields") or {}
@@ -1072,13 +1153,35 @@ def _node_class():
                 #         VLM multiple choice on its crop (pending -> not found yet, rejected -> next match,
                 #         no crop / VLM error -> the old rule). One VLM call per object, cached.
                 # *****
-                ok_rows = passing
+                ok_rows = list(passing)
+                waiting = False
                 if self.anchor_gain is not None:
                     ok_rows = []
                     for row in passing:
                         state = self.confirm_target(row)
                         if state in ("accepted", "unavailable"):
                             ok_rows.append(dict(row, confirm=state))
+                        elif state == "pending":
+                            waiting = True
+                            break
+                    found = ok_rows[0] if ok_rows else None
+                # 2026-12-03 WangZX: same-group candidates (see in_target_group), after the ordinary matches,
+                # nearest first, one VLM judgement at a time; only an explicit yes is accepted
+                objectnav_cfg = self.task.get("objectnav") or {}
+                if not waiting and bool(objectnav_cfg.get("group_candidates", True)):
+                    group_threshold = float(objectnav_cfg.get("group_label_threshold", 0.6))
+                    taken = {r.get("object_id") for r in passing}
+                    attrs = [k for k in required_fields if k != "label"]
+                    group = sorted((row for row in current_matches
+                                    if row.get("object_id") not in taken
+                                    and row.get("label_similarity", 0.0) >= group_threshold
+                                    and all((row.get("evidence") or {}).get(k) for k in attrs)
+                                    and not self.disjoint_veto(row) and self.in_target_group(row)),
+                                   key=lambda row: row.get("distance_m") or 0.0)
+                    for row in group:
+                        state = self.judge_group(row)
+                        if state == "accepted":
+                            ok_rows.append(dict(row, confirm="group-yes"))
                         elif state == "pending":
                             break
                     found = ok_rows[0] if ok_rows else None

@@ -152,6 +152,26 @@ class FoundAnchorAligner:
     #         can be both classes; None when either label does not align, the index is absent or does not know
     #         a class. Used to reject a target match before the VLM confirmation is paid for.
     # *****
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: same_group(label_a, label_b) -> (verdict, why): True when both labels align to classes that fall in
+    #         one shared confusability group (subclasses included: Wardrobe and Dresser are both storage), False
+    #         when both are in groups but no shared one, None when either is not aligned or in no group. Used to
+    #         admit a detection named differently from the target (a "dresser" for the target "wardrobe") as a
+    #         candidate that the VLM judge must still accept.
+    # *****
+    def same_group(self, label_a, label_b):
+        a, b = self.aligned_class(label_a), self.aligned_class(label_b)
+        if a is None or b is None:
+            return None, "not aligned"
+        if a == b:
+            return True, f"same class {a}"
+        ga, gb = self._group_ids(a), self._group_ids(b)
+        if not ga or not gb:
+            return None, f"{a} vs {b}: not in a confusability group"
+        return (not ga.isdisjoint(gb)), f"{a} vs {b} (confusability groups)"
+
     def disjoint(self, label_a, label_b):
         a, b = self.aligned_class(label_a), self.aligned_class(label_b)
         if a is None or b is None:

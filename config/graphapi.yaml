@@ -449,6 +449,11 @@ task:
     observation_max_age_s: 20.0
     # 2026-12-02 WangZX: drop a match whose label FOUND aligns to a class disjoint with the target's (no VLM call)
     disjoint_veto: true
+    # 2026-12-03 WangZX: same-group candidates -- a detection named differently from the target (dresser for
+    # wardrobe) but in its FOUND confusability group, label similarity >= group_label_threshold, is accepted only
+    # after the VLM judge answers yes on its crop (async; the verdict is not written into the scene graph)
+    group_candidates: true
+    group_label_threshold: 0.6
     # 2026-12-02 WangZX: false = task_done on arrival at the stand-off of an accepted match (pre-merge rule);
     # true = Sara's rule, wait for a detection captured after the approach started (needs fast perception)
     arrival_reobserve: false

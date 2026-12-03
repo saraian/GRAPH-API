@@ -639,3 +639,37 @@ def test_found_anchor_aligner_confusability_groups(tmp_path, monkeypatch):
     assert a.disjoint("bed", "sofa")[0] is True                               # across groups
     assert a.disjoint("armchair", "sofa")[0] is False                         # one group, via subClassOf
     assert a.disjoint("lamp", "bed")[0] is False                              # lamp in no group: index answer
+
+
+
+# 2026-12-03 WangZX: same_group -- one shared confusability group (subclasses included) -> True
+def test_found_anchor_aligner_same_group(tmp_path, monkeypatch):
+    import types
+    rdflib = pytest.importorskip("rdflib")
+    import found_anchor_aligner as faa
+    ex = "http://example.org/o#"
+    ttl = tmp_path / "groups.ttl"
+    ttl.write_text(f"""@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix x: <{ex}> .
+[] a owl:AllDisjointClasses ; owl:members ( x:Bed [ a owl:Class ; owl:unionOf ( x:Cupboard x:Dresser ) ] ) .
+""")
+    monkeypatch.setenv("FOUND_CONFUSABILITY_GROUPS", str(ttl))
+    g = rdflib.Graph()
+    E = rdflib.Namespace(ex)
+    for c in ("Bed", "Cupboard", "Dresser", "Lamp"):
+        g.add((E[c], rdflib.RDF.type, rdflib.OWL.Class))
+    g.add((E.Wardrobe, rdflib.RDFS.subClassOf, E.Cupboard))
+    classes = {"wardrobe": "Wardrobe", "dresser": "Dresser", "bed": "Bed", "lamp": "Lamp", "couch": None}
+
+    class Inner:
+        _g, _rdflib = g, rdflib
+
+        def align(self, label):
+            c = classes.get(label)
+            return types.SimpleNamespace(aligned=c, iri=ex + c if c else None, score=0.9, evidence="")
+
+    a = faa.FoundAnchorAligner(Inner())
+    assert a.same_group("dresser", "wardrobe")[0] is True                    # Wardrobe < Cupboard, one group
+    assert a.same_group("bed", "wardrobe")[0] is False                       # both grouped, no shared group
+    assert a.same_group("lamp", "wardrobe")[0] is None                       # lamp in no group
+    assert a.same_group("couch", "wardrobe")[0] is None                      # not aligned
