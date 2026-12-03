@@ -168,6 +168,7 @@ def _node_class():
             self.heading_mode = (str(objectnav_cfg.get("heading_mode") or "fov")
                                  if self.task_mode == "ObjectNav" else "scan360")
             self.params["heading_mode"] = self.heading_mode
+            self.params["heading_turn_cost"] = float(objectnav_cfg.get("heading_turn_cost", 0.3))
             self.params["hfov_deg"] = float((cfg.get("habitat") or {}).get("hfov", 90.0))
             self.world = (cfg.get("tf") or {}).get("world_frame", "map")
             self.map_topic = (cfg.get("bev") or {}).get("map_topic", "/rtabmap/map")

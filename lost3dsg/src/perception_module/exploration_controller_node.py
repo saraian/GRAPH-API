@@ -313,6 +313,17 @@ def _node_class():
             self.heading_mode = (str(objectnav.get("heading_mode") or "fov")
                                  if self.task_mode == "ObjectNav" else "scan360")
             self.heading_dwell_frames = max(1, int(objectnav.get("heading_dwell_frames", 6)))
+            # *****
+            # Date: 2026-12-03
+            # Editor: WangZX
+            # Remark: heading_preselect: after a heading goto, a ranking received heading_settle_s after the robot
+            #         arrived counts as fresh, so the next goto leaves as soon as the dwell ends. Before, the
+            #         controller waited for a ranking computed after the dwell: 1-3 s standing still per stop.
+            # *****
+            self.heading_preselect = bool(objectnav.get("heading_preselect", True))
+            self.heading_settle_s = float(objectnav.get("heading_settle_s", 0.5))
+            self.dwell_goto = False           # the goto in flight is a heading goto (turn + dwell)
+            self.dwell_arrival = None         # monotonic time the robot reached it
             # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
             self.observation_max_age = float(objectnav.get(
                 "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
@@ -712,6 +723,9 @@ def _node_class():
                                                    f"{self.auto_target[1]:.2f}) refused again; blacklisted")
                     self.auto_target = None
 
+            if (active and active.get("phase") == "scan" and self.dwell_goto
+                    and self.dwell_arrival is None):     # 2026-12-03 WangZX: heading goto reached
+                self.dwell_arrival = time.monotonic()
             if active:
                 target = active.get("target_ros") or [0.0, 0.0, 0.0]
                 self.state.update(phase=active.get("phase"), target=[round(target[0], 2), round(target[1], 2)])
@@ -1054,7 +1068,9 @@ def _node_class():
                 return
             since_end = time.monotonic() - self.goto_end
             got = self.candidates
-            fresh = got is not None and got[0] > self.goto_end
+            fresh = got is not None and (got[0] > self.goto_end or (
+                getattr(self, "heading_preselect", False) and getattr(self, "dwell_arrival", None) is not None
+                and got[0] >= self.dwell_arrival + self.heading_settle_s))
             if self.nav2_retrace_needed:
                 self.nav2_retrace_needed = False
                 if self.try_local_retrace(robot):
@@ -1262,6 +1278,7 @@ def _node_class():
                 self.get_logger().warn(f"auto goto failed to send: {exc}", throttle_duration_sec=10.0)
                 return
             self.auto_target = [float(xy[0]), float(xy[1])]
+            self.dwell_goto, self.dwell_arrival = yaw is not None, None      # 2026-12-03 WangZX
             self.nav2_replacement = None
             self.nav2_fallback_request = None
             # Wait for the feed to report the new goto (or to refuse it) before sending another.

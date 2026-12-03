@@ -410,3 +410,17 @@ def test_goto_candidate_sends_heading_only_in_fov_mode():
     c.heading_mode = "scan360"
     c.goto_candidate((0.0, 0.0, 0.0), cand)
     assert calls == [(4, 1.5708, 6), (5, None, None), (4, None, None)]
+
+
+# 2026-12-03 WangZX: heading_preselect -- a ranking received during the dwell lets the next goto leave at once
+def test_ranking_received_during_the_dwell_counts_as_fresh():
+    for preselect, sent in ((True, True), (False, False)):
+        c = _held_controller(hold_s=0.0)
+        c.heading_preselect, c.heading_settle_s = preselect, 0.5
+        now = time.monotonic()
+        c.dwell_arrival, c.goto_end = now - 3.0, now                          # dwell ended just now
+        c.candidates = (now - 1.0, {"candidates": CANDS})                     # computed during the dwell
+        c.sent = []
+        c.send_goto = lambda robot, xy, cid, retrace=False, yaw=None, dwell=None: c.sent.append(cid) or True
+        c.auto_step((0.0, 0.0, 0.0))
+        assert bool(c.sent) == sent

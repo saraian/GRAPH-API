@@ -401,6 +401,11 @@ task:
     # *****
     heading_mode: fov
     heading_dwell_frames: 6
+    # 2026-12-03 WangZX: heading choice prefers small turns (utility x (1 - cost x turn/180 deg)); the next goto is
+    # chosen from a ranking received during the dwell (>= heading_settle_s after arrival), not after it
+    heading_turn_cost: 0.3
+    heading_preselect: true
+    heading_settle_s: 0.5
     # *****
     # Date: 2026-11-25
     # Editor: WangZX

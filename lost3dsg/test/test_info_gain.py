@@ -205,3 +205,20 @@ def test_heading_action_turns_the_short_way():
     assert heading_action(0.0, math.radians(-90), 10) == "turn_right"
     assert heading_action(math.radians(170), math.radians(-170), 10) == "turn_left"   # across +-pi
     assert heading_action(0.0, math.radians(4), 10) is None
+
+
+# 2026-12-03 WangZX: turn cost -- among near-equal headings the arrival direction wins; a clearly better one still wins
+def test_heading_turn_cost_prefers_the_arrival_direction():
+    closed = _room(open_side=False)                       # near-flat heading utilities inside a closed room
+    for robot, want in (([3.0, 4.0], 0), ([5.0, 4.0], 180)):
+        payload = {"robot": robot, "frontiers": [{"id": 0, "viewpoint": [4.0, 4.0], "reachable": True,
+                                                  "path_dist_m": 1.0}]}
+        c = evaluate_candidates(closed, INFO, payload,
+                                dict(DEFAULT_GAIN_PARAMS, heading_mode="fov", heading_turn_cost=0.3))["candidates"][0]
+        assert round(math.degrees(c["best_yaw"])) % 360 == want and c["heading_turn_deg"] == 0
+    payload = {"robot": [7.0, 4.0], "frontiers": [{"id": 0, "viewpoint": [5.7, 4.0], "reachable": True,
+                                                   "path_dist_m": 1.3}]}
+    c = evaluate_candidates(_room(open_side=True), INFO, payload,
+                            dict(DEFAULT_GAIN_PARAMS, heading_mode="fov", heading_turn_cost=0.3))["candidates"][0]
+    # still toward the open (east) side, possibly turned part-way toward the arrival direction, never back west
+    assert min(abs(c["best_yaw"]), abs(c["best_yaw"] - 2 * math.pi)) <= math.radians(60) + 1e-3

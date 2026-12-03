@@ -694,6 +694,8 @@ _DEFAULTS = {
                       "give_up_when_exhausted": True,
                       # 2026-12-03 WangZX: heading mode (fov | scan360) and the dwell at the heading
                       "heading_mode": "fov", "heading_dwell_frames": 6,
+                      # 2026-12-03 WangZX: turn cost of the heading choice; next goto chosen during the dwell
+                      "heading_turn_cost": 0.3, "heading_preselect": True, "heading_settle_s": 0.5,
                       # *****
                       # Date: 2026-11-25
                       # Editor: WangZX

@@ -84,6 +84,9 @@ DEFAULT_GAIN_PARAMS = {
     "heading_mode": "scan360",
     "heading_yaws": 12,
     "hfov_deg": 90.0,
+    # 2026-12-03 WangZX: the heading is chosen on utility * (1 - heading_turn_cost * turn / 180 deg), turn = the
+    # in-place turn from the arrival direction (robot -> viewpoint); the candidate's utility stays unpenalised
+    "heading_turn_cost": 0.3,
 }
 
 
@@ -1143,9 +1146,22 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
         if fov_mode:
             s_heading = s_heading or [0.0] * len(headings)
             u_heading = [utility(gk, sk + room_gain, d, reachable, p) for gk, sk in zip(g_heading, s_heading)]
-            k = max(range(len(headings)), key=lambda i: u_heading[i])
+            # *****
+            # Date: 2026-12-03
+            # Editor: WangZX
+            # Remark: Turn cost: a heading far from the arrival direction costs an in-place turn on arrival and
+            #         usually a turn back when the next path leaves (measured 1.5-3 s each on 00337). Among headings
+            #         of similar utility the smaller turn wins; a clearly better (e.g. semantic) heading still wins.
+            # *****
+            arrive = None
+            vp = fr.get("viewpoint") or ()
+            if robot and len(vp) >= 2 and math.hypot(vp[0] - robot[0], vp[1] - robot[1]) > 0.3:
+                arrive = math.atan2(vp[1] - robot[1], vp[0] - robot[0])
+            cost = float(p.get("heading_turn_cost", 0.0))
+            turn = [(_angle_diff(h, arrive) if arrive is not None else 0.0) for h in headings]
+            k = max(range(len(headings)), key=lambda i: u_heading[i] * (1.0 - cost * turn[i] / math.pi))
             candidate.update(best_yaw=round(headings[k], 4), geo_gain_360_bits=round(g, 3),
-                             geo_gain_bits=round(g_heading[k], 3),
+                             geo_gain_bits=round(g_heading[k], 3), heading_turn_deg=round(math.degrees(turn[k])),
                              heading_utilities=[round(u, 4) for u in u_heading])
             s = s_heading[k]
         semantic_gain = s + room_gain
