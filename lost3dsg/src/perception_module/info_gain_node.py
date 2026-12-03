@@ -148,6 +148,8 @@ def _node_class():
             self.found_label_threshold = float(objectnav_cfg.get("found_label_threshold", 0.75))
             self.observation_max_age = float(objectnav_cfg.get(
                 "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
+            # 2026-12-03 WangZX: the freshness rule below follows the controller's arrival rule switch
+            self.arrival_reobserve = bool(objectnav_cfg.get("arrival_reobserve", False))
             # *****
             # Date: 2026-11-24
             # Editor: WangZX
@@ -1096,10 +1098,22 @@ def _node_class():
                 #         approach and its arrival confirmation.
                 # *****
                 out["matching_objects"] = ok_rows
-                now = self.get_clock().now().nanoseconds * 1e-9
-                fresh = [r for r in ok_rows
-                         if recent_observation(r.get("observation_stamp"), now, self.observation_max_age)]
-                found = fresh[0] if fresh else None
+                # *****
+                # Date: 2026-12-03
+                # Editor: WangZX
+                # Remark: With arrival_reobserve off (default, the controller's pre-merge arrival rule) "found" is
+                #         the nearest accepted match, as before the merge. The freshness rule (a detection younger
+                #         than observation_max_age_s) almost never held with a ~20 s remote VLM per cycle, so
+                #         target_found stayed false: the BEV lost its purple target box and the write-back its
+                #         evidence while the controller was already approaching the match.
+                # *****
+                if self.arrival_reobserve:
+                    now = self.get_clock().now().nanoseconds * 1e-9
+                    fresh = [r for r in ok_rows
+                             if recent_observation(r.get("observation_stamp"), now, self.observation_max_age)]
+                    found = fresh[0] if fresh else None
+                else:
+                    found = ok_rows[0] if ok_rows else None
                 out["target_found"] = found is not None
                 if found is not None:
                     self.get_logger().info(
