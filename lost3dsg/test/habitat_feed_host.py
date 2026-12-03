@@ -1264,9 +1264,7 @@ class DynamicObjectController:
                     break
         if eye is None:
             raise ValueError("no navigable point near the object to view it from")
-        shot = self.capture({"position": [float(v) for v in center], "capture_eye": [float(v) for v in eye]})
-        rgb = np.frombuffer(zlib.decompress(base64.b64decode(shot["rgb_zlib"])), dtype=np.uint8).reshape(
-            shot["rgb_height"], shot["rgb_width"], 3)
+        rgb = self._gt_render(center, eye)
         import cv2
         scale = min(1.0, 480.0 / rgb.shape[1])
         if scale < 1.0:
@@ -1275,6 +1273,50 @@ class DynamicObjectController:
         if not ok:
             raise RuntimeError("JPEG encoding failed")
         return {"success": True, "action": "gt_view", "jpeg": enc.tobytes()}
+
+    # *****
+    # Date: 2026-12-03
+    # Editor: WangZX
+    # Remark: The GT hover view renders ONLY its own camera. Simulator.get_sensor_observations() draws every
+    #         sensor registered on the agent, so a camera left in that registry would add a full render to every
+    #         frame of the run from the first hover on (the object `capture` camera has that cost once used).
+    #         This 640x480 camera is taken out of the per-frame registry right after it is added and drawn by
+    #         hand, on demand; its transform is restored from its spec afterwards.
+    # *****
+    def _gt_sensor(self):
+        cam = getattr(self, "gt_sensor", None)
+        if cam is not None:
+            return cam
+        spec = habitat_sim.CameraSensorSpec()
+        spec.uuid = "gt_view_sensor"
+        spec.sensor_type = habitat_sim.SensorType.COLOR
+        spec.resolution = [480, 640]
+        spec.position = [0.0, 0.0, 0.0]
+        spec.orientation = [0.0, 0.0, 0.0]
+        spec.hfov = 70.0
+        self.sim.add_sensor(spec)
+        registry = getattr(self.sim, "_Simulator__sensors", None)
+        suite = registry[0] if registry else None
+        cam = suite.pop(spec.uuid, None) if suite is not None else None
+        if cam is None:
+            raise RuntimeError("could not detach the GT view camera from the per-frame sensor set")
+        self.gt_sensor = cam
+        return cam
+
+    def _gt_render(self, center, eye):
+        import magnum as mn
+        sensor = self._gt_sensor()
+        camera = sensor._sensor_object if hasattr(sensor, "_sensor_object") else sensor.sensor_object
+        node = camera.object() if callable(getattr(camera, "object", None)) else camera.object
+        view = mn.Matrix4.look_at(mn.Vector3(*[float(v) for v in eye]), mn.Vector3(*[float(v) for v in center]),
+                                  mn.Vector3(0.0, 1.0, 0.0))
+        try:
+            node.transformation = self.agent.scene_node.absolute_transformation().inverted() @ view
+            sensor.draw_observation()
+            rgb = sensor.get_observation()
+        finally:
+            camera.set_transformation_from_spec()
+        return np.ascontiguousarray(np.asarray(rgb)[..., :3], dtype=np.uint8)
 
     def execute(self, command):
         action = str(command.get("action", "")).lower()
