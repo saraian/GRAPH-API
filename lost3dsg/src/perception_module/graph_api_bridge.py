@@ -2178,6 +2178,24 @@ def _view_cone():
         return {"range_m": 4.0, "removal_m": 1.8, "hfov_deg": 90.0}
 
 
+def _attach_ovon_reference_path(data):
+    try:
+        path = json.loads((_active_output_dir() / "ovon_reference_path.json").read_text())
+    except (OSError, ValueError):
+        return
+    if isinstance(path, dict) and isinstance(path.get("points"), list):
+        data["ovon_reference_path"] = path
+
+
+def _attach_ovon_comparison_paths(data):
+    try:
+        paths = json.loads((_active_output_dir() / "ovon_comparison_paths.json").read_text())
+    except (OSError, ValueError):
+        return
+    if isinstance(paths, list):
+        data["ovon_comparison_paths"] = paths
+
+
 @app.get("/bev_data")
 def proxy_bev_data(floor_y: str = None):
     # floor_y arrives from a query string, so it is untrusted. Removing the old
@@ -2230,6 +2248,8 @@ def proxy_bev_data(floor_y: str = None):
                 data.setdefault("source_errors", []).append(
                     f"{latency_file}: {type(exc).__name__}: {exc}")
         data["view_cone"] = _view_cone()  # 2026-11-24 WangZX: effective view range for the BEV cone
+        _attach_ovon_reference_path(data)
+        _attach_ovon_comparison_paths(data)
         return JSONResponse(content=data)
 
     data = {}
@@ -2374,6 +2394,8 @@ def proxy_bev_data(floor_y: str = None):
                 bev_errors.append(f"{stats_file}: {type(exc).__name__}: {exc}")
 
     data.update(_bev_room_overlays())
+    _attach_ovon_reference_path(data)
+    _attach_ovon_comparison_paths(data)
 
     # Re-attach: the reads above may have added reasons after the earlier assignment.
     if bev_errors:

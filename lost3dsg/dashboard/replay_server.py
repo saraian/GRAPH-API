@@ -4243,6 +4243,16 @@ def build_app(bundle: Path):
         except (ValueError, TypeError, AttributeError):
             return resp
         b = current_bundle()
+        if (MODE["mode"] == "replay" and not body.get("ovon_comparison_paths")
+                and ((b / "ovon_episode.json").is_file() or (b / "ovon_metrics.json").is_file())):
+            root = str(GRAPH_API_ROOT.resolve())
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            from graphapi_cli.ovon import comparison_paths_for_bundle
+
+            paths = comparison_paths_for_bundle(b)
+            if paths:
+                body["ovon_comparison_paths"] = paths
         period, n = _frame_period(b)
         if period is not None:
             lat = body.setdefault("latencies", {})

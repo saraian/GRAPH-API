@@ -740,6 +740,14 @@ if [ -n "${GRAPHAPI_RESULT_FILE:-}" ]; then
   printf '%s\n' "$RUN_DIR" >> "$GRAPHAPI_RESULT_FILE"
 fi
 mkdir -p "$RUN_DIR/logs"
+if [ -n "${FEED_OVON_EPISODE:-}" ]; then
+  cp "$FEED_OVON_EPISODE" "$RUN_DIR/ovon_episode.json" || exit 1
+  _ovon_routes="$(dirname "$FEED_OVON_EPISODE")/ovon_comparison_paths.json"
+  if [ -f "$_ovon_routes" ]; then
+    cp "$_ovon_routes" "$RUN_DIR/ovon_comparison_paths.json" || exit 1
+  fi
+  export FEED_OVON_EPISODE="$RUN_DIR/ovon_episode.json"
+fi
 echo "    run results: $RUN_DIR (live output and bundle are the same directory)"
 
 # RUN_DIR is exported for host-side processes that need the active bundle path.

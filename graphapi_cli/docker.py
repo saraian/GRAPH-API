@@ -48,6 +48,15 @@ def mounted_paths(root, env, writable=True):
             parent = str(Path(env[key]).parent)
             if not any(Path(parent).is_relative_to(Path(existing)) for existing in mounts):
                 mounts[parent] = False
+    # External source trees are hashed by run_sim.sh before its nested application
+    # container is created. Mount their host paths into this launcher container too;
+    # EXT_MOUNTS only applies to the later application container.
+    for pair in env.get("EXT_TREES", "").split():
+        if "=" not in pair:
+            continue
+        source = Path(pair.split("=", 1)[1])
+        if source.is_dir():
+            mounts[str(source)] = False
     if env.get("XAUTHORITY") and Path(env["XAUTHORITY"]).is_file():
         mounts[env["XAUTHORITY"]] = False
     if env.get("SSH_AUTH_SOCK") and Path(env["SSH_AUTH_SOCK"]).exists():

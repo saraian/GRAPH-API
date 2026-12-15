@@ -79,6 +79,164 @@ your scene and copy its `hm3d_annotated_SPLIT_basis.scene_dataset_config.json` t
 
 </details>
 
+### HM3D-OVON ObjectNav episodes
+
+Register the HM3D validation scenes as above. Download `hm3d.tar.gz` from
+[HM3D-OVON on Hugging Face](https://huggingface.co/datasets/nyokoyama/hm3d_ovon/tree/main)
+and extract it into `habitat/datasets/ovon/`. Pass a per-scene file from a split's
+`content/` directory and the episode ID. The usual perception and VLM
+configuration is required.
+
+```bash
+./graphapi run sim \
+  --ovon-episodes habitat/datasets/ovon/hm3d/val_seen/content/4ok3usBNeis.json.gz \
+  --episode-id 283
+```
+
+GRAPH-API starts a fresh map at the episode's position and orientation.
+Its ObjectNav controller chooses where to explore and when to declare STOP.
+To confirm a detection, it approaches a reachable viewpoint and turns toward
+the estimated position of that object. Once perception and the scene graph
+have checked the directed view, it can move on if the detection is unconfirmed.
+Any semantic match observed from the final confirmation pose can confirm
+the query when it is close to the robot and has a clear line of sight.
+With Boxer, that view goes to the front of the perception queue and the VLM
+reviews proposals for the requested category. Its request can overlap one
+exploration request. When confirmation is published first, the earlier
+exploration result is discarded so that scene-graph updates stay in capture
+order. Set `task.objectnav.parallel_confirmation: false` for a sequential comparison.
+OVON limits Boxer VLM processing to 20 seconds per frame, including retries.
+On timeout, the frame is discarded and perception moves to fresher evidence.
+Set `vlm.boxer_frame_timeout_s` to change the budget.
+The evaluator uses the annotated viewpoints to score STOP with a geodesic
+threshold of 0.25 m and records up to 500 actions. Forward actions move up to
+0.25 m and turns rotate by 30 degrees. Each bundle contains `ovon_metrics.json`
+with the movement settings, result, path length, SPL and termination reason.
+OVON defaults to a two-frame perception queue. Set `FRAME_QUEUE_MAX` for
+an individual comparison run. The effective queue size is saved in `config.yaml`.
+Pass a positive count to summarize the most recent OVON runs with saved metrics.
+Runs are ordered by start time, and reruns of the same episode count separately.
+To aggregate a specific experiment, pass its metric files directly.
+
+```bash
+./graphapi ovon-summary 5
+./graphapi ovon-summary results/RUN_A/ovon_metrics.json results/RUN_B/ovon_metrics.json
+```
+
+This protocol uses GRAPH-API's RGB-D camera and single-storey navigation.
+Report these settings and the wall-clock timeout when comparing with OVON
+baselines.
+
+For a comparison on all scenes and episodes of `val_unseen`, prepare the
+split and read the paired results from the repository root.
+
+```bash
+python3 -m tools.baselines.ovon_compare prepare
+python3 -m tools.baselines.ovon_compare report --summary-only
+```
+
+On the workstation with the public OVON DAgRL checkpoint and OVON checkout,
+use the simulation image to run the evaluation. The optional `--check`
+argument prepares the dependencies, starts the environment on CUDA, checks the
+checkpoint, and runs policy inference on synthetic observations without
+evaluating episodes.
+
+```bash
+./tools/baselines/run_ovon_dagrl.sh
+```
+
+For a paired comparison on the episodes with saved GRAPH-API metrics, use
+`./tools/baselines/run_ovon_dagrl.sh --matched-graphapi`. The selection is saved
+on first use in `results/ovon-comparison/val_unseen/matched`.
+Pass `--directory results/ovon-comparison/val_unseen/matched` before the
+`report` subcommand to read those results.
+
+In a separately installed OVON environment, run the same evaluation with
+explicit paths.
+
+```bash
+python3 -m tools.baselines.ovon_compare dagrl \
+  --upstream /path/to/ovon --checkpoint /path/to/DAgRL.pth
+```
+
+The report reads the latest GRAPH-API run per selected episode by default.
+Use `report --last N` to take the latest N scored GRAPH-API runs in the
+selected split and episode manifest, including reruns. The report shows how
+many of those runs have a result for each baseline.
+Use `python3 -m tools.baselines.ovon_compare recent N` to take the last N
+scored runs across validation splits, evaluate any missing baselines on their
+episodes, and print the paired comparison. Add `--dry-run` to preview the
+selection and baseline work. Repeated GRAPH-API runs share the baseline
+evaluation for their episode but each contributes to the report.
+Pass explicit `ovon_metrics.json` paths to pin those runs. It reads baseline
+exports from `results/ovon-comparison/val_unseen/{dagger,vlfm,dagrl-od}/episodes.json`
+and computes each pair of averages over the same scored episodes. The internal
+`dagger/` directory and legacy `dagrl/` path hold results reported as **DAgRL**
+using the public OVON checkpoint. Its embedded config lists `ver_dagger` and
+`finetune.enabled=False`, so the PPO fine-tuning status is unverified.
+Each export row has `scene_id`, `episode_id`, `target`, `success`,
+and `spl`.
+The [paper's Table III](https://arxiv.org/html/2409.14296v1#S5.T3) reports
+full-split results.
+
+For VLFM, the launcher uses [RTNav's synchronous OVON reproduction](https://arxiv.org/html/2608.26496v1#A2.SS2)
+with `owlv2-base-patch16-ensemble`. It uses the prepared matched episodes by
+default. Pass `--directory results/ovon-comparison/val_unseen` for the whole split.
+The environment uses OVON's 500-action budget and 0.25 m success radius. Sliding
+is enabled to match the public DAgRL checkpoint evaluation configuration.
+MobileSAM runs on the CPU to leave GPU memory for OWLv2, BLIP-2, and PointNav.
+
+```bash
+python3 -m tools.baselines.run_ovon_vlfm --setup
+python3 -m tools.baselines.run_ovon_vlfm --check
+python3 -m tools.baselines.run_ovon_vlfm
+```
+
+The VLFM startup check starts Habitat and the agent together, waits for the ROS
+services, and computes a policy action from a synthetic observation before any
+episode is reset. Each evaluation saves its container output in
+`vlfm/run-*/compose.log` within the comparison directory.
+
+DAgRL+OD reuses the public OVON checkpoint for exploration and the VLFM runtime
+for OWLv2, MobileSAM and PointNav. PointNav takes over when the detected target
+can be localized. The object map continues to receive observations during the
+approach and supplies a goal at each step. DAgRL resumes exploration if the
+map has no goal. Habitat evaluates Success and SPL on the same episodes as
+DAgRL. Depth is normalized over 0.5–5 m, matching the PointNav checkpoint and
+the VLFM evaluator. Results are saved under `dagrl-od/updated/depth-0.5-5/`.
+The report and BEV use this run after it completes. Earlier runs remain
+under `dagrl-od/` and `dagrl-od/updated/`.
+
+```bash
+./tools/baselines/run_ovon_dagrl.sh --matched-graphapi --object-detector --check
+./tools/baselines/run_ovon_dagrl.sh --matched-graphapi --object-detector
+```
+
+Omit `--matched-graphapi` to evaluate the full prepared `val_unseen` split.
+The model service uses the cached VLFM weights and image from `--setup`.
+
+To diagnose the handoff on the matched episodes, run DAgRL+OD with
+`--diagnostics` and read the diagnostic table.
+
+```bash
+./tools/baselines/run_ovon_dagrl.sh --matched-graphapi --object-detector --diagnostics
+python3 -m tools.baselines.ovon_compare --directory results/ovon-comparison/val_unseen/matched diagnostics
+```
+
+The rerun writes to `dagrl-od/updated/depth-0.5-5/diagnostics`.
+Its JSON exports include the first accepted detection, the action where
+PointNav takes over, subsequent goal changes in the episode coordinate frame, the
+distance to the goal reported by Habitat, and whether the agent called STOP.
+
+The expanded BEV has separate checkboxes for available baseline trajectories
+for the active episode. These trajectories are loaded at launch and start hidden.
+The DAgRL command records the simulator's starting position and positions after
+its actions. It saves one trace as soon as each episode finishes and uses
+Habitat's threaded evaluation environment to attach the recorder. For another
+OVON-compatible evaluator, export a `trajectory_ros` sequence of `[x, y, z]`
+positions in ROS map coordinates and metres in the matching export row. For a
+Habitat position `[hx, hy, hz]`, use `[-hz, -hx, hy]`.
+
 ## TIAGO
 
 Supply **your private PAL Docker**. Reuse a prepared container:

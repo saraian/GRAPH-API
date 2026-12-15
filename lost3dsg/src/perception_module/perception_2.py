@@ -8,7 +8,7 @@ import time
 import uuid
 import urllib.request
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from functools import partial
 from threading import Lock
@@ -246,6 +246,7 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
     def __init__(self):
         super().__init__("detection_node")
         self.sensor_cb_group = ReentrantCallbackGroup()
+        self.capture_cb_group = MutuallyExclusiveCallbackGroup()
         self.perception_cb_group = MutuallyExclusiveCallbackGroup()
         # THE MOTION WATCH GETS ITS OWN GROUP, and this is not tidiness.
         #
@@ -265,6 +266,7 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         # position against one this same callback had just replaced.
         self.motion_cb_group = MutuallyExclusiveCallbackGroup()
         self._perception_lock = Lock()
+        self._frame_queue_lock = Lock()
         self._clip_sidecar_lock = Lock()
 
         self.file_logger = module_logger
@@ -575,6 +577,19 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         # it: a snapshot cannot be invalidated by motion that happened after it was taken.
         self._queued_frame = None
         self._queue_last_pose = None
+        self._confirmation_capture_after = None
+        task = CFG.get("task") or {}
+        objectnav = task.get("objectnav") or {}
+        self._confirmation_target = (objectnav.get("target") if objectnav.get("focus_confirmation")
+                                     and _perc_cfg.get("detector", "vlm").lower() == "boxer" else None)
+        self._confirmation_vlm_executor = None
+        if self.frame_queue is not None and self._confirmation_target and objectnav.get("parallel_confirmation"):
+            self._confirmation_vlm_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="confirmation_vlm")
+        if self.frame_queue is not None and task.get("mode") == "ObjectNav":
+            self.create_subscription(
+                String, os.environ.get("SCAN_COMPLETE_TOPIC", "/habitat/scan_complete"),
+                self._on_confirmation_view, 10, callback_group=self.capture_cb_group)
         self._queue_captured = 0
         self._queue_redundant = 0
         self._queue_dropped = 0
@@ -669,11 +684,9 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
     def _create_timers(self):
         self.create_timer(0.5, self._perception_timer_callback, callback_group=self.perception_cb_group)
         if self.frame_queue is not None:
-            # SENSOR group on purpose: reentrant, so capture continues while a cycle holds
-            # the perception group. On the perception group this would be serialised behind
-            # the cycle and the queue could never buffer anything.
+            # Keep capture separate from inference and order confirmation requests with captures.
             self.create_timer(0.5, self._capture_frame_callback,
-                              callback_group=self.sensor_cb_group)
+                              callback_group=self.capture_cb_group)
             self._queue_depth_pub = self.create_publisher(
                 Int32, "/perception/frame_queue_depth", 10)
         self.create_timer(1.0, self.joint_callback, callback_group=self.motion_cb_group)
@@ -748,6 +761,14 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         ang = 2.0 * math.acos(max(-1.0, min(1.0, dot)))
         return lin, ang
 
+    def _on_confirmation_view(self, msg):
+        try:
+            stamp = json.loads(msg.data).get("confirmation_view_stamp")
+        except (ValueError, AttributeError):
+            return
+        if isinstance(stamp, (int, float)) and math.isfinite(stamp) and stamp > 0:
+            self._confirmation_capture_after = stamp
+
     def _capture_frame_callback(self):
         """Take one snapshot into the queue, if it shows a viewpoint the last one did not.
 
@@ -760,15 +781,33 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         if frame is None:
             return
         pose = self._frame_viewpoint(frame)
-        if pose is not None and self._queue_last_pose is not None:
+        requested = getattr(self, "_confirmation_capture_after", None)
+        stamp = frame.get("timestamp")
+        is_confirmation = (requested is not None and stamp is not None
+                           and stamp.sec + stamp.nanosec * 1e-9 >= requested)
+        if not is_confirmation and pose is not None and self._queue_last_pose is not None:
             lin, ang = self._viewpoint_delta(self._queue_last_pose, pose)
             if (lin < self.frame_queue_min_translation_m
                     and ang < self.frame_queue_min_rotation_rad):
                 self._queue_redundant += 1
                 return
-        if len(self.frame_queue) == self.frame_queue.maxlen:
-            self._queue_dropped += 1
-            evicted = self.frame_queue[0]
+        with self._frame_queue_lock:
+            full = len(self.frame_queue) == self.frame_queue.maxlen
+            if not is_confirmation and full and self.frame_queue[0].get("_confirmation_view"):
+                self._queue_dropped += 1
+                return
+            evicted_frames = (self.frame_queue[0],) if full else ()
+            # A confirmation supersedes the pending, older travel frames.
+            if is_confirmation:
+                evicted_frames = tuple(self.frame_queue)
+                self.frame_queue.clear()
+                frame["_confirmation_view"] = True
+                frame["_confirmation_target"] = self._confirmation_target
+                self._confirmation_capture_after = None
+            frame["_queued_at_mono"] = time.monotonic()
+            self.frame_queue.append(frame)
+            self._queue_dropped += len(evicted_frames)
+        for evicted in evicted_frames:
             evicted_stamp = evicted.get("timestamp") if isinstance(evicted, dict) else None
             archive = getattr(self, "detection_archive", None)
             if archive is not None:
@@ -776,11 +815,6 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
                     "capture_queue_evicted",
                     frame_id=frame_id_from_stamp(evicted_stamp),
                     queue_depth=int(self.frame_queue.maxlen))
-        # Stamped so the CYCLE can report how stale the frame it processed was. Without this
-        # the queue's cost is unmeasurable: a deep queue trades freshness for nothing when it
-        # is saturated, and only the age says which is happening.
-        frame["_queued_at_mono"] = time.monotonic()
-        self.frame_queue.append(frame)
         self._queue_last_pose = pose
         self._queue_captured += 1
         pub = getattr(self, "_queue_depth_pub", None)
@@ -788,6 +822,48 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             msg = Int32()
             msg.data = len(self.frame_queue)
             pub.publish(msg)
+
+    def _wait_for_exploration_vlm(self, future, exploration_frame, deadline=None):
+        while not future.done():
+            remaining = 0.1 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            confirmation = None
+            if self._localised():
+                with self._frame_queue_lock:
+                    if self.frame_queue and self.frame_queue[0].get("_confirmation_target"):
+                        confirmation = self.frame_queue.popleft()
+            if confirmation is None:
+                wait((future,), timeout=min(remaining, 0.1))
+                continue
+            # Only the HTTP calls overlap. The same perception thread still runs BoxerNet
+            # and publishes observations, so the two cycles never write shared state concurrently.
+            confirmation["_overlapped_exploration"] = True
+            saved_frame, saved_age = self._queued_frame, self._last_queue_age_s
+            self._queued_frame = confirmation
+            try:
+                self.publish_objects(frame=confirmation)
+            finally:
+                self._queued_frame = saved_frame
+                self._last_queue_age_s = saved_age
+            if not confirmation.get("_boxer_vlm_failed"):
+                exploration_frame["_superseded_by_confirmation"] = True
+
+    def discard_stale_exploration_frames(self):
+        if self.frame_queue is None:
+            return
+        with self._frame_queue_lock:
+            if len(self.frame_queue) <= 1 or self.frame_queue[0].get("_confirmation_view"):
+                return
+            latest = self.frame_queue.pop()
+            discarded = tuple(self.frame_queue)
+            self.frame_queue.clear()
+            self.frame_queue.append(latest)
+            self._queue_dropped += len(discarded)
+        for frame in discarded:
+            self.detection_archive.record_event(
+                "capture_queue_evicted", frame_id=frame_id_from_stamp(frame.get("timestamp")),
+                reason="boxer_vlm_timeout")
 
     def _abort_if_moving(self, stage):
         # A queued frame is a SNAPSHOT. Its pixels and its transform were captured together,
@@ -859,9 +935,10 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         # would discard exactly the evidence this exists to keep. A manual trigger still
         # wins, because an operator asking for a cycle means the live view, not the backlog.
         if self.frame_queue is not None and not self.manual_trigger_requested:
-            if not self.frame_queue:
+            with self._frame_queue_lock:
+                frame = self.frame_queue.popleft() if self.frame_queue else None
+            if frame is None:
                 return
-            frame = self.frame_queue.popleft()
             self._queued_frame = frame
             try:
                 self._run_perception_cycle(
@@ -1072,10 +1149,27 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         cycle_id = uuid.uuid4().hex[:16]
 
         # TF-dependent: calcolata subito, finché lo stamp è ancora nel buffer TF
-        fov_volume = compute_fov_volume_from_depth(depth, camera_info, self, stamp=cycle_stamp)
+        # A target-only review cannot supply negative evidence about other objects in the view.
+        fov_volume = ({} if camera_data.get("_confirmation_target") else
+                      compute_fov_volume_from_depth(depth, camera_info, self, stamp=cycle_stamp))
 
         self.log_both("info", "publish_objects: before run_detection")
         detections = self.run_detection(camera_data)
+        if camera_data.get("_superseded_by_confirmation"):
+            self.detection_archive.record_event(
+                "cycle_discarded", frame_id=frame_id_from_stamp(cycle_stamp),
+                cycle_id=cycle_id, reason="superseded_by_confirmation")
+            return
+        if camera_data.get("_boxer_vlm_failed"):
+            timed_out = camera_data.get("_boxer_vlm_timed_out")
+            reason = "boxer_vlm_timeout" if timed_out else "boxer_vlm_error"
+            if timed_out and not camera_data.get("_confirmation_target"):
+                self.discard_stale_exploration_frames()
+            self.detection_archive.record_event(
+                "cycle_discarded", frame_id=frame_id_from_stamp(cycle_stamp), cycle_id=cycle_id, reason=reason)
+            self._record_cycle_ms(time.time() - t_cycle, frame_id=frame_id_from_stamp(cycle_stamp),
+                                  n_detections=0)
+            return
         camera_frame_id = str(getattr(getattr(camera_info, "header", None), "frame_id", "") or "")
         for detection_index, det in enumerate(detections):
             det.observation = make_observation_ref(
@@ -1105,6 +1199,9 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             # LAT-2: hand over the FOV computed at the top of this cycle instead of
             # letting the empty-state path project the whole depth image a second time.
             self.publish_empty_state(depth, camera_info, cycle_stamp, fov_volume=fov_volume)
+            if camera_data.get("_confirmation_target"):
+                self._record_cycle_ms(time.time() - t_cycle, frame_id=frame_id_from_stamp(cycle_stamp),
+                                      n_detections=0)
             return
 
         # Give every detector output a stable identity before any downstream stage can
@@ -2213,6 +2310,8 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             self._vlm_executor.shutdown(wait=False)
         except Exception:
             pass
+        if self._confirmation_vlm_executor is not None:
+            self._confirmation_vlm_executor.shutdown(wait=False, cancel_futures=True)
         if getattr(self, "boxer_runtime", None) is not None:
             self.boxer_runtime.close()
             self.boxer_runtime = None

@@ -20,7 +20,7 @@ from utils import statistical_outlier_removal, get_distinct_color
 from box_view import BOX_EDGES, box_corners_map, pca_oriented_box, project_visible
 from config import CFG, vlm_completion_kwargs, world_frame
 import struct
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
 import base64
 from rclpy.duration import Duration
 from rclpy.time import Time
@@ -987,11 +987,6 @@ _client = None
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"})
 
-_KEY_SOURCES = ("config vlm.api_key", "$GEMINI_API_KEY", "$GOOGLE_API_KEY",
-                "$OPENAI_API_KEY", "$REGOLO_API_KEY", "$OPENROUTER_API_KEY",
-                "the legacy api.txt beside cv_utils.py")
-
-
 def _endpoint_is_local(base_url):
     """A local server ignores the key entirely; a remote one does not.
 
@@ -1041,29 +1036,19 @@ def _is_local_ollama_vlm():
 
 def _resolve_api_key():
     vlm = CFG.get("vlm", {}) or {}
+    base_url = vlm.get("base_url", "")
     if _is_gemini_vlm():
-        key = (
-            vlm.get("api_key")
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("REGOLO_API_KEY")
-            or os.environ.get("OPENROUTER_API_KEY", "")
-        )
+        endpoint_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
     else:
         try:
-            host = (urllib.parse.urlparse(str(vlm.get("base_url", ""))).hostname or "").lower()
+            host = (urllib.parse.urlparse(str(base_url)).hostname or "").lower()
         except Exception:
             host = ""
-        # When both variables are present, use the credential named for the selected
-        # endpoint. run_sim may also mirror REGOLO_API_KEY into OPENAI_API_KEY for
-        # OpenAI-compatible clients, so the generic variable must not shadow Regolo's key.
-        endpoint_keys = (("REGOLO_API_KEY", "OPENAI_API_KEY")
+        endpoint_keys = (("REGOLO_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
                          if host == "api.regolo.ai" else
-                         ("OPENAI_API_KEY", "REGOLO_API_KEY"))
-        key = vlm.get("api_key") or next(
-            (os.environ.get(name) for name in endpoint_keys + ("OPENROUTER_API_KEY",)
-             if os.environ.get(name)), "")
+                         ("OPENAI_API_KEY", "OPENROUTER_API_KEY"))
+    key = vlm.get("api_key") or next(
+        (os.environ.get(name) for name in endpoint_keys if os.environ.get(name)), "")
     if not key:
         legacy = os.path.join(os.path.dirname(__file__), "api.txt")
         if os.path.exists(legacy):
@@ -1083,15 +1068,10 @@ def _resolve_api_key():
     # that reads as "the key you configured was rejected" when the truth is that no key was
     # ever found. The misdirection is the defect, not the placeholder -- a wrong credential
     # and an absent one are different faults and were indistinguishable at the call site.
-    base_url = vlm.get("base_url", "")
     if _endpoint_is_local(base_url):
         return "ollama"
-    env_hint = "$GEMINI_API_KEY or $GOOGLE_API_KEY" if _is_gemini_vlm() else "$OPENAI_API_KEY"
     raise RuntimeError(
-        f"no VLM API key found for {base_url!r}, which is not a local endpoint. "
-        f"Searched, in order: {', '.join(_KEY_SOURCES)}. Refusing to send the literal "
-        f'string "ollama" as a credential: the 401 it produces reads as a rejected key '
-        f"rather than a missing one. Set {env_hint} or vlm.api_key."
+        f"no VLM API key found for {base_url!r}. Set {endpoint_keys[0]} or vlm.api_key."
     )
 
 
@@ -1368,7 +1348,7 @@ def _gemini_completion(prompt, encoded_image, timeout, response_format=None, mod
 
 def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, image_detail=None,
              trace_fn=None, request_kind="vlm", model=None, image_mime_type=None,
-             additional_images=None):
+             additional_images=None, retries=None):
     """One VLM round-trip. Transport failures (timeout, malformed envelope)
     retry up to cfg vlm.retries times, then raise — never silently degraded.
     A well-formed response is returned as-is (may be empty: a semantic outcome
@@ -1388,11 +1368,11 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
     image_b64_chars = len(encoded_image or "") + sum(
         len(image.get("encoded_image") or "") for image in additional_images)
     image_count = int(bool(encoded_image)) + len(additional_images)
-    attempts_total = CFG["vlm"]["retries"] + 1
+    attempts_total = (CFG["vlm"]["retries"] if retries is None else retries) + 1
     model_name = model or CFG["vlm"]["model"]
     gemini = _is_gemini_vlm()
     call_started = time.perf_counter()
-    for attempt in range(CFG["vlm"]["retries"] + 1):
+    for attempt in range(attempts_total):
         # GA-288. BACKOFF, because there was none. Run 20260903_135823 died at 18 cycles on
         # a DNS blip ("Temporary failure in name resolution") that lasted under a second:
         # three attempts fired back-to-back inside that second, all failed, and the raise
@@ -1528,6 +1508,8 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
                 break
     attempts_made = attempt + 1
     last_detail = f"{type(last_err).__name__}: {str(last_err)[:240]}" if last_err else "unknown"
+    if retries is not None and isinstance(last_err, (TimeoutError, APITimeoutError)):
+        raise TimeoutError(f"VLM transport timed out: {last_detail}") from last_err
     raise RuntimeError(
         f"VLM request failed after {attempts_made}/{attempts_total} attempts; "
         f"last_error={last_detail}"

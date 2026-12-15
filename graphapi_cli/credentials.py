@@ -23,14 +23,14 @@ def prepare_vlm_credentials(root, cfg, env):
     """Use the inference client's credential order; never log or persist a key."""
     vlm = cfg.get("vlm", {}) or {}
     base_url = str(vlm.get("base_url", ""))
+    host = (urlparse(base_url).hostname or "").lower()
     gemini = is_gemini(vlm)
     if gemini:
-        names = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY",
-                 "REGOLO_API_KEY", "OPENROUTER_API_KEY")
-    elif (urlparse(base_url).hostname or "").lower() == "api.regolo.ai":
+        names = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
+    elif host == "api.regolo.ai":
         names = ("REGOLO_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
     else:
-        names = ("OPENAI_API_KEY", "REGOLO_API_KEY", "OPENROUTER_API_KEY")
+        names = ("OPENAI_API_KEY", "OPENROUTER_API_KEY")
     key = str(vlm.get("api_key") or "").strip()
     if not key:
         key = next((str(env[name]).strip() for name in names
@@ -39,8 +39,13 @@ def prepare_vlm_credentials(root, cfg, env):
         legacy = Path(root) / "lost3dsg/src/perception_module/api.txt"
         if legacy.is_file():
             key = legacy.read_text().strip()
-    if not key and urlparse(base_url).hostname not in LOCAL_HOSTS:
-        host = urlparse(base_url).hostname or "the configured remote endpoint"
+    if not key and host not in LOCAL_HOSTS:
+        if env.get("REGOLO_API_KEY") and "REGOLO_API_KEY" not in names:
+            raise ConfigurationError(
+                f"VLM API key is missing for {host or 'the configured remote endpoint'}. "
+                "To use REGOLO_API_KEY, select a VLM config with base_url https://api.regolo.ai/v1."
+            )
+        host = host or "the configured remote endpoint"
         hint = ("GEMINI_API_KEY" if gemini else
                 "REGOLO_API_KEY" if host == "api.regolo.ai" else
                 "OPENROUTER_API_KEY" if host == "openrouter.ai" else "OPENAI_API_KEY")
@@ -55,6 +60,8 @@ def prepare_vlm_credentials(root, cfg, env):
         # where api.txt may belong to a different checkout. Keep the same key
         # precedence after removing secrets from the resolved YAML.
         env["GEMINI_API_KEY" if gemini else "OPENAI_API_KEY"] = key
+        if not gemini and host == "api.regolo.ai":
+            env["REGOLO_API_KEY"] = key
     env["GRAPHAPI_VLM_CHECKED"] = "1"
 
 
