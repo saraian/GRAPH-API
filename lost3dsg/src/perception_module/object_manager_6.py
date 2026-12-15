@@ -889,6 +889,10 @@ class ObjectManagerService(Node):
         
         # Publishers
         self.kb_add_pub = self.create_publisher(String, '/kb/add_fact', 10)
+        self._perception_processed_pub = None
+        if (CFG.get("task") or {}).get("mode") == "ObjectNav":
+            self._perception_processed_pub = self.create_publisher(
+                TimeMsg, "/graph/perception_processed", 10)
         self.persistent_bbox_pub=self.object_services.persistent_bbox_pub
         self.persistent_centroids_pub = self.object_services.persistent_centroids_pub
         self.considered_volume_pub = self.object_services.considered_volume_pub
@@ -3184,6 +3188,9 @@ class ObjectManagerService(Node):
                     cycle_id=str(getattr(bboxes, "cycle_id", "") or ""))
             response = ObjectTrackingService.Response()
             self.object_tracking_callback(request, response)
+            processed_pub = getattr(self, "_perception_processed_pub", None)
+            if processed_pub is not None and response.status != "moving":
+                processed_pub.publish(bboxes.header.stamp)
             # The final navigation scan is not the end of perception: queued VLM
             # cycles can still add objects after that audit. Reconcile those late
             # updates too, using the same debounced queue and fresh full sweeps.

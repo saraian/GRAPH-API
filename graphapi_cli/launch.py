@@ -68,6 +68,21 @@ def prepare_job(root, request, inherited=None):
         env["TIAGO_BAG_DIR"] = str(bag.parent)
     if mode == "sim" and (not env.get("HM3D_ROOT") or not Path(env["HM3D_ROOT"]).is_dir()):
         raise ValueError("register the scene dataset first: graphapi setup sim --dataset /path/to/hm3d")
+    episode = None
+    if request.get("ovon_episodes"):
+        from .ovon import load_episode
+        episode = load_episode(request["ovon_episodes"], request["episode_id"])
+        scene = Path(episode["scene_id"])
+        dataset = Path(env["HM3D_ROOT"])
+        mesh = next((dataset / relative for relative in (Path(*scene.parts[1:]), Path(*scene.parts[-2:]))
+                     if (dataset / relative).is_file()), None)
+        if mesh is None:
+            raise ValueError(f"OVON scene {scene.parent.name} is missing from {dataset}")
+        env["HABITAT_SCENE"] = str(mesh)
+        env.pop("FEED_SPAWN_FLOOR", None)
+        env["FEED_GT_TARGETS"] = json.dumps(episode["ground_truth"])
+        request.update(scene=episode["scene"], target=episode["target"])
+    env.pop("FEED_OVON_EPISODE", None)
     selected = request.get("config")
     profile = request.get("profile")
     if not selected and profile and profile not in ("sim", "sim-gt", "tiago", "bag"):
@@ -94,7 +109,29 @@ def prepare_job(root, request, inherited=None):
         overrides["task"] = task
         if request["task"] != "Building":
             overrides["bev"] = {"source": "ros", "map_topic": "/rtabmap/map", "base_frame": "base_link"}
+    if episode:
+        from .ovon import TURN_STEP_DEG
+        overrides["exploration"] = {"auto": {"start_enabled": True}}
+        overrides.setdefault("task", {}).setdefault("objectnav", {})["focus_confirmation"] = True
+        overrides.setdefault("habitat", {}).update(
+            turn_step_deg=TURN_STEP_DEG, revisit_scan_frames=360 // TURN_STEP_DEG)
+        queue_max = int(env.get("FRAME_QUEUE_MAX") or 2)
+        env["FRAME_QUEUE_MAX"] = str(queue_max)
+        overrides["perception"] = {"frame_queue_max": queue_max}
     source, cfg = resolve_config(root, selected, request.get("local"), overrides)
+    if episode:
+        cfg["task"]["objectnav"].setdefault("parallel_confirmation", True)
+        cfg.setdefault("vlm", {}).setdefault("boxer_frame_timeout_s", 20.0)
+    if mode == "sim":
+        paths = cfg.setdefault("paths", {})
+        # Older experiment profiles point at the original machine's VitSAM directory.
+        # The managed simulation mounts the prepared weights at /models/vitsam.
+        for part in ("encoder", "decoder"):
+            key = f"vitsam_{part}"
+            filename = f"l2_{part}.onnx"
+            legacy_path = f"/root/exchange/lost3dsg/src/perception_module/utils/{filename}"
+            if not paths.get(key) or paths[key] == legacy_path:
+                paths[key] = f"/models/vitsam/{filename}"
     if uses_vlm(request, env):
         prepare_vlm_credentials(root, cfg, env)
     if cfg.get("vlm", {}).get("api_key"):
@@ -168,6 +205,15 @@ def prepare_job(root, request, inherited=None):
             # These are allocated endpoints, not experiment parameters.
             resolved.write_text(yaml.safe_dump(cfg, sort_keys=False))
             env["HF_CACHE"] = env["HF_SHARED_CACHE"]
+            if episode:
+                from .ovon import comparison_paths
+
+                episode_path = output / "ovon_episode.json"
+                write_json(episode_path, episode)
+                env["FEED_OVON_EPISODE"] = str(episode_path)
+                routes = comparison_paths(workspace / "results", episode)
+                if routes:
+                    write_json(output / "ovon_comparison_paths.json", routes)
         else:
             env.setdefault("FOUND_TMUX_SESSION", "found_tiago")
         state = {"operation_id": op, "mode": mode, "state": "PREPARING", "pid": os.getpid(),
@@ -185,6 +231,8 @@ def prepare_job(root, request, inherited=None):
         # *****
         if mode == "sim":
             state["task"] = (cfg.get("task") or {}).get("mode", "Building")
+            if episode:
+                state.update(episode_id=episode["episode_id"], ovon_episodes=episode["source"])
             if (cfg.get("task") or {}).get("objectnav", {}).get("target"):
                 state["target"] = cfg["task"]["objectnav"]["target"]
         from .rviz_config import settings as viewer_settings

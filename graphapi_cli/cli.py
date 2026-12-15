@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -82,6 +83,8 @@ def parser():
         sub.add_argument("--detach", action="store_true", help="run in the background and print an ID for status, logs and stop")
         if name == "sim":
             sub.add_argument("--scene", metavar="NAME", help="scene to load, for example hm3d_00861")
+            sub.add_argument("--ovon-episodes", metavar="FILE", help="OVON per-scene content JSON.gz to run in ObjectNav mode")
+            sub.add_argument("--episode-id", metavar="ID", help="episode ID in --ovon-episodes")
             sub.add_argument("--one-storey", action="store_true", help="run one floor instead of separate runs for each saved floor")
             floors = sub.add_mutually_exclusive_group()
             floors.add_argument("--floor", metavar="HEIGHT", help="run one floor at this height in metres; for negative values use --floor=-1.59")
@@ -184,6 +187,9 @@ def parser():
     tiago.add_argument("arguments", metavar="OPTIONS", nargs=argparse.REMAINDER, help="container name or action options; use network status to inspect the network")
     maps = commands.add_parser("maps", help="inspect the existing per-scene/per-floor map library")
     maps.add_argument("action", choices=("list",), help="list saved map databases")
+    ovon_summary = commands.add_parser("ovon-summary", help="aggregate Success Rate and SPL across OVON runs")
+    ovon_summary.add_argument("metrics", nargs="+", metavar="N_OR_METRICS_FILE",
+                              help="positive number of recent scored runs, or one ovon_metrics.json per episode")
     job = commands.add_parser("_job", help=argparse.SUPPRESS)
     job.add_argument("payload")
     commands._choices_actions[:] = [a for a in commands._choices_actions if a.dest != "_job"]
@@ -334,6 +340,18 @@ def main(argv=None):
             from .setup import setup
             setup(root, env, args)
             return 0
+        if command == "ovon-summary":
+            from .ovon import latest_metrics, summarize
+            if re.fullmatch(r"[+-]?[0-9]+", args.metrics[0]):
+                if len(args.metrics) != 1:
+                    raise ConfigurationError("pass a single run count or a list of OVON metric files")
+                paths = latest_metrics(Path(env["WORKSPACE_ROOT"]) / "results", int(args.metrics[0]))
+                summary = summarize(paths, allow_repeated_episodes=True)
+                summary["runs"] = [path.parent.name for path in paths]
+            else:
+                summary = summarize([path_from(path, root) for path in args.metrics])
+            _emit(summary, True)
+            return 0
         if command == "run":
             from .launch import start
             request = vars(args).copy()
@@ -352,6 +370,18 @@ def main(argv=None):
             #         and --target is only accepted with ObjectNav.
             # *****
             task = request.get("task")
+            if request.get("ovon_episodes"):
+                if not request.get("episode_id"):
+                    raise ConfigurationError("--ovon-episodes requires --episode-id")
+                if task == "Exploration" or any(request.get(key) is not None for key in ("scene", "target", "floor")):
+                    raise ConfigurationError("OVON provides the ObjectNav scene, category and starting floor")
+                if request.get("executor") not in (None, "primitive"):
+                    raise ConfigurationError("OVON requires the primitive executor to count discrete actions")
+                request["ovon_episodes"] = str(path_from(request["ovon_episodes"], root))
+                task = "ObjectNav"
+                request.update(task=task, executor="primitive", one_storey=True)
+            elif request.get("episode_id"):
+                raise ConfigurationError("--episode-id requires --ovon-episodes")
             if request.get("target") and task != "ObjectNav":
                 raise ConfigurationError("--target is only used with --task ObjectNav")
             if request.get("executor") and task not in UNKNOWN_SCENE_TASKS:

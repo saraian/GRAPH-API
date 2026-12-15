@@ -645,6 +645,13 @@ def _node_class():
                 return
             auto = bool(st.get("auto_mode"))
             active = st.get("active")
+            termination = st.get("task_termination")
+            if termination:
+                if self.nav2_follower is not None:
+                    self.nav2_follower.sync(None)
+                message = "action budget exhausted" if termination == "action_budget" else termination
+                self.state.update(auto=auto, phase="ended", target=None, message=message)
+                return
             if self.nav2_follower is not None:
                 self.nav2_follower.sync(None if active and active.get("retrace") else active)
             self.state["auto"] = auto

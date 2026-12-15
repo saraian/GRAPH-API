@@ -128,31 +128,56 @@ class DetectionPipelineMixin:
             semantic_by_index = {}
             semantic_wall_s = [0.0]
             semantic_future = [None]
+            deadline = None
+            budget_s = float((CFG.get("vlm") or {}).get("boxer_frame_timeout_s") or 0)
+            target = camera_data.get("_confirmation_target")
+            confirmation_executor = getattr(self, "_confirmation_vlm_executor", None)
+            executor = (confirmation_executor if target and confirmation_executor is not None
+                        else self._vlm_executor)
 
             def classify_proposals(proposals):
+                nonlocal deadline
                 # Run one batch VLM request while BoxerNet computes 3D boxes.
                 semantic_wall_s[0] = time.time()
-                semantic_future[0] = self._vlm_executor.submit(
-                    self._classify_boxer_frame, camera_data["rgb"], proposals)
+                deadline = time.monotonic() + budget_s if budget_s > 0 else None
+                semantic_future[0] = executor.submit(
+                    self._classify_boxer_frame, camera_data["rgb"], proposals, target, deadline)
 
             result = self.boxer_runtime.infer(
                 camera_data["rgb"], camera_data["depth"], camera_data["camera_info"],
                 camera_data["transform"], on_boxes_2d=classify_proposals,
             )
             if semantic_future[0] is not None:
+                future = semantic_future[0]
+                if confirmation_executor is not None and not target and "_queued_at_mono" in camera_data:
+                    self._wait_for_exploration_vlm(future, camera_data, deadline)
+                    if camera_data.get("_superseded_by_confirmation"):
+                        future.cancel()
+                        return []
                 try:
-                    semantic_by_index.update(semantic_future[0].result())
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        raise TimeoutError("Boxer frame VLM budget exhausted")
+                    semantic_by_index.update(future.result(timeout=remaining))
                 except Exception as exc:
+                    future.cancel()
                     self.log_both(
                         "error", f"[BOXER] full-frame VLM attributes failed: "
                         f"{type(exc).__name__}: {str(exc)[:200]}")
+                    if target or deadline is not None:
+                        camera_data["_boxer_vlm_failed"] = True
+                    if isinstance(exc, TimeoutError) or (
+                            deadline is not None and time.monotonic() >= deadline):
+                        camera_data["_boxer_vlm_timed_out"] = True
                 semantic_wall_s[0] = time.time() - semantic_wall_s[0]
             boxer_timing.update(result.get("timing_ms") or {})
             t_vlm = semantic_wall_s[0]
             scene_objects = []
-            for item in result.get("detections", []):
+            for item in (() if camera_data.get("_boxer_vlm_failed") else result.get("detections", [])):
                 proposal_index = int(item.get("proposal_index", -1))
                 semantic = semantic_by_index.get(proposal_index) or {}
+                if target and not semantic:
+                    continue
                 # The VLM decides the semantic label; proposal_index binds its answer
                 # to the detector's exact box. OWLv2's label is only a visual hint.
                 label = str(semantic.get("label") or "unknown").strip()
@@ -171,7 +196,7 @@ class DetectionPipelineMixin:
             self.log_both(
                 "info", f"[BOXER] {len(scene_objects)} native 3D proposals with VLM attributes",
             )
-            if not scene_objects:
+            if not scene_objects and not target and not camera_data.get("_boxer_vlm_failed"):
                 self.log_both("warn", "[BOXER] no 3D proposals survived BoxerNet")
                 return []
         else:
@@ -276,7 +301,7 @@ class DetectionPipelineMixin:
                 t0 = time.time()
                 detections = self._segment_scene_objects(camera_data["rgb"], scene_objects)
                 t_sam = time.time() - t0
-            if not detections:
+            if not detections and not target and not camera_data.get("_boxer_vlm_failed"):
                 self.log_both("warn", "No valid detections from the local perception pipeline")
                 return []
 
@@ -346,6 +371,13 @@ class DetectionPipelineMixin:
                 "perception_backend": _backend_health_no_roundtrip(backend, backend_type),
             }
         }
+        if detector_type == "boxer" and target:
+            latencies["confirmation_target"] = target
+            latencies["confirmation_failed"] = bool(camera_data.get("_boxer_vlm_failed"))
+            latencies["confirmation_overlapped_exploration"] = bool(camera_data.get("_overlapped_exploration"))
+        if detector_type == "boxer" and deadline is not None:
+            latencies["boxer_vlm_failed"] = bool(camera_data.get("_boxer_vlm_failed"))
+            latencies["boxer_vlm_timed_out"] = bool(camera_data.get("_boxer_vlm_timed_out"))
         self.latest_latencies = latencies
         try:
             import json
@@ -366,10 +398,13 @@ class DetectionPipelineMixin:
                               f"the full cycle is `cycle_ms`, written at publish_objects completion -- WN1)")
         return detections
 
-    def _classify_boxer_frame(self, image, proposals):
+    def _classify_boxer_frame(self, image, proposals, target=None, deadline=None):
         """Ask the LLM for visible attributes in one indexed full-frame proposal batch."""
         prompt_path = os.path.join(
             os.path.dirname(__file__), "prompts", "boxer_guided_semantics_prompt.txt")
+        if target or deadline is not None:
+            return self.vlm.call_boxer_proposals_semantics(
+                prompt_path, image, proposals, target=target, deadline=deadline)
         proposal_semantics = {}
         try:
             proposal_semantics = self.vlm.call_boxer_proposals_semantics(

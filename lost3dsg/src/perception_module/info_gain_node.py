@@ -1000,6 +1000,33 @@ def _node_class():
                 self.get_logger().warn(f"room polygons/types unavailable: {exc}",
                                        throttle_duration_sec=15.0)
 
+        def candidates_with_viewpoints(self, fr, grid, gi):
+            frontiers = [dict(frontier) for frontier in fr.get("frontiers") or []]
+            robot = fr.get("robot")
+            if not robot:
+                return frontiers
+            samples = []
+            if self.viewpoint_request is not None and self.navigation_map is not None:
+                nav = self.navigation_map
+                meta = nav.info
+                if meta.width > 0 and meta.height > 0 and len(nav.data) == meta.width * meta.height:
+                    nav_grid = np.asarray(nav.data, dtype=np.int16).reshape(meta.height, meta.width)
+                    nav_info = GridInfo(meta.resolution, meta.origin.position.x, meta.origin.position.y,
+                                        _yaw(meta.origin.orientation))
+                    samples = sample_viewpoint_candidates(
+                        nav_grid, nav_info, robot[:2], self.rtabmap_graph,
+                        self.planner_cfg, self.frontier_cfg, skipped=self.skipped_viewpoints,
+                        skip_radius_m=self.viewpoint_skip_radius)
+            has_scene_nodes = bool(self.sem_context.get("objects") or self.sem_context.get("rooms"))
+            has_pose_graph = self.topology_enabled and bool(self.rtabmap_graph)
+            if not samples and (has_scene_nodes or (not frontiers and has_pose_graph)):
+                samples = sample_viewpoint_candidates(
+                    grid, gi, robot[:2], self.rtabmap_graph, self.planner_cfg, self.frontier_cfg,
+                    skipped=self.skipped_viewpoints, skip_radius_m=self.viewpoint_skip_radius)
+            if not frontiers and not samples and has_pose_graph:
+                samples = viewpoint_candidates(self.rtabmap_graph, robot[:2], self.topology_start_snap_m)
+            return frontiers + samples
+
         def process(self, fr, msg):
             info = msg.info
             if info.width <= 0 or info.height <= 0 or len(msg.data) != info.width * info.height:
@@ -1007,32 +1034,7 @@ def _node_class():
             grid = np.asarray(msg.data, dtype=np.int16).reshape(info.height, info.width)
             gi = GridInfo(info.resolution, info.origin.position.x, info.origin.position.y,
                           _yaw(info.origin.orientation))
-            scored_fr = dict(fr)
-            scored_fr["frontiers"] = [dict(frontier) for frontier in fr.get("frontiers") or []]
-            if self.viewpoint_request is not None and fr.get("robot") and self.navigation_map is not None:
-                nav = self.navigation_map
-                meta = nav.info
-                if meta.width > 0 and meta.height > 0 and len(nav.data) == meta.width * meta.height:
-                    nav_grid = np.asarray(nav.data, dtype=np.int16).reshape(meta.height, meta.width)
-                    nav_info = GridInfo(meta.resolution, meta.origin.position.x, meta.origin.position.y,
-                                        _yaw(meta.origin.orientation))
-                    scored_fr["frontiers"].extend(sample_viewpoint_candidates(
-                        nav_grid, nav_info, fr["robot"][:2], self.rtabmap_graph,
-                        self.planner_cfg, self.frontier_cfg, skipped=self.skipped_viewpoints,
-                        skip_radius_m=self.viewpoint_skip_radius))
-            # With no unknown boundary left, score spatially distinct, reachable RTAB-Map poses
-            # exactly like ordinary frontier viewpoints. This keeps CRMI and ObjectNav semantics
-            # active while the controller searches for a useful new viewing position.
-            if (not scored_fr["frontiers"] and self.topology_enabled and self.rtabmap_graph
-                    and fr.get("robot")):
-                scored_fr["frontiers"] = sample_viewpoint_candidates(
-                    grid, gi, fr["robot"][:2], self.rtabmap_graph,
-                    self.planner_cfg, self.frontier_cfg)
-                if not scored_fr["frontiers"]:
-                    # Retain a safe fallback to known graph poses when the free-space map has
-                    # no novel sampled cell with enough clearance.
-                    scored_fr["frontiers"] = viewpoint_candidates(
-                        self.rtabmap_graph, fr["robot"][:2], self.topology_start_snap_m)
+            scored_fr = dict(fr, frontiers=self.candidates_with_viewpoints(fr, grid, gi))
             # *****
             # Date: 2026-11-24
             # Editor: WangZX

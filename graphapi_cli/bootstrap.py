@@ -33,7 +33,7 @@ def options(arguments):
     """Inspect filesystem options without changing the public command parser."""
     result = {}
     names = {"project", "local", "config", "dataset", "workspace", "models", "cache",
-             "pal-bundle", "baseline-repos", "transforms", "tour-schedule", "map"}
+             "pal-bundle", "baseline-repos", "transforms", "tour-schedule", "map", "ovon-episodes"}
     boundary = arguments.index("--") if "--" in arguments else len(arguments)
     for i, value in enumerate(arguments[:boundary]):
         name, separator, inline = value.removeprefix("--").partition("=")
@@ -133,7 +133,7 @@ def mount_plan(root, arguments, inherited, *, host_view=False, host_root=Path("/
     else:
         # Buildx needs a writable config even when the host has no ~/.docker.
         env["DOCKER_CONFIG"] = str(Path(env["XDG_CACHE_HOME"]) / "graphapi/docker")
-    for key in ("config", "transforms", "tour-schedule", "map"):
+    for key in ("config", "transforms", "tour-schedule", "map", "ovon-episodes"):
         if key in selected:
             add(selected[key], False, required=True)
     for key in ("FEED_SCHEDULE", "MULTI_FLOOR_TRANSFORMS", "RTABMAP_LOCALIZE_DB",
