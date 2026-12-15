@@ -489,3 +489,96 @@ class SampleTest(unittest.TestCase):
     def test_more_than_available(self):
         got = run_episodes.sample_episodes(self.EPISODES, 50, 1)
         self.assertEqual(len(got), 12)
+
+
+# *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: Evaluation protocol switch (hybrid | ovon) and the boxer_and_merge_patch detection options.
+# *****
+class ProtocolAndDetectionTest(unittest.TestCase):
+    def _ep(self, source="/d/val_unseen/content/4ok3usBNeis.json.gz"):
+        e = ep.normalise(_episode(), 0)
+        e["source"] = source
+        return e
+
+    def _args(self, **over):
+        a = dict(detector="", focus_confirmation=False, boxer_frame_timeout=None, frame_queue_max=0)
+        a.update(over)
+        return types.SimpleNamespace(**a)
+
+    def test_hybrid_command_is_unchanged(self):
+        cmd = run_episodes.command_for(self._ep(), "objectnav", None, "", "hybrid")
+        self.assertEqual(cmd[1:], ["run", "sim", "--scene", "hm3d_00802", "--no-record",
+                                   "--task", "ObjectNav", "--target", "chair", "--executor", "hybrid"])
+
+    def test_ovon_command_uses_the_episode_file_and_no_scene_or_executor(self):
+        cmd = run_episodes.command_for(self._ep(), "objectnav", None, "/c/run.yaml", "hybrid", "ovon")
+        self.assertEqual(cmd[1:], ["run", "sim", "--no-record", "--ovon-episodes",
+                                   "/d/val_unseen/content/4ok3usBNeis.json.gz", "--episode-id", "ep1",
+                                   "--config", "/c/run.yaml"])
+        with self.assertRaises(ValueError):
+            run_episodes.command_for(self._ep(source=None), "objectnav", None, "", "", "ovon")
+
+    def test_ovon_env_leaves_spawn_and_ground_truth_to_the_launch(self):
+        env = run_episodes.spawn_env(self._ep(), {"FRAME_QUEUE_MAX": 2}, "ovon")
+        self.assertFalse([k for k in env if k.startswith("FEED_SPAWN_")])
+        self.assertNotIn("FEED_GT_TARGETS", env)
+        self.assertEqual(env["FRAME_QUEUE_MAX"], "2")
+        self.assertIn("FEED_SPAWN_XYZ", run_episodes.spawn_env(self._ep()))
+
+    def test_detection_overrides(self):
+        self.assertEqual(run_episodes.detection_overrides(self._args()), {})
+        ov = run_episodes.detection_overrides(self._args(detector="boxer", focus_confirmation=True,
+                                                         frame_queue_max=2))
+        self.assertEqual(ov["perception"], {"detector": "boxer", "frame_queue_max": 2})
+        self.assertEqual(ov["task"]["objectnav"], {"focus_confirmation": True, "parallel_confirmation": True})
+        self.assertEqual(ov["vlm"], {"boxer_frame_timeout_s": 20.0})
+        self.assertNotIn("vlm", run_episodes.detection_overrides(self._args(detector="vlm")))
+
+    def test_derived_config_keeps_the_base_and_merges_deeply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.yaml"
+            base.write_text("perception: {detector: vlm, score_threshold: 0.15}\n"
+                            "task: {objectnav: {heading_mode: fov}}\n")
+            path = run_episodes.derived_config(str(base), {"perception": {"detector": "boxer"}}, tmp)
+            import yaml
+            cfg = yaml.safe_load(path.read_text())
+            self.assertEqual(cfg["perception"], {"detector": "boxer", "score_threshold": 0.15})
+            self.assertEqual(cfg["task"]["objectnav"]["heading_mode"], "fov")
+
+    def test_ovon_score_reads_the_feed_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(run_episodes.ovon_score(tmp))
+            (Path(tmp) / "ovon_metrics.json").write_text(json.dumps(
+                {"success": 1, "spl": 0.42, "distance_to_goal_m": 0.1, "shortest_path_m": 3.0,
+                 "path_length_m": 7.1, "termination": "stop", "stop_called": True, "actions": 87,
+                 "success_distance_m": 0.25}))
+            s = run_episodes.ovon_score(tmp)
+            self.assertEqual((s["success"], s["spl"], s["termination"], s["actions"]), (1.0, 0.42, "stop", 87))
+
+    def test_boxer_checkpoint_check(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("BOXER_CHECKPOINT_DIR")
+            os.environ["BOXER_CHECKPOINT_DIR"] = tmp
+            try:
+                self.assertEqual(len(run_episodes.boxer_missing()), 3)
+                for name in run_episodes.BOXER_CHECKPOINTS:
+                    (Path(tmp) / name).write_bytes(b"x")
+                self.assertEqual(run_episodes.boxer_missing(), [])
+            finally:
+                if old is None:
+                    os.environ.pop("BOXER_CHECKPOINT_DIR", None)
+                else:
+                    os.environ["BOXER_CHECKPOINT_DIR"] = old
+
+    def test_loaded_episodes_know_their_content_file_and_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            content = Path(tmp) / "val_unseen" / "content"
+            content.mkdir(parents=True)
+            path = content / "wcojb4TFT35.json.gz"
+            with gzip.open(path, "wt") as fh:
+                json.dump({"episodes": [_episode()]}, fh)
+            (e,) = ep.load_episodes(path)
+            self.assertEqual((e["source"], e["split"]), (str(path.resolve()), "val_unseen"))

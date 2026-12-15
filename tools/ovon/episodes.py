@@ -101,7 +101,12 @@ def _load_file(path):
         if content.is_dir():
             return _load_split_dir(Path(path).parent)
         return []
-    return [normalise(ep, index, goals_by_category) for index, ep in enumerate(episodes)]
+    # 2026-12-15 WangZX: the per-scene content file and split, for the OVON protocol launch (--ovon-episodes)
+    out = [normalise(ep, index, goals_by_category) for index, ep in enumerate(episodes)]
+    for e in out:
+        e["source"] = str(Path(path).resolve())
+        e["split"] = Path(path).parent.parent.name if Path(path).parent.name == "content" else None
+    return out
 
 
 def scene_name(scene_id):
