@@ -28,6 +28,15 @@ def _controller():
     c.state, c.sent, c.goto_end = {}, [], 0.0
     c.task_executor, c.planned_seq, c.last_plan, c.replan_period = "primitive", None, 0.0, 1.0
     c.auto_target = c.sent_at = c.prev_seq = None
+    # 2026-12-14 WangZX: Nav2 cool-down state (exploration_controller_node, 2026-12-10), off by default
+    c.nav2_fail_fast_s, c.nav2_fail_window_s, c.nav2_fail_count, c.nav2_cooldown_s = 0.5, 60.0, 3, 60.0
+    c.nav2_fail_times, c.nav2_cooldown_until, c.nav2_goal_sent = [], 0.0, 0.0
+    c.given_up_objects = {}
+    # 2026-12-14 WangZX: deferral of targets not reachable yet, P3 target_unreachable (off here)
+    c.unreachable_retry_s, c.unreachable_growth_m2, c.unreachable_max_retries = 45.0, 2.0, 3
+    c.unreachable_max_wait_s, c.other_side_radius_m = 180.0, 4.0
+    c.object_deferred, c.object_defer_count, c.rect_target, c.rect_target_status = {}, {}, None, None
+    c.rect_on, c.map, c.checked_match = False, None, None
     c.get_logger = lambda: types.SimpleNamespace(info=lambda *a, **k: None, warn=lambda *a, **k: None)
     c.send_goto = lambda robot, xy, cid: c.sent.append((tuple(xy[:2]), cid)) or True
     c.plan_and_post = lambda *a, **k: None
@@ -412,6 +421,24 @@ def test_goto_candidate_sends_heading_only_in_fov_mode():
     assert calls == [(4, 1.5708, 6), (5, None, None), (4, None, None)]
 
 
+# 2026-12-15 WangZX: look-up frames requested by info_gain_node reach the feed's goto query
+def test_goto_candidate_passes_look_up_frames_to_the_feed():
+    import urllib.parse
+    c = _controller()
+    del c.send_goto                                     # the real one: it builds the feed's query
+    sent = []
+    c.heading_mode, c.heading_dwell_frames, c.goal_tol = "fov", 3, 0.3
+    c.nav2_replacement = c.nav2_fallback_request = None
+    c._http = lambda path: sent.append(path) or {"success": True}
+    c.goto_candidate((0.0, 0.0, 0.0), {"id": 4, "viewpoint": [1.0, 2.0], "best_yaw": 0.5,
+                                       "look_up_frames": 3, "look_up_deg": 10.0})
+    c.goto_candidate((0.0, 0.0, 0.0), {"id": 5, "viewpoint": [1.0, 2.0], "best_yaw": 0.5})
+    first = dict(urllib.parse.parse_qsl(sent[0].split("?", 1)[1]))
+    second = dict(urllib.parse.parse_qsl(sent[1].split("?", 1)[1]))
+    assert first["look_up"] == "3" and first["look_up_deg"] == "10.0" and first["amount"] == "3"
+    assert "look_up" not in second and "look_up_deg" not in second
+
+
 # 2026-12-03 WangZX: heading_preselect -- a ranking received during the dwell lets the next goto leave at once
 def test_ranking_received_during_the_dwell_counts_as_fresh():
     for preselect, sent in ((True, True), (False, False)):
@@ -424,3 +451,130 @@ def test_ranking_received_during_the_dwell_counts_as_fresh():
         c.send_goto = lambda robot, xy, cid, retrace=False, yaw=None, dwell=None: c.sent.append(cid) or True
         c.auto_step((0.0, 0.0, 0.0))
         assert bool(c.sent) == sent
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: A target with no reachable frontier *now* is deferred (not given up): retried after the map grew /
+#         the wait cap / when nothing else is left, given up for good after the last retry. With recovery on the
+#         P3 L2 ladder target_unreachable runs defer_retry -> approach_other_side -> known_reachable and writes M_E.
+# *****
+def test_no_reachable_frontier_defers_instead_of_giving_up():
+    c = _controller()
+    assert c.target_blocked((0, 0, 0), BED, {}, "no reachable frontier toward it") is False
+    assert "bed1" in c.object_deferred and "bed1" not in c.object_given_up
+    assert c.pick_found({"target_found": True, "found_object": BED}) is None      # parked while deferred
+    assert not c.target_ready("bed1")                                             # too early, map not grown
+    c.object_deferred["bed1"]["t"] -= 200.0                                       # past unreachable_max_wait_s
+    assert c.target_ready("bed1") and "bed1" not in c.object_deferred
+    for _ in range(2):
+        c.target_blocked((0, 0, 0), BED, {}, "no reachable frontier toward it")
+        c.object_deferred.clear()
+    assert c.object_defer_count["bed1"] == 3 and "bed1" not in c.object_given_up
+    c.target_blocked((0, 0, 0), BED, {}, "no reachable frontier toward it")     # 4th time: given up for good
+    assert "bed1" in c.object_given_up and "bed1" not in c.object_deferred
+
+
+def test_exhausted_exploration_retries_deferred_targets_before_aborting():
+    c = _controller()
+    c.gave_up, c.uses_nav2 = False, False
+    c.may_give_up = lambda: True
+    c.scanned_here = lambda robot: True
+    c._http = lambda path: {"success": True}
+    c.target_blocked((0, 0, 0), BED, {}, "no reachable frontier toward it")
+    assert c.give_up_if_exhausted((0, 0, 0), {}, True) is False                  # forced retry instead of abort
+    assert c.target_ready("bed1")
+    c.target_blocked((0, 0, 0), BED, {}, "no reachable frontier toward it")
+    c.give_up_if_exhausted((0, 0, 0), {}, True)
+    c.object_deferred["bed1"]["forced"] -= 20.0                                   # never offered again
+    assert c.give_up_if_exhausted((0, 0, 0), {}, True) is True
+    assert "bed1" in c.object_given_up and c.gave_up
+
+
+def test_recovery_ladder_for_an_unreachable_target(tmp_path):
+    import hylr_rectify as hr
+    c = _controller()
+    c.rect_on, c.recovery, c.rect_history = True, hr.recovery_params(), hr.RecoveryHistory()
+    mem = hr.ExperienceMemory(tmp_path / "experience.json", c.recovery)
+    c.rect_key = lambda event: [1.0, 0.0]
+    c.rect_open_memory = lambda: mem
+    c.mark_target = lambda *a, **k: None
+    c.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=0))
+    payload = {"candidates": CANDS}
+    # 1. defer_retry
+    assert c.target_blocked((0, 0, 0), BED, payload, "no reachable frontier toward it") is False
+    assert c.rect_target["action"] == "defer_retry" and "bed1" in c.object_deferred
+    # 2. still blocked after the retry: defer_retry failed -> approach_other_side via F2 (3.5 m from the bed)
+    c.object_deferred.clear()
+    assert c.target_blocked((0, 0, 0), BED, payload, "no reachable frontier toward it") is True
+    assert c.rect_target["action"] == "approach_other_side" and c.sent[-1] == ((6.0, 0.5), 2)
+    assert c.object_pursuit["rect"] == "approach_other_side"
+    # 3. the leg ended and a stand-off cell exists now: approach, the action succeeded
+    c.try_approach = lambda robot, found: (8.5, 0.5)
+    c.candidates = (time.monotonic(), payload)
+    c.object_pursuit["sent"] -= 10
+    assert c.pursuit_step((6.0, 0.5, 0), None, {}) is True and c.object_approach["goal"] == (8.5, 0.5)
+    assert c.rect_target is None and c.rect_target_status["outcome"] == "success"
+    by = {e["actions"][0]: (e["s"], e["n"]) for e in mem.entries}
+    assert by == {"defer_retry": (0, 1), "approach_other_side": (1, 1)}
+
+
+def test_recovery_ladder_exhausted_gives_up_for_good(tmp_path):
+    import hylr_rectify as hr
+    c = _controller()
+    c.rect_on, c.recovery, c.rect_history = True, hr.recovery_params(), hr.RecoveryHistory()
+    c.rect_key = lambda event: [1.0, 0.0]
+    c.rect_open_memory = lambda: hr.ExperienceMemory(tmp_path / "experience.json", c.recovery)
+    c.object_defer_count["bed1"] = 3                       # no retry left, no frontier near it, nothing reached
+    assert c.target_blocked((0, 0, 0), BED, {"candidates": []}, "no reachable frontier toward it") is False
+    assert "bed1" in c.object_given_up and c.rect_target_status["how"] == "exhausted"
+
+
+# *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: Run 20261215_121040 (chair): a sofa accepted as a group match was approached although a real chair
+#         was accepted 0.4 s later. A same-label match now replaces an approached group match; the group judge
+#         asks "is it a <target>, or another kind that only resembles one" and states the measured size.
+# *****
+def test_same_label_match_replaces_an_approached_group_match(monkeypatch):
+    import numpy as np
+    import exploration_controller_node as ec
+    c = _controller()
+    c.arrival_reobserve, c.goal_tol, c.target_found_sent, c.observation_max_age = True, 0.3, False, 20.0
+    c.map = types.SimpleNamespace(data=[0] * 4)
+    c.costmap = lambda: (np.zeros((2, 2)), None)
+    c.pparams, c.object_standoff, c.fparams, c.object_attempts = {"robot_radius_m": 0.2}, 0.8, {}, {}
+    monkeypatch.setattr(ec, "object_approach_goal",
+                        lambda cost, grid, info, robot, bbox, *a: (bbox["x_min"] - 0.8, 0.5))
+    c.follow_active_goal = lambda *a, **k: None
+    c.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=200e9))
+    started = []
+    c.start_approach = lambda robot, found, goal: started.append((found["object_id"], goal)) or True
+    sofa = dict(BED, object_id="sofa1", label="sofa", confirm="group-yes")
+    chair = {"object_id": "chair1", "label": "chair", "confirm": "evidence",
+             "bbox": {"x_min": 3.0, "x_max": 3.5, "y_min": 0.0, "y_max": 0.5}}
+    c.object_approach = {"goal": (8.2, 0.5), "object": sofa, "sent": 0.0, "seq": 4, "started_at": 100.0,
+                         "confirmation_deadline": None}
+    active = {"seq": 4, "phase": "travel", "target_ros": [8.2, 0.5, 0.0]}
+    c.candidates = (1.0, {"matching_objects": [sofa]})
+    assert c.object_step((5.0, 0.5, 0.0), active, {"last": {}}) is True and started == []   # keeps going
+    c.candidates = (2.0, {"matching_objects": [chair, sofa]})
+    assert c.object_step((5.0, 0.5, 0.0), active, {"last": {}}) is True
+    assert started == [("chair1", (2.2, 0.5))]
+    # a same-label approach is never replaced by another match
+    started.clear()
+    c.object_approach = dict(c.object_approach or {}, object=chair, goal=(2.2, 0.5), seq=5)
+    c.candidates = (3.0, {"matching_objects": [chair, dict(chair, object_id="chair2")]})
+    c.object_step((4.0, 0.5, 0.0), {"seq": 5, "phase": "travel", "target_ros": [2.2, 0.5, 0.0]}, {"last": {}})
+    assert started == []
+
+
+def test_group_judge_prompt_asks_for_the_kind_and_states_the_size():
+    from info_gain_node import group_judge_prompt
+    p = group_judge_prompt("sofa#1", "chair", ["seat"], (1.13, 2.46, 0.74))
+    assert "reasonably" not in p and 'Is this object a "chair" (also known as: seat)?' in p
+    assert "only resembles" in p and "only part of it" in p
+    assert "about 2.46 x 1.13 x 0.74 m" in p and '"sofa"' in p
+    assert "measured size" not in group_judge_prompt("sofa", "chair", [], None)

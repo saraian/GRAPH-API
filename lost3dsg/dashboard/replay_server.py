@@ -248,7 +248,7 @@ def _managed_active_run():
 #         changes when a run starts or ends, so it is cached for DISCOVERY_TTL_S.
 # *****
 DISCOVERY_TTL_S = 5.0
-_DISCOVERY = {"at": None, "port": None, "feed_host": None}
+_DISCOVERY = {"at": None, "port": None, "feed_host": None, "run": None}
 
 
 def invalidate_bridge_discovery():
@@ -273,6 +273,7 @@ def discovered_bridge_port():
         return _DISCOVERY["port"]
     row = _managed_active_run()
     port, feed_host = None, None
+    _DISCOVERY["run"] = row.get("operation_id") if row else None   # 2026-12-14 WangZX: see discovered_run
     if row:
         port = row["ports"].get("BRIDGE_PORT", row["ports"].get("TIAGO_BRIDGE_PORT"))
         ctrl = row["ports"].get("FEED_CTRL_PORT")
@@ -281,6 +282,19 @@ def discovered_bridge_port():
     _DISCOVERY.update(at=now, port=port, feed_host=feed_host)
     _apply_discovery_feed_host(feed_host)
     return port
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: The active run's operation id, from the same cached registry read as the bridge port. The
+#         live page reloads itself once when it changes (a sweep starting its next episode), because
+#         the viewer keeps the previous run's graph, BEV and logs in the page otherwise.
+# *****
+def discovered_run():
+    """-> operation id of the single active sim/tiago/bag run, or None."""
+    discovered_bridge_port()
+    return _DISCOVERY.get("run")
 
 
 def bridge_identified(url: str = None, timeout: float = 2.0):
@@ -1928,6 +1942,15 @@ def _replay_mode_html(bundle: Path) -> str:
         // leaves it unpinned) is a person's move to replay in that tab, which reloads itself;
         // it must not reload every other live tab.
         if (!m || m.pinned || m.by === 'pick') {{ replaySeen = 0; return; }}
+        // 2026-12-14 WangZX: a NEW run started (sweeps start the next episode within the ~30 s the
+        // live -> replay drop needs, so the mode never left live): the follower moved the served
+        // bundle on, this page still draws the previous one. Reload once into the new run.
+        const servedNow = String(m.bundle || '').split('/').pop();
+        if (m.mode === 'live' && servedNow && servedNow !== BUNDLE) {{
+          console.warn('[dash] a new run started (' + servedNow + ', page showed ' + BUNDLE + '); reloading');
+          location.reload();
+          return;
+        }}
         replaySeen = (m.mode === 'replay') ? replaySeen + 1 : 0;
         if (replaySeen === 1) console.warn('[dash] server reports replay (' + m.why + '); waiting for a second reading');
         if (replaySeen >= 2) {{
@@ -2228,7 +2251,7 @@ function render(payload){
      ?`expected ${String(expectedRoom.room_type||'').replaceAll('_',' ')} (${(Number(expectedRoom.probability||0)*100).toFixed(1)}% in SUN RGB-D) ↔ waypoint ${String(re.waypoint_room||'').replaceAll('_',' ')} · cosine ${Number(re.cosine_similarity||0).toFixed(3)}`
      :re?.status==='embedding_unavailable'?'Room embedding unavailable; contribution neutral'
      :c.room_type?'No aligned SUN RGB-D room evidence':'Waypoint not assigned to a known room; contribution neutral';
-   return `<article class="frontier ${c.id===chosen?'best':''}"><div class="row"><b>${kind} ${esc(c.id)}${c.id===chosen?' · selected':''}${c.id===d.best_id&&c.id!==chosen?' · top utility':''}${skipped(c)?' · skipped':''}</b><span class="pill">Semantic ${Number(c.sem_gain||0).toFixed(3)} ${anc?'(anchor: b0 x carrier)':`(LOST ${Number(c.lost_sem_gain||0).toFixed(3)} + room ${Number(c.room_gain||0).toFixed(3)})`}</span></div>
+   return `<article class="frontier ${c.id===chosen?'best':''}"><div class="row"><b>${kind} ${esc(c.id)}${c.id===chosen?' · selected':''}${c.id===d.best_id&&c.id!==chosen?' · top utility':''}${skipped(c)?' · skipped':''}</b><span class="pill">Semantic ${Number(c.sem_gain||0).toFixed(3)} ${c.sem_scorer==='decoupled'?`(T ${Number(c.sem_t||0).toFixed(2)} \u00b7 R ${Number(c.sem_r||0).toFixed(2)})`:anc?'(anchor: b0 x carrier)':`(LOST ${Number(c.scorer_sem_gain??c.lost_sem_gain??0).toFixed(3)} + room ${Number(c.room_gain||0).toFixed(3)})`}</span></div>
      <div class="muted">Utility ${esc(c.utility)} · geometric gain ${esc(c.geo_gain_bits)} bits · robot distance ${esc(c.distance_m)} m · reachable ${c.reachable?'yes':'no'} · room ${esc(c.room_type||'unknown')} (${esc(c.room_id||'—')})</div><div class="muted">Room similarity: ${esc(roomEvidence)}</div>${body}</article>`;
  }).join('');
 }
@@ -2551,6 +2574,237 @@ def _clean_env(raw):
     return env, rejected
 
 
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: OVON multi-episode sweep from the start page: tools.ovon.run_episodes run --sample N --repeats R
+#         [--seed S] [--memory M] [--memory-freeze]. It runs in its own detached controller container (the
+#         graphapi-cli image with the identity mounts of a detached run supervisor, repository writable, the
+#         OVON episode directory read-only), so it outlives this page and launches `./graphapi run sim` for
+#         each episode exactly as the command line does. Every episode is an ordinary sim operation, so
+#         run_status / run_log and the GUI follow it. The last sweep is remembered in
+#         <XDG_CACHE_HOME>/graphapi/ovon_sweep.json.
+# *****
+SWEEP_PREFIX = "graphapi-ovon-sweep-"
+SWEEP_LIMITS = {"sample": (1, 50), "repeats": (1, 20), "seed": (0, 2 ** 31 - 1)}
+_SWEEP_PROGRESS = re.compile(r"^\[(\d+)/(\d+)\] (\S+) run (\d+)/(\d+)")
+_SWEEP_SEED = re.compile(r"^sample: seed (\d+) -> (.*?)\s+\(repeat")
+
+
+def ovon_default_episodes():
+    """The OVON hm3d episode directory: $OVON_EPISODES, else <checkout>/../ovon/data/datasets/ovon/hm3d."""
+    return os.environ.get("OVON_EPISODES") or str(GRAPH_API_ROOT.parent / "ovon/data/datasets/ovon/hm3d")
+
+
+def parse_sweep_request(body):
+    """-> (params, None) or (None, why). Bounds in SWEEP_LIMITS; an empty seed box = a new random draw."""
+    def integer(key, default):
+        raw = body.get(key, default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be an integer, not {raw!r}")
+        lo, hi = SWEEP_LIMITS[key]
+        if not lo <= value <= hi:
+            raise ValueError(f"{key} must be between {lo} and {hi}")
+        return value
+    try:
+        sample, repeats = integer("sample", 5), integer("repeats", 1)
+        # 2026-12-14 WangZX: the seed box is always editable (no fixed-seed tick); fixed_seed is ignored
+        seed = None if str(body.get("seed") if body.get("seed") is not None else "").strip() == "" \
+            else integer("seed", None)
+    except ValueError as exc:
+        return None, str(exc)
+    memory = str(body.get("memory") or "").strip() or "default"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", memory):
+        return None, "memory name: letters, digits, '_', '.', '-' only"
+    episodes = str(body.get("episodes") or ovon_default_episodes()).strip()
+    if not episodes.startswith("/") or any(c in episodes for c in ":\n\0"):
+        return None, "episodes must be an absolute directory path on this machine"
+    # dry_run (API only, not on the page): run_episodes --dry-run -- draws and prints, launches nothing
+    return {"sample": sample, "repeats": repeats, "seed": seed, "memory": memory,
+            "freeze": bool(body.get("memory_freeze")), "episodes": episodes.rstrip("/") or "/",
+            "dry_run": bool(body.get("dry_run"))}, None
+
+
+def sweep_arguments(params, out):
+    """run_episodes arguments for a parsed request (same flags as the command line)."""
+    args = ["run", "--episodes", params["episodes"], "--sample", str(params["sample"]),
+            "--repeats", str(params["repeats"]), "--memory", params["memory"], "--out", str(out)]
+    if params["seed"] is not None:
+        args += ["--seed", str(params["seed"])]
+    if params["freeze"]:
+        args.append("--memory-freeze")
+    if params.get("dry_run"):
+        args.append("--dry-run")
+    return args
+
+
+def sweep_command(root, env, params, name, out):
+    """docker run argv of the detached sweep controller; its output goes to <out>/sweep.log."""
+    from graphapi_cli.bootstrap import controller_command
+    script = ('mkdir -p "$1" && log="$1/sweep.log" && shift && '
+              'exec python3 -u -m tools.ovon.run_episodes "$@" >>"$log" 2>&1')
+    args = controller_command(root, env, ["-c", script, "ovon-sweep", str(out), *sweep_arguments(params, out)],
+                              name=name, operation=name, executable="bash")
+    episodes = params["episodes"]
+    args[2:2] = ["-d", "-v", f"{episodes}:{episodes}:ro"]
+    return args
+
+
+def sweep_progress(lines):
+    """-> {done, total, episode, repeat, seed, episodes} from the sweep log lines (latest wins)."""
+    info = {}
+    for line in lines:
+        mo = _SWEEP_PROGRESS.match(line)
+        if mo:
+            info.update(done=int(mo.group(1)), total=int(mo.group(2)), episode=mo.group(3),
+                        repeat=f"{mo.group(4)}/{mo.group(5)}")
+        mo = _SWEEP_SEED.match(line)
+        if mo:
+            info.update(seed=int(mo.group(1)), episodes=mo.group(2))
+    return info
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: Data of the two sweep charts on the start page. run_phases splits a run's wall time into what the
+#         bundle can date: startup (run start -> first frame), travel and scan (frame time by activity until
+#         the task is done), settle (task done -> feed end, the fixed tour-end settle) and teardown (the rest of
+#         run_episodes' duration_s). sweep_series turns results.json into one point per finished run, with the
+#         cumulative SR / SPL up to that run. Bundles do not change once written, so phases are cached.
+# *****
+SWEEP_PHASES = ("startup", "travel", "scan", "settle", "teardown")
+_PHASE_CACHE = {}
+
+
+def _epoch(text):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(text)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def run_phases(bundle, duration_s):
+    """-> {startup, travel, scan, settle, teardown} in seconds, or None when the bundle has no frames."""
+    if not bundle or not isinstance(duration_s, (int, float)):
+        return None
+    root = Path(bundle)
+    key = (str(root), duration_s)
+    if key in _PHASE_CACHE:
+        return _PHASE_CACHE[key]
+    first = prev = done = None
+    spent = {"travel": 0.0, "scan": 0.0}
+    try:
+        with open(root / "frame_poses.jsonl") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                    stamp = float(row["stamp"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if first is None:
+                    first = stamp
+                if prev is not None and done is None:
+                    spent["scan" if prev[1] == "scan" else "travel"] += max(0.0, stamp - prev[0])
+                if done is None and row.get("activity") == "done":
+                    done = stamp
+                prev = (stamp, row.get("activity"))
+    except OSError:
+        return None
+    if first is None:
+        return None
+    last = prev[0]
+    try:
+        end = float(json.loads((root / "feed_ended.json").read_text())["t"])
+    except (OSError, ValueError, KeyError, TypeError):
+        end = last
+    try:
+        start = _epoch(json.loads((root / "run_metadata.json").read_text()).get("start_time"))
+    except (OSError, ValueError, AttributeError):
+        start = None
+    done = last if done is None else done
+    startup = max(0.0, first - start) if start is not None else 0.0
+    settle = max(0.0, end - done)
+    out = {"startup": startup, "travel": spent["travel"], "scan": spent["scan"], "settle": settle,
+           "teardown": max(0.0, float(duration_s) - startup - (end - first))}
+    out = {k: round(v, 1) for k, v in out.items()}
+    _PHASE_CACHE[key] = out
+    return out
+
+
+def _prior_mode(bundle):
+    """Mode of the anchor prior (T / S / L / fallback); 'fallback->L' when mode L was swapped in later."""
+    try:
+        mode = json.loads((Path(bundle) / "anchor" / "init.json").read_text()).get("mode")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if mode == "fallback" and (Path(bundle) / "anchor" / "init_L.json").exists():
+        return "fallback->L"
+    return mode
+
+
+def sweep_series(results_path):
+    """-> one point per finished run of results.json, in the order they finished."""
+    try:
+        rows = json.loads(Path(results_path).read_text()).get("rows") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    points, wins, spls = [], [], []
+    for i, row in enumerate(rows, 1):
+        success, spl = row.get("success"), row.get("spl")
+        if success is not None:
+            wins.append(float(success))
+            spls.append(float(spl or 0.0))
+        bundle = row.get("bundle")
+        phases = run_phases(bundle, row.get("duration_s"))
+        points.append({
+            "i": i, "scene": row.get("scene"), "episode": row.get("episode_id"), "target": row.get("target"),
+            "repeat": row.get("repeat"), "success": success, "spl": spl,
+            "sr_cum": round(sum(wins) / len(wins), 4) if wins else None,
+            "spl_cum": round(sum(spls) / len(spls), 4) if spls else None,
+            "duration_s": row.get("duration_s"), "phases": phases,
+            "prior": _prior_mode(bundle) if bundle else None,
+            "reason": row.get("end_reason") or row.get("reason") or row.get("note")})
+    return points
+
+
+def _sweep_state_path():
+    return Path(os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")) / "graphapi" / "ovon_sweep.json"
+
+
+def _read_sweep_state():
+    try:
+        return json.loads(_sweep_state_path().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _sweep_alive(name):
+    if not name:
+        return False
+    try:
+        out = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == "true"
+
+
+def _host_dir_exists(path):
+    """True if `path` is a directory on the Docker host. The dashboard container cannot see it, and a bind
+    mount of a missing path would create an empty root-owned directory there."""
+    image = os.environ.get("GRAPHAPI_CLI_IMAGE", "graphapi-cli:latest")
+    try:
+        out = subprocess.run(["docker", "run", "--rm", "-v", "/:/host:ro", "--entrypoint", "test", image,
+                              "-d", "/host" + path], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0
+
+
 def _launch_log_tail(path, lines=400):
     try:
         raw = Path(path).read_bytes()
@@ -2601,7 +2855,7 @@ START_PAGE_CSS = """
   .run.cur .n { color:var(--accent); }
   label { display:block; color:var(--dim); font-size:11px; margin:0 0 3px; }
   .hint { color:var(--faint); font-size:10px; margin:2px 0 0; }
-  input[type=text], input[type=password], select {
+  input[type=text], input[type=password], input[type=number], select {
     width:100%; box-sizing:border-box; background:#0b1220; color:var(--ink);
     border:1px solid var(--rule); border-radius:5px; padding:5px 7px; font:inherit; }
   input::placeholder { color:var(--faint); }
@@ -2626,6 +2880,19 @@ START_PAGE_CSS = """
             padding:10px; margin:12px 0 0; max-height:34vh; overflow:auto;
             font-size:11px; color:#b6c6de; white-space:pre-wrap; }
   a.link { color:var(--accent); text-decoration:none; }
+  /* 2026-12-14 WangZX: sweep charts (renderSweepCharts in START_PAGE_JS) */
+  .chart { position:relative; margin:4px 0 14px; }
+  #sweepCharts { max-width:470px; justify-self:start; width:100%; }  /* 2026-12-14 WangZX: smaller */
+  .chart svg { display:block; background:transparent; overflow:visible; }
+  .swhead { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; margin:0 0 6px;
+            font-size:11px; color:var(--dim); }
+  .swhead b { color:var(--ink); font-weight:600; margin-right:auto; }
+  .swkey { display:inline-flex; align-items:center; gap:5px; }
+  .swkey i { width:10px; height:10px; border-radius:2px; opacity:.8; display:inline-block; }
+  .swt { fill:var(--dim); font-size:10px; font-family:inherit; }
+  .swtip { position:absolute; pointer-events:none; background:#0b1220; border:1px solid var(--rule);
+           border-radius:6px; padding:6px 8px; font-size:11px; line-height:1.45; white-space:pre;
+           color:var(--ink); z-index:5; }
 </style>
 """
 
@@ -2781,7 +3048,7 @@ def _start_page_html(bundles, current, mode, why):
             # replay mode and is exactly where LAUNCH RUN is needed (review 2026-09-08).
             + ("" if dash_env.flag("DASH_PUBLIC") else
                '<section><h2>Start a new run</h2>'
-               f'<div><label for="f_scene">scene</label><select id="f_scene">{scene_opts}</select>'
+               f'<div id="sceneBox"><label for="f_scene">scene</label><select id="f_scene">{scene_opts}</select>'
                '<div class="hint">the four run_sim.sh accepts; override the paths under SCENE</div></div>'
                # *****
                # Date: 2026-11-20
@@ -2793,14 +3060,68 @@ def _start_page_html(bundles, current, mode, why):
                '<option selected>Building</option><option>Exploration</option><option>ObjectNav</option></select>'
                '<div class="hint">Building = known scene, fixed tour; Exploration / ObjectNav = unknown scene, '
                'no tour, no prior map</div></div>'
-               '<div id="targetBox" hidden><label for="f_target">target</label>'
+               # *****
+               # Date: 2026-12-14
+               # Editor: WangZX
+               # Remark: ObjectNav: single scene (scene + target, as before) or the OVON multi-episode sweep
+               #         (tools.ovon.run_episodes: N random scenes x repeats, optional fixed seed). The sweep
+               #         box replaces scene and target; toggleTarget / toggleSweep in START_PAGE_JS.
+               # *****
+               '<div id="targetBox" hidden>'
+               '<label for="f_onmode">ObjectNav test</label><select id="f_onmode" onchange="toggleTarget()">'
+               '<option value="single" selected>single scene</option>'
+               '<option value="sweep">multi-episode script (OVON episodes)</option></select>'
+               '<div class="hint">single scene = the scene above with a target you name; multi-episode = '
+               'random OVON scenes, each with its own target and start, scored with success / SPL</div>'
+               '<div id="targetOne"><label for="f_target">target</label>'
                '<input type="text" id="f_target" placeholder="e.g. chair" autocomplete="off">'
                '<div class="hint">ObjectNav target category (optional)</div></div>'
+               '<div id="sweepBox" hidden><div class="grid">'
+               '<div><label for="sw_sample">scenes</label>'
+               f'<input type="number" id="sw_sample" value="5" min="{SWEEP_LIMITS["sample"][0]}" '
+               f'max="{SWEEP_LIMITS["sample"][1]}"><div class="hint">distinct scenes drawn at random, '
+               'one same-floor episode each (--sample)</div></div>'
+               '<div><label for="sw_repeats">rounds per episode</label>'
+               f'<input type="number" id="sw_repeats" value="1" min="{SWEEP_LIMITS["repeats"][0]}" '
+               f'max="{SWEEP_LIMITS["repeats"][1]}"><div class="hint">each drawn episode is run this many '
+               'times (--repeats)</div></div>'
+               # 2026-12-14 WangZX: seed box always editable, pre-filled with a random seed (newSeed)
+               '<div><label for="sw_seed">seed</label><div style="display:flex;gap:6px">'
+               f'<input type="number" id="sw_seed" min="{SWEEP_LIMITS["seed"][0]}" '
+               f'max="{SWEEP_LIMITS["seed"][1]}" placeholder="random" oninput="this.dataset.touched=\'1\'">'
+               '<button type="button" class="plain" style="padding:4px 10px" onclick="newSeed()" title="draw a new random seed">new</button>'
+               '<button type="button" class="plain" style="padding:4px 10px" onclick="lastSeed()" title="the seed of the last sweep">last</button>'
+               '</div><div class="hint">kept as typed across sweeps; "new" draws another; same seed = same '
+               'scenes and episodes; empty = random</div></div>'
+               '<div><label for="sw_memory">memory snapshot</label>'
+               '<input type="text" id="sw_memory" placeholder="default" autocomplete="off">'
+               '<div class="hint">--memory NAME (/ws/memory/NAME); empty = shared /ws/anchor_cache</div>'
+               '<label class="chk"><input type="checkbox" id="sw_freeze">freeze (no write-back)</label></div>'
+               '<div style="grid-column:1/-1"><label for="sw_episodes">OVON episodes</label>'
+               f'<input type="text" id="sw_episodes" value="{_h.escape(ovon_default_episodes())}" '
+               'autocomplete="off"><div class="hint">hm3d episode directory on this machine; the settings '
+               'groups below apply to single runs only</div></div>'
+               '</div></div></div>'
                f'{"".join(groups)}'
                '<div class="bar"><button id="go" onclick="startRun()">LAUNCH RUN</button>'
                '<button class="plain stop" id="stopBtn" onclick="stopRun()" hidden>STOP (SIGINT)</button>'
+               '<button class="plain stop" id="stopSweepBtn" onclick="stopSweep()" hidden>STOP SWEEP</button>'
                '<span id="runMsg" class="sub"></span></div>'
-               '<pre class="log" id="runLog" hidden></pre></section>')
+               # 2026-12-14 WangZX: the sweep's own log (progress, per-episode score) above the episode log
+               '<div id="sweepMsg" class="sub" hidden></div>'
+               '<pre class="log" id="runLog" hidden></pre></section>'
+               # *****
+               # Date: 2026-12-14
+               # Editor: WangZX
+               # Remark: Right column: the sweep charts (sweep_series -> /sweep_status runs), ObjectNav
+               #         multi-episode only.
+               # *****
+               '<section id="sweepCharts" hidden><h2>Sweep results</h2>'
+               '<div class="chart" id="chScore"></div><div class="chart" id="chTime"></div>'
+               '<div class="hint">x = finished runs in order (room for 5, compressed past that). SR and SPL '
+               'are cumulative over the scored runs. Tour-end settle = the fixed wait after task_complete. '
+               'Hover a run for its scene, target, prior and numbers.</div>'
+               '<pre class="log" id="sweepLog" hidden></pre></section>')  # 2026-12-14 WangZX: log under charts
             + '</main>'
             + START_PAGE_JS)
 
@@ -2861,8 +3182,262 @@ function collectEnv() {
 function toggleTarget() {
   var box = document.getElementById('targetBox');
   if (box) box.hidden = document.getElementById('f_task').value !== 'ObjectNav';
+  toggleSweep();
+}
+// *****
+// Date: 2026-12-14
+// Editor: WangZX
+// Remark: ObjectNav single scene / multi-episode sweep. The sweep hides scene and target (the episodes
+//         name them), LAUNCH RUN starts /start_sweep, and pollSweep shows its progress and log.
+// *****
+function sweepSelected() {
+  var task = document.getElementById('f_task'), mode = document.getElementById('f_onmode');
+  return !!(task && mode && task.value === 'ObjectNav' && mode.value === 'sweep');
+}
+function toggleSweep() {
+  var sweep = sweepSelected();
+  var show = function (id, on) { var el = document.getElementById(id); if (el) el.hidden = !on; };
+  show('sweepBox', sweep); show('targetOne', !sweep); show('sceneBox', !sweep);
+  show('sweepCharts', sweep);                         // 2026-12-14 WangZX: right-column charts
+  if (sweep && typeof renderSweepCharts === 'function') renderSweepCharts(sweepRuns);
+  var seed = document.getElementById('sw_seed');
+  if (seed && !seed.value && !seed.dataset.touched) newSeed();
+}
+// 2026-12-14 WangZX: seed box helpers -- a fresh random seed, or the last sweep's seed
+var sweepLastSeed = null;
+function newSeed() {
+  var seed = document.getElementById('sw_seed');
+  if (seed) { seed.value = Math.floor(Math.random() * 1000000); seed.dataset.touched = '1'; }
+}
+function lastSeed() {
+  var seed = document.getElementById('sw_seed'), msg = document.getElementById('runMsg');
+  if (seed && sweepLastSeed !== null) { seed.value = sweepLastSeed; seed.dataset.touched = '1'; }
+  else if (msg) { msg.style.color = '#8296b4'; msg.textContent = 'no earlier sweep seed known yet'; }
+}
+async function startSweep() {
+  var msg = document.getElementById('runMsg'), go = document.getElementById('go');
+  var val = function (id) { return document.getElementById(id).value.trim(); };
+  go.disabled = true; msg.style.color = '#8296b4'; msg.textContent = 'starting the sweep...';
+  try {
+    var r = await fetch('/start_sweep', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({sample: val('sw_sample'), repeats: val('sw_repeats'),
+                            seed: val('sw_seed'),
+                            memory: val('sw_memory'), memory_freeze: document.getElementById('sw_freeze').checked,
+                            episodes: val('sw_episodes')})});
+    var d = await r.json();
+    if (d.started) { msg.style.color = '#10b981';
+      msg.textContent = 'sweep ' + d.name + ' started: ' + d.params.sample + ' scenes x ' + d.params.repeats
+                        + ' rounds' + (d.params.seed !== null ? ', seed ' + d.params.seed : ', new random draw');
+      pollSweep(); }
+    else { msg.style.color = '#f87171'; msg.textContent = 'sweep not started: ' + (d.why || ('HTTP ' + r.status)); }
+  } catch (e) { msg.style.color = '#f87171'; msg.textContent = 'failed: ' + e.message; }
+  go.disabled = false;
+}
+async function stopSweep() {
+  var msg = document.getElementById('runMsg');
+  msg.style.color = '#eab308'; msg.textContent = 'stopping the sweep and its current episode...';
+  try { var d = await (await fetch('/stop_sweep', {method:'POST'})).json();
+    msg.textContent = d.stopped ? 'SIGINT sent to ' + d.name + (d.episode_stopped ? '; it stops episode '
+                      + d.episode_stopped + ' before it exits (up to 3 min)' : '') : ('not stopped: ' + d.why);
+  } catch (e) { msg.textContent = 'failed: ' + e.message; }
+}
+var sweepTimer = null;
+async function pollSweep() {
+  var log = document.getElementById('sweepLog'), info = document.getElementById('sweepMsg');
+  if (!log) return;
+  if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+  var again = false;
+  try {
+    var s = await (await fetch('/sweep_status')).json();
+    if (s.name) {
+      var p = s.progress || {};
+      document.getElementById('stopSweepBtn').hidden = !s.alive;
+      info.hidden = false;
+      info.textContent = 'sweep ' + s.name + (s.alive ? ' running' : ' ended')
+        + (p.total ? ': run ' + p.done + '/' + p.total + ' (' + p.episode + ', round ' + p.repeat + ')' : '')
+        + (p.seed !== undefined ? ' | seed ' + p.seed : '') + ' | results ' + s.results;
+      log.hidden = false; log.textContent = (s.lines || []).join('\\n'); log.scrollTop = log.scrollHeight;
+      if (p.seed !== undefined) sweepLastSeed = p.seed;  // 2026-12-14 WangZX: for the 'last' button
+      again = s.alive;
+    }
+    renderSweepCharts(s.runs || []);                  // 2026-12-14 WangZX: right-column charts
+  } catch (e) {}
+  if (again) sweepTimer = setTimeout(pollSweep, 5000);
+}
+// *****
+// Date: 2026-12-14
+// Editor: WangZX
+// Remark: The two sweep charts in the right column (shown for ObjectNav multi-episode). Top: cumulative SR
+//         and SPL per finished run on one shared 0-100% axis. Bottom: each run's wall time stacked by phase
+//         (startup, travel, in-place scan, tour-end settle, teardown; see run_phases). The x axis holds at
+//         least 5 runs and compresses past that, so the chart keeps its width. Transparent background,
+//         translucent marks, hover tooltip per run. Colors: validated categorical steps for the dark card.
+// *****
+var SW_W = 560, SW_H = 230, SW_M = {l: 46, r: 14, t: 12, b: 34};
+var SW_SERIES = [['sr_cum', 'SR', '#338ced'], ['spl_cum', 'SPL', '#e76624']];
+var SW_PHASES = [['startup', 'startup', '#00a888'], ['travel', 'travel', '#d28e05'],
+                 ['scan', 'in-place scan', '#e24d8b'], ['settle', 'tour-end settle', '#0aac23'],
+                 ['teardown', 'teardown', '#9887ef']];
+var SW_OTHER = '#5b6b85';
+var sweepRuns = [];
+function swEsc(t) { return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function swFrame(n) {
+  var pw = SW_W - SW_M.l - SW_M.r, band = pw / n;
+  return {pw: pw, ph: SW_H - SW_M.t - SW_M.b, band: band,
+          x: function (i) { return SW_M.l + (i - 0.5) * band; }};
+}
+function swXAxis(f, n) {
+  var step = n <= 10 ? 1 : Math.ceil(n / 10), out = '', base = SW_M.t + f.ph;
+  out += '<line x1="' + SW_M.l + '" x2="' + (SW_W - SW_M.r) + '" y1="' + base + '" y2="' + base
+       + '" stroke="#4a5c78" stroke-width="1"/>';
+  for (var i = 1; i <= n; i++) {
+    if (i !== 1 && i % step) continue;
+    out += '<text x="' + f.x(i) + '" y="' + (base + 14) + '" text-anchor="middle" class="swt">' + i + '</text>';
+  }
+  return out + '<text x="' + (SW_M.l + f.pw / 2) + '" y="' + (SW_H - 3) + '" text-anchor="middle" '
+       + 'class="swt">run (in the order it finished)</text>';
+}
+function swYAxis(f, ticks, fmt) {
+  var out = '', top = ticks[ticks.length - 1];
+  ticks.forEach(function (v) {
+    var y = SW_M.t + f.ph * (1 - v / top);
+    out += '<line x1="' + SW_M.l + '" x2="' + (SW_W - SW_M.r) + '" y1="' + y + '" y2="' + y
+         + '" stroke="#1e2b44" stroke-width="1"/>'
+         + '<text x="' + (SW_M.l - 6) + '" y="' + (y + 3.5) + '" text-anchor="end" class="swt">' + fmt(v) + '</text>';
+  });
+  return out;
+}
+function swHits(f, n, runs) {
+  var out = '';
+  for (var i = 1; i <= Math.min(n, runs.length); i++)
+    out += '<rect class="swhit" data-i="' + i + '" x="' + (f.x(i) - f.band / 2) + '" y="' + SW_M.t
+         + '" width="' + f.band + '" height="' + f.ph + '" fill="transparent"/>';
+  return out;
+}
+function swLegend(items) {
+  return items.map(function (it) {
+    return '<span class="swkey"><i style="background:' + it[1] + '"></i>' + swEsc(it[0]) + '</span>';
+  }).join('');
+}
+function swScoreSvg(runs) {
+  var n = Math.max(5, runs.length), f = swFrame(n), out = '';
+  out += swYAxis(f, [0, 0.25, 0.5, 0.75, 1], function (v) { return Math.round(v * 100) + '%'; });
+  out += swXAxis(f, n);
+  out += '<line id="swCross" x1="0" x2="0" y1="' + SW_M.t + '" y2="' + (SW_M.t + f.ph)
+       + '" stroke="#8296b4" stroke-opacity=".5" stroke-dasharray="3 3" visibility="hidden"/>';
+  SW_SERIES.forEach(function (s) {
+    var pts = runs.filter(function (r) { return r[s[0]] !== null && r[s[0]] !== undefined; })
+                  .map(function (r) { return [f.x(r.i), SW_M.t + f.ph * (1 - r[s[0]])]; });
+    if (pts.length > 1)
+      out += '<polyline points="' + pts.map(function (p) { return p.join(','); }).join(' ') + '" fill="none" '
+           + 'stroke="' + s[2] + '" stroke-opacity=".6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    pts.forEach(function (p) {
+      out += '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="4.5" fill="' + s[2] + '" fill-opacity=".45" '
+           + 'stroke="' + s[2] + '" stroke-opacity=".9" stroke-width="1.5"/>';
+    });
+  });
+  if (!runs.length)
+    out += '<text x="' + (SW_M.l + f.pw / 2) + '" y="' + (SW_M.t + f.ph / 2) + '" text-anchor="middle" '
+         + 'class="swt">no finished run yet</text>';
+  return out + swHits(f, n, runs);
+}
+function swNice(max) {
+  var steps = [15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600], step = steps[steps.length - 1];
+  for (var k = 0; k < steps.length; k++) if (max / steps[k] <= 5) { step = steps[k]; break; }
+  var top = Math.max(step, Math.ceil(max / step) * step), ticks = [];
+  for (var v = 0; v <= top + 1e-9; v += step) ticks.push(v);
+  return ticks;
+}
+function swSec(v) { return v < 60 ? Math.round(v) + 's' : (Math.round(v / 6) / 10) + 'm'; }
+function swTopRounded(x, y, w, h, r) {
+  r = Math.min(r, w / 2, h);
+  return 'M' + x + ',' + (y + h) + 'V' + (y + r) + 'Q' + x + ',' + y + ' ' + (x + r) + ',' + y
+       + 'H' + (x + w - r) + 'Q' + (x + w) + ',' + y + ' ' + (x + w) + ',' + (y + r) + 'V' + (y + h) + 'Z';
+}
+function swTimeSvg(runs) {
+  var n = Math.max(5, runs.length), f = swFrame(n), out = '';
+  var total = function (r) { return r.phases ? SW_PHASES.reduce(function (a, p) { return a + (r.phases[p[0]] || 0); }, 0)
+                                             : (r.duration_s || 0); };
+  var ticks = swNice(Math.max.apply(null, [60].concat(runs.map(total)))), top = ticks[ticks.length - 1];
+  out += swYAxis(f, ticks, swSec) + swXAxis(f, n);
+  var w = Math.min(f.band * 0.62, 44), scale = f.ph / top, base = SW_M.t + f.ph;
+  runs.forEach(function (r) {
+    var parts = r.phases ? SW_PHASES.map(function (p) { return [r.phases[p[0]] || 0, p[2]]; })
+                         : [[r.duration_s || 0, SW_OTHER]];
+    parts = parts.filter(function (p) { return p[0] * scale >= 0.5; });
+    var y = base, x = f.x(r.i) - w / 2;
+    parts.forEach(function (p, k) {
+      // 2 px card-colored gap between segments; only the top segment gets the rounded end
+      var h = p[0] * scale, top_ = y - h, last = k === parts.length - 1;
+      out += last ? '<path d="' + swTopRounded(x, top_, w, h, 4) + '" fill="' + p[1] + '" fill-opacity=".78"/>'
+                  : '<rect x="' + x + '" y="' + (top_ + 2) + '" width="' + w + '" height="' + Math.max(0.5, h - 2)
+                    + '" fill="' + p[1] + '" fill-opacity=".78"/>';
+      y = top_;
+    });
+  });
+  if (!runs.length)
+    out += '<text x="' + (SW_M.l + f.pw / 2) + '" y="' + (SW_M.t + f.ph / 2) + '" text-anchor="middle" '
+         + 'class="swt">no finished run yet</text>';
+  return out + swHits(f, n, runs);
+}
+function swTip(r, kind) {
+  var lines = ['run ' + r.i + ': ' + r.scene + ' ep ' + r.episode + ', round ' + r.repeat,
+               'target: ' + r.target + (r.prior ? ' | prior: ' + r.prior : '')];
+  if (kind === 'score') {
+    lines.push('result: ' + (r.success === null || r.success === undefined ? 'not scored ('
+               + (r.reason || 'no trajectory') + ')' : (r.success ? 'success' : 'failure')
+               + ', SPL ' + (r.spl === null ? '-' : r.spl.toFixed(3))));
+    lines.push('cumulative: SR ' + (r.sr_cum === null ? '-' : (r.sr_cum * 100).toFixed(1) + '%')
+               + ', SPL ' + (r.spl_cum === null ? '-' : r.spl_cum.toFixed(3)));
+  } else if (r.phases) {
+    var sum = SW_PHASES.reduce(function (a, p) { return a + (r.phases[p[0]] || 0); }, 0) || 1;
+    SW_PHASES.forEach(function (p) {
+      var v = r.phases[p[0]] || 0;
+      lines.push(p[1] + ': ' + v.toFixed(1) + ' s (' + Math.round(100 * v / sum) + '%)');
+    });
+    lines.push('total: ' + (r.duration_s || sum).toFixed(1) + ' s');
+  } else {
+    lines.push('no bundle frames: ' + (r.duration_s || 0) + ' s, not split');
+  }
+  return lines.join('\\n');
+}
+function swBind(id, kind) {
+  var box = document.getElementById(id), tip = box.querySelector('.swtip'), svg = box.querySelector('svg');
+  svg.onmousemove = function (ev) {
+    var hit = ev.target.closest ? ev.target.closest('.swhit') : null, cross = svg.querySelector('#swCross');
+    if (!hit) { tip.hidden = true; if (cross) cross.setAttribute('visibility', 'hidden'); return; }
+    var r = sweepRuns[+hit.dataset.i - 1];
+    if (!r) return;
+    tip.textContent = swTip(r, kind); tip.hidden = false;
+    var rect = box.getBoundingClientRect(), x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+    tip.style.left = Math.min(x + 12, rect.width - tip.offsetWidth - 4) + 'px';
+    tip.style.top = Math.max(0, y - tip.offsetHeight - 10) + 'px';
+    if (cross) { var cx = +hit.getAttribute('x') + +hit.getAttribute('width') / 2;
+                 cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible'); }
+  };
+  svg.onmouseleave = function () { tip.hidden = true; var c = svg.querySelector('#swCross');
+                                   if (c) c.setAttribute('visibility', 'hidden'); };
+}
+function renderSweepCharts(runs) {
+  var score = document.getElementById('chScore'), time = document.getElementById('chTime');
+  if (!score || !time) return;
+  sweepRuns = runs || [];
+  var last = sweepRuns.length ? sweepRuns[sweepRuns.length - 1] : null;
+  var view = '<svg viewBox="0 0 ' + SW_W + ' ' + SW_H + '" width="100%" role="img" ';
+  score.innerHTML = '<div class="swhead"><b>SR and SPL by run (cumulative)</b>'
+    + swLegend([['SR' + (last && last.sr_cum !== null ? ' ' + (last.sr_cum * 100).toFixed(1) + '%' : ''), SW_SERIES[0][2]],
+                ['SPL' + (last && last.spl_cum !== null ? ' ' + last.spl_cum.toFixed(3) : ''), SW_SERIES[1][2]]])
+    + '</div>' + view + 'aria-label="cumulative success rate and SPL per run">' + swScoreSvg(sweepRuns) + '</svg>'
+    + '<div class="swtip" hidden></div>';
+  time.innerHTML = '<div class="swhead"><b>Time per run, by phase</b>'
+    + swLegend(SW_PHASES.map(function (p) { return [p[1], p[2]]; }).concat(
+        sweepRuns.some(function (r) { return !r.phases; }) ? [['not split (no frames)', SW_OTHER]] : []))
+    + '</div>' + view + 'aria-label="wall time of each run split by phase">' + swTimeSvg(sweepRuns) + '</svg>'
+    + '<div class="swtip" hidden></div>';
+  swBind('chScore', 'score'); swBind('chTime', 'time');
 }
 async function startRun() {
+  if (sweepSelected()) return startSweep();          // 2026-12-14 WangZX: multi-episode sweep
   var msg = document.getElementById('runMsg'), go = document.getElementById('go');
   go.disabled = true; msg.style.color = '#8296b4'; msg.textContent = 'starting...';
   try {
@@ -2911,6 +3486,7 @@ async function pollRun() {
   setTimeout(pollRun, 3000);
 }
 pollRun();
+pollSweep();          // 2026-12-14 WangZX: a sweep started earlier (or from another tab) is shown on load
 </script>
 """
 
@@ -3314,6 +3890,11 @@ def _install_launcher(app, index_fn, bundles_fn, current_fn):
         if target and task != "ObjectNav":
             return JSONResponse(status_code=400, content={"started": False,
                                                           "why": "target is only used with task ObjectNav"})
+        # 2026-12-14 WangZX: one GPU user at a time -- no single run while an OVON sweep is running
+        sweep = _read_sweep_state()
+        if _sweep_alive(sweep.get("name")):
+            return JSONResponse(status_code=409, content={"started": False,
+                                                          "why": f"OVON sweep {sweep['name']} is running; stop it first"})
         if task in UNKNOWN_SCENE_TASKS and env_in.get("RTABMAP_LOCALIZE_DB"):
             return JSONResponse(status_code=400, content={"started": False,
                                                           "why": f"task {task} maps an unknown scene from scratch; "
@@ -3353,6 +3934,80 @@ def _install_launcher(app, index_fn, bundles_fn, current_fn):
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return JSONResponse(status_code=409, content={"stopped": False, "why": str(exc)})
         return JSONResponse({"stopped": True, "operation_id": row["operation_id"], "signal": "SIGINT"})
+
+    # *****
+    # Date: 2026-12-14
+    # Editor: WangZX
+    # Remark: OVON multi-episode sweep (see parse_sweep_request / sweep_command). One sweep at a time, and
+    #         not while a single run is active; stop sends SIGINT to the sweep and stops its current episode.
+    # *****
+    @app.post("/start_sweep")
+    async def _start_sweep(request: Request):
+        if not _local(request):
+            return JSONResponse(status_code=403, content={"started": False, "why": "loopback only"})
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"started": False, "why": str(exc)})
+        params, why = parse_sweep_request(body if isinstance(body, dict) else {})
+        if params is None:
+            return JSONResponse(status_code=400, content={"started": False, "why": why})
+        last = _read_sweep_state()
+        if _sweep_alive(last.get("name")):
+            return JSONResponse(status_code=409, content={"started": False,
+                                                          "why": f"sweep {last['name']} is still running"})
+        if launch_record().get("state") in ("PREPARING", "RUNNING", "DRAINING"):
+            return JSONResponse(status_code=409, content={"started": False,
+                                                          "why": "a run is active; stop it first"})
+        if not _host_dir_exists(params["episodes"]):
+            return JSONResponse(status_code=400, content={"started": False,
+                                                          "why": f"no directory {params['episodes']} on this "
+                                                                 "machine (set the OVON episodes path)"})
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        name = SWEEP_PREFIX + stamp
+        out = GRAPH_API_ROOT / "results" / "ovon" / f"dash_{stamp}"
+        try:
+            cmd = sweep_command(GRAPH_API_ROOT, dict(os.environ), params, name, out)
+            subprocess.run(cmd, cwd=str(GRAPH_API_ROOT), env=dict(os.environ), check=True,
+                           capture_output=True, text=True, timeout=120)
+        except subprocess.CalledProcessError as exc:
+            return JSONResponse(status_code=409, content={"started": False,
+                                                          "why": (exc.stderr or str(exc)).strip()[-400:]})
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return JSONResponse(status_code=409, content={"started": False, "why": str(exc)})
+        state = {"name": name, "out": str(out), "log": str(out / "sweep.log"), "started": time.time(),
+                 "params": params, "command": "python3 -m tools.ovon.run_episodes "
+                                               + " ".join(sweep_arguments(params, out))}
+        path = _sweep_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, indent=1))
+        return JSONResponse(dict(state, started=True))
+
+    @app.get("/sweep_status")
+    def _sweep_status(lines: int = 200):
+        state = _read_sweep_state()
+        if not state:
+            return JSONResponse({"name": None, "alive": False})
+        tail = _launch_log_tail(state["log"], max(1, min(lines, 2000))) if Path(state["log"]).exists() else []
+        return JSONResponse(dict(state, alive=_sweep_alive(state.get("name")), lines=tail,
+                                 progress=sweep_progress(tail),
+                                 results=str(Path(state["out"]) / "results.json"),
+                                 runs=sweep_series(Path(state["out"]) / "results.json")))   # 2026-12-14 WangZX: charts
+
+    @app.post("/stop_sweep")
+    def _stop_sweep(request: Request = None):
+        if not _local(request):
+            return JSONResponse(status_code=403, content={"stopped": False, "why": "loopback only"})
+        state = _read_sweep_state()
+        if not _sweep_alive(state.get("name")):
+            return JSONResponse(status_code=409, content={"stopped": False, "why": "no sweep is running"})
+        # 2026-12-14 WangZX: SIGINT to the sweep only. run_episodes.launch forwards ONE SIGINT to the current
+        # episode's launcher and waits for it to stop its sim; a second SIGINT from here raced it, and the
+        # sweep container exiting first is what left FAILED operations holding the GPU.
+        subprocess.run(["docker", "kill", "-s", "INT", state["name"]], capture_output=True, timeout=30)
+        row = launch_record()
+        episode = row.get("operation_id") if row.get("state") in ("PREPARING", "RUNNING", "DRAINING") else None
+        return JSONResponse({"stopped": True, "name": state["name"], "episode_stopped": episode})
 
 
 _LINE_STAMP = re.compile(r"\[(\d{10})\.(\d+)\]")
@@ -3721,6 +4376,24 @@ def build_app(bundle: Path):
         # heartbeat reads that as silence ("Feed silent 206 s"). Live: the bridge's own /health.
         live = _relay_live("health")
         if live is not None:
+            # *****
+            # Date: 2026-12-15
+            # Editor: WangZX
+            # Remark: A bridge started before the scene field existed answers without task.scene; fill it
+            #         from the bundle this dashboard follows, so the header shows the scene without a restart
+            #         of the run. A bridge that reports the scene keeps its own value.
+            # *****
+            scene_of = getattr(m, "_run_scene_id", None)
+            if scene_of is not None and getattr(live, "media_type", "").startswith("application/json"):
+                try:
+                    data = json.loads(live.body)
+                    task = data.get("task") if isinstance(data, dict) else None
+                    if isinstance(task, dict) and not task.get("scene"):
+                        task["scene"] = scene_of()
+                        return JSONResponse(status_code=live.status_code, content=data,
+                                            headers={"Cache-Control": "no-store"})
+                except (ValueError, AttributeError, TypeError):
+                    pass
             return live
         return _health_inner[0].endpoint() if _health_inner else JSONResponse(status_code=503, content={"error": "no health reader"})
 
@@ -4273,6 +4946,23 @@ def build_app(bundle: Path):
     return m
 
 
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: Live page: reload ONCE when a different run becomes active (the sweep's next episode, or a run
+#         started after the page was opened). The run id the page was built for is stamped in; /mode_info
+#         is polled every NEW_RUN_POLL_MS. A run ending (id -> null) does not reload: the last state stays
+#         on screen. A failed poll changes nothing.
+# *****
+NEW_RUN_POLL_MS = 10000
+NEW_RUN_RELOAD_JS = ("<script>(function(){var built=%s;"
+                     "setInterval(function(){fetch('/mode_info').then(function(r){return r.json();})"
+                     ".then(function(m){if(m&&m.run&&m.run!==built){"
+                     "console.warn('[dash] new run '+m.run+' (page showed '+built+'); reloading');"
+                     "location.reload();}}).catch(function(){});},"
+                     + str(NEW_RUN_POLL_MS) + ");})();</script>")
+
+
 def build_live_app(bundle: Path):
     """LIVE mode: serve the page locally, proxy everything else to the running bridge.
 
@@ -4314,6 +5004,7 @@ def build_live_app(bundle: Path):
         return {"mode": MODE["mode"], "why": MODE["why"], "bridge": BRIDGE_URL,
                 "bridge_reachable_now": ok, "bridge_probe": why,
                 "bundle": str(bundle), "pinned": BUNDLE_PIN["pinned"],
+                "run": discovered_run(),             # 2026-12-14 WangZX: new-run reload
                 "live_camera": True, "ros": True}
 
     @app.post("/load_bundle")
@@ -4344,6 +5035,7 @@ def build_live_app(bundle: Path):
         page = (viewer_dir / "viewer.html").read_text()
         head = ("<script>window.DASH_MODE='live';window.REPLAY_MODE=false;"
                 "window.DASH_BRAND=%s;</script>" % json.dumps(dash_ext.brand()))
+        head += NEW_RUN_RELOAD_JS % json.dumps(discovered_run())    # 2026-12-14 WangZX
         lower = page.lower()
         i = lower.find("<body")
         if i != -1:

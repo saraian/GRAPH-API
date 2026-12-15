@@ -25,7 +25,9 @@ _DEFAULTS = {
     # Remark: Text LLM of the HyLR anchor template cache (llm_utils.py). Every null falls back to `vlm`, so
     #         today it is the same endpoint and model; set these to replace the LLM without touching the VLM.
     # *****
-    "llm": {"base_url": None, "model": None, "api_key_env": None, "timeout": 60, "retries": 2},
+    # 2026-12-14 WangZX: + stream (llm_utils._streamed: timeout = wall-clock budget per attempt)
+    "llm": {"base_url": None, "model": None, "api_key_env": None, "timeout": 60, "retries": 2, "stream": True,
+            "server_retries": 1},                                  # 2026-12-14 WangZX: llm_utils._server_error
     "vlm": {
         # GA-209. Crops per VLM request. 0 or 1 keeps the previous behaviour, one call per
         # crop at crop_concurrency. Measured 2026-09-01: five separate calls at concurrency
@@ -690,12 +692,58 @@ _DEFAULTS = {
                       "max_pursuits": 3,   # 2026-11-25 WangZX: frontiers tried toward an unreachable target
                       # 2026-11-26 WangZX: direct pursuit of a confirmed target before frontiers
                       "direct_pursuit": True, "direct_min_progress_m": 0.5,
+                      # 2026-12-14 WangZX: defer (not give up) a target with no reachable frontier yet
+                      "unreachable_retry_s": 45.0, "unreachable_map_growth_m2": 2.0,
+                      "unreachable_max_retries": 3, "unreachable_max_wait_s": 180.0,
+                      "unreachable_other_side_m": 4.0,
                       # 2026-12-03 WangZX: end the task as soon as nothing selectable is left (event-based)
                       "give_up_when_exhausted": True,
                       # 2026-12-03 WangZX: heading mode (fov | scan360) and the dwell at the heading
-                      "heading_mode": "fov", "heading_dwell_frames": 6,
+                      "heading_mode": "fov", "heading_dwell_frames": 3,   # 2026-12-14 WangZX: 6 -> 3
                       # 2026-12-03 WangZX: turn cost of the heading choice; next goto chosen during the dwell
                       "heading_turn_cost": 0.3, "heading_preselect": True, "heading_settle_s": 0.5,
+                      # 2026-12-15 WangZX: look-up frames after a heading dwell (hylr_verify.LOOK_UP_LABELS)
+                      "look_up": {"enabled": True, "pitch_deg": 10.0, "frames": 3,
+                                  "labels": ["window", "shutter", "shade", "curtain", "picture", "painting",
+                                             "photo", "poster", "frame", "mirror", "clock", "tv", "television",
+                                             "wardrobe", "closet", "refrigerator", "fridge", "cabinet", "shelf",
+                                             "lamp"]},
+                      # *****
+                      # Date: 2026-12-10
+                      # Editor: WangZX
+                      # Remark: lifecycle P2 -- route-aware Hybrid (hylr_route.py). mode greedy = pre-P2 ranking.
+                      # *****
+                      "route": {"mode": "rpt", "coarse_res_m": 0.3, "unknown_cost": 1.75,
+                                "max_vertices": 8, "hysteresis": 0.9, "anchor_viewpoints": 3,
+                                "anchor_view_m": 1.2, "anchor_cover_max": 0.8, "anchor_min_p": 0.02,
+                                "free_thresh": 25, "occ_thresh": 65, "geo_weight": 0.5,
+                                "p_model": "elements"},
+                      # *****
+                      # Date: 2026-12-14
+                      # Editor: WangZX
+                      # Remark: lifecycle P3 -- Monitor / Rectify + M_E (hylr_rectify.RECOVERY_DEFAULTS).
+                      #         mode off = pre-P3 behaviour.
+                      # *****
+                      "recovery": {"mode": "hylr", "stuck_window_s": 20.0, "stuck_min_move_m": 0.5,
+                                   "oscillation_targets": 4, "oscillation_radius_m": 0.5,
+                                   "repeat_fail_radius_m": 1.0, "repeat_fail_count": 2,
+                                   "l1_success_s": 30.0, "l1_success_move_m": 1.0,
+                                   "expect_min_ratio": 0.5, "expect_min_pred": 0.05, "expect_settle_s": 3.0,
+                                   "l2_window_s": 120.0, "l2_success_cover": 0.8, "l2_skip_radius_m": 0.5,
+                                   "l3_room_explored": 0.7, "l3_min_p": 0.15, "l3_quiet_s": 60.0,
+                                   "l3_unclassified_wait_s": 45.0, "l3_confirm_s": 120.0,
+                                   "z_alarm": 0.05, "stagnation_visits": 3, "stagnation_radius_m": 1.0,
+                                   "stagnation_dz": 0.01, "l4_window_s": 90.0,
+                                   "top_n": 5, "sim_reuse": 0.85, "rho_plus": 0.7, "rho_minus": 0.3, "n_min": 2,
+                                   "alpha_rho": 0.6, "alpha_n": 0.4, "capacity": 500, "llm_max_calls": 2,
+                                   "llm_timeout_s": 60.0,
+                                   "experience_write": True,
+                                   # 2026-12-14 WangZX: L2/verify (hylr_verify.VERIFY_DEFAULTS)
+                                   "verify_border_px": 4, "verify_min_side_px": 40, "verify_min_area": 0.004,
+                                   "verify_match_m": 0.6, "verify_view_m": 1.2, "verify_window_s": 75.0,
+                                   "verify_negatives": 2, "verify_pad": 0.6, "verify_crop_px": 448,
+                                   # 2026-12-15 WangZX: look_up_view and large one-side cuts
+                                   "verify_large_area": 0.12, "verify_look_max_m": 3.0},
                       # *****
                       # Date: 2026-11-25
                       # Editor: WangZX
@@ -703,11 +751,26 @@ _DEFAULTS = {
                       # *****
                       "anchor": {"enabled": False, "cache_path": "", "online_cache_path": "",
                                  "online_llm": True, "nn_threshold": 0.80, "scan_wait_s": 60.0,
-                                 "vlm_confirm": True, "aligner": "", "sun_prior": True,   # 2026-12-02 WangZX: SUN RGB-D b0
+                                 "vlm_confirm": "all", "aligner": "", "sun_prior": True,   # 2026-12-02 WangZX: SUN RGB-D b0
                                  # 2026-11-25 WangZX: controller hold and the online Prompt-B budget
-                                 "hold_s": 60.0, "llm_timeout_s": 30.0, "llm_retries": 1,
+                                 "hold_s": 90.0, "llm_timeout_s": 90.0, "llm_retries": 0,
+                                 # *****
+                                 # Date: 2026-12-14
+                                 # Editor: WangZX
+                                 # Remark: mode L in the background (llm_async; llm_wait_s = how long the episode
+                                 #         waits for it after Prompt B goes out, 0 = start on the fallback at once);
+                                 #         one streamed attempt of llm_timeout_s (old: 30 s x 2, always timed out)
+                                 # *****
+                                 "llm_async": True, "llm_wait_s": 0.0,
                                  # 2026-11-27 WangZX: template write-back on task success
-                                 "learn": True, "learn_n0_offline": 10.0, "learn_n0_online": 3.0},
+                                 "learn": True, "learn_n0_offline": 10.0, "learn_n0_online": 3.0,
+                                 # *****
+                                 # Date: 2026-12-14
+                                 # Editor: WangZX
+                                 # Remark: target confirmation -- vlm_confirm all | confusable (old true) | off,
+                                 #         retry after a VLM failure; FOUND size check at confirmation
+                                 # *****
+                                 "vlm_retry_s": 20.0, "size_gate": "found", "size_severe_factor": 2.0},
                       # 2026-12-02 WangZX: from Sara (fbdb3d0), detection freshness for the found decision
                       "observation_max_age_s": 20.0,
                       # 2026-12-02 WangZX: FOUND disjointness veto on target matches
@@ -715,7 +778,33 @@ _DEFAULTS = {
                       # 2026-12-03 WangZX: same-group candidates judged by the VLM (yes/no)
                       "group_candidates": True, "group_label_threshold": 0.6,
                       # 2026-12-02 WangZX: re-observation on arrival off (pre-merge rule)
-                      "arrival_reobserve": False},
+                      "arrival_reobserve": False,
+                      # *****************************************************************************
+                      # Date: 2026-12-10
+                      # Editor: WangZX
+                      # Remark: HyLR lifecycle ablation switches + parameters (P0 memory, P1 posterior);
+                      #         values = hylr_belief.LIFECYCLE_DEFAULTS. Pre-2026-12-10 behaviour:
+                      #         belief hard, confirm oneshot, reject_memory False.
+                      # *****************************************************************************
+                      "lifecycle": {
+                          "belief": "bayes", "confirm": "evidence", "reject_memory": True, "s_score": "decoupled", "s_w_target": 0.6, "s_w_room": 0.4,
+                          "s_related_lo": 0.4, "s_related_hi": 0.75, "s_related_max": 0.5, "s_room_adjacent_m": 1.0,
+                          "memory_write": True, "episode_record": True, "memory_dir": "",
+                          "alpha_detect": 0.85, "detect_full_m": 1.8, "detect_zero_m": 3.5,
+                          "view_cell_m": 0.5, "view_heading_deg": 30.0, "carrier_match_m": 0.6,
+                          "room_coverage_region": 0.9, "room_coverage_residual": 0.5,
+                          "undiscovered_floor": 0.1,
+                          "expected_rooms": {"kitchen": 1.0, "living_room": 1.0, "dining_room": 1.0,
+                                             "bathroom": 1.5, "bedroom": 2.0, "office": 1.0, "hallway": 1.0,
+                                             "entryway": 1.0, "laundry_room": 1.0, "closet": 1.0,
+                                             "garage": 1.0, "balcony": 1.0, "default": 1.0},
+                          "z_alarm": 0.05,
+                          "p_accept": 0.9, "p_reject": 0.1, "exact_label": 0.9, "prior_exact": 0.85,
+                          "prior_exact_clear": 0.92, "prior_pass": 0.6, "prior_group": 0.3,
+                          "lr_redetect": [0.8, 0.3], "max_redetections": 2,
+                          "lr_vlm_yes": [0.9, 0.2], "lr_vlm_no": [0.1, 0.8],
+                          "reject_radius_m": 0.5, "learn_min_belief": 0.95}},
+                      # *****************************************************************************
     },
     # *****
     # Date: 2026-11-19
@@ -816,6 +905,9 @@ _DEFAULTS = {
             "goal_tol_m": 0.3,
             "stuck_frames": 5,
             "progress_radius_m": 0.2,
+            # 2026-12-10 WangZX: Nav2 cool-down after repeated instant goal failures (0 cooldown = off)
+            "nav2_fail_fast_s": 0.5, "nav2_fail_window_s": 60.0,
+            "nav2_fail_count": 3, "nav2_cooldown_s": 60.0,
             "progress_timeout_s": 12.0,
             "path_wait_s": 5.0,
         },

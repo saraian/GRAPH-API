@@ -156,7 +156,9 @@ class VlmClient:
         )
 
         if excluded is None:
-            excluded = (CFG.get("perception", {}) or {}).get("excluded_labels", [])
+            # 2026-12-15 WangZX: the ObjectNav target is let through (scene_analysis.effective_excluded_labels)
+            from scene_analysis import effective_excluded_labels
+            excluded = effective_excluded_labels(CFG)
         excluded = normalize_excluded_labels(excluded)
 
         with open(prompt_path, encoding="utf-8") as prompt_file:

@@ -231,12 +231,16 @@ def load_aligner(spec):
 # ------------------------------------------------------------------------------------------------
 def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_threshold=0.80,
                 wait_scan=None, snapshot_fn=None, out_dir=None, log=print, vocab=None, scene_labels=(),
-                aligner=None, compat=None, sun_min_samples=30):
+                aligner=None, compat=None, sun_min_samples=30, defer_l=False):
     """Returns the episode's initialisation: {mode, how, score, template, hypotheses, llm_calls, ...}.
 
     2026-12-02 WangZX: `compat` (FOUND SUN RGB-D table, {class: {scene: count}}) replaces the room prior b0
     whenever the target (or its aligned class / aliases) has >= sun_min_samples home-scene captures; a
-    region-mode target with such support needs no LLM on a cache miss (mode S)."""
+    region-mode target with such support needs no LLM on a cache miss (mode S).
+
+    2026-12-14 WangZX: defer_l -- a cache miss that would go to mode L returns the fallback at once, with
+    res["resume_l"]: a callable that runs mode L (scan wait, Prompt B, write-back) and returns the full mode-L
+    result, or raises. The caller runs it in the background and swaps the result in when it arrives."""
     v = vocab or at.load_vocab()
     t0 = time.perf_counter()
     templates = cache.load()
@@ -276,6 +280,27 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
         # 2026-12-02 WangZX: a large target is scored by its room alone, and SUN RGB-D supplies that prior
         log(f"[HyLR][TEMPLATE] miss, region-mode target with SUN RGB-D support -> mode S (no LLM)")
         res.update(mode="S", template=at.generic_prior(label, v, reason="sunrgbd"), hypotheses=[])
+    elif online_llm and llm_fn is not None and defer_l:
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: Deferred mode L: the episode starts on the fallback prior; mode L runs later via resume_l
+        #         (same steps and post-processing as the blocking path, its own init_L.json).
+        # *****
+        log(f"[HyLR][TEMPLATE] miss: exact x | alias x | nn({score}) < {nn_threshold} x -> mode L "
+            f"(deferred: fallback first, Prompt B in the background)")
+        res.update(_fallback(label, templates, embed_fn, v, "mode L pending (Prompt B in the background)"))
+        res["deferred_l"] = True
+        base = {"label": label, "how": how, "score": score, "adjustments": [], "reason": None}
+
+        def resume_l():
+            t1 = time.perf_counter()
+            out = dict(base, timing={})
+            out.update(_mode_l(label, cache, llm_fn, embed_fn, wait_scan, snapshot_fn, out_dir, log, v,
+                               templates, scene_labels, out["timing"], size_aliases))
+            out["mode"], out["deferred_l"] = "L", True
+            _apply_sun_prior(out, sun_prior, sun_ev, log)
+            return _finish(out, t1, out_dir, log, "init_L.json")
     elif online_llm and llm_fn is not None:
         log(f"[HyLR][TEMPLATE] miss: exact x | alias x | nn({score}) < {nn_threshold} x -> mode L")
         timing = res["timing"] = {}     # 2026-11-26 WangZX: mode L timing, kept on failure too
@@ -296,6 +321,15 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
     # Remark: b0 from SUN RGB-D where it is supported (see anchor_template.sun_region_prior); the cached
     #         template is copied, never changed, so the write-back keeps the LLM prior it was built with.
     # *****
+    _apply_sun_prior(res, sun_prior, sun_ev, log)
+    res = _finish(res, t0, out_dir, log, "init.json")
+    if res.get("deferred_l"):
+        res["resume_l"] = resume_l      # 2026-12-14 WangZX: attached after init.json is written
+    return res
+
+
+# 2026-12-14 WangZX: the end of init_target as functions, shared with the deferred mode L (resume_l)
+def _apply_sun_prior(res, sun_prior, sun_ev, log):
     if sun_prior is not None and res.get("template") is not None:
         tmpl = copy.deepcopy(res["template"])
         tmpl["region_prior"] = sun_prior
@@ -307,6 +341,9 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
             f"({sun_ev['home_samples']} home captures of {sun_ev['all_samples']})")
     else:
         res["b0_source"] = "template"
+
+
+def _finish(res, t0, out_dir, log, name):
     res["latency_s"] = round(time.perf_counter() - t0, 2)
     hyps = res["hypotheses"]
     log(f"[HyLR][INIT] mode={res['mode']} | {len(hyps)} hypotheses | LLM calls: {res['llm_calls']}")
@@ -316,7 +353,7 @@ def init_target(label, cache, llm_fn=None, embed_fn=None, online_llm=True, nn_th
     if out_dir:
         d = Path(out_dir) / "anchor"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "init.json").write_text(json.dumps(res, indent=1, ensure_ascii=False, default=str))
+        (d / name).write_text(json.dumps(res, indent=1, ensure_ascii=False, default=str))
     return res
 
 

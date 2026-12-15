@@ -21,6 +21,41 @@ def normalize_excluded_labels(excluded):
     }
 
 
+# *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: perception.excluded_labels drops structural labels (wall, floor, door, window, ...) from detection. An
+#         ObjectNav target can be one of them (OVON has "window", "window shutter", ...), and then it was never
+#         detected at all. effective_excluded_labels keeps the configured list but lets the CURRENT target through
+#         (case, '_' and a simple plural folded); every other structural label stays excluded.
+# *****
+_EXEMPT_SAID = set()
+
+
+def _fold_label(value):
+    text = " ".join(str(value or "").replace("_", " ").strip().lower().split())
+    return text[:-1] if len(text) > 3 and text.endswith("s") else text
+
+
+def effective_excluded_labels(cfg=None, log=None):
+    """-> perception.excluded_labels without the ObjectNav target (a list, in the configured order)."""
+    if cfg is None:
+        from config import CFG as cfg
+    excluded = list((cfg.get("perception") or {}).get("excluded_labels") or [])
+    task = cfg.get("task") or {}
+    target = str((task.get("objectnav") or {}).get("target") or "").strip()
+    if str(task.get("mode") or "") != "ObjectNav" or not target:
+        return excluded
+    want = _fold_label(target)
+    kept = [label for label in excluded if _fold_label(label) != want]
+    if len(kept) != len(excluded) and want not in _EXEMPT_SAID:
+        _EXEMPT_SAID.add(want)
+        message = (f"[HyLR] ObjectNav target {target!r} is in perception.excluded_labels; it is detected in this "
+                   "run (the other structural labels stay excluded)")
+        (log or print)(message)
+    return kept
+
+
 def is_excluded_label(label: str, excluded) -> bool:
     """Whether *label* is configured as excluded, accepting a simple plural form."""
     normalized = str(label).strip().lower()

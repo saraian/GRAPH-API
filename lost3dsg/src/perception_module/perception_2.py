@@ -277,7 +277,9 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
                 raise ValueError("perception.detector=boxer requires perception.backend=local")
             from boxer_runtime import BoxerRuntime
             _boxer_cfg = dict(CFG.get("perception", {}).get("boxer", {}))
-            _boxer_cfg["excluded_labels"] = CFG.get("perception", {}).get("excluded_labels", [])
+            # 2026-12-15 WangZX: the ObjectNav target is let through (scene_analysis.effective_excluded_labels)
+            from scene_analysis import effective_excluded_labels
+            _boxer_cfg["excluded_labels"] = effective_excluded_labels(CFG)
             self.boxer_runtime = BoxerRuntime(_boxer_cfg)
 
         self.bridge = CvBridge()

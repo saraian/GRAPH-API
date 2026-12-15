@@ -2725,6 +2725,37 @@ def get_exploration_candidates():
     })
 
 
+# *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: Scene id of the run being served. run_metadata.json in the run bundle names it ("scene"); the
+#         bundle directory is RUN_DIR in a live container and GRAPH_API_OUTPUT_DIR in replay (which the
+#         replay follower re-points, so nothing is cached). If no metadata file is readable, the id is
+#         taken from the bundle name, which run_sim.sh builds as <timestamp>_<scene>. Empty if unknown.
+# *****
+_SCENE_ID_RE = re.compile(r"((?:hm3d|mp3d)_[A-Za-z0-9]+)$")
+
+
+def _run_scene_id():
+    dirs = []
+    for key in ("GRAPH_API_OUTPUT_DIR", "RUN_DIR"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            dirs.append(Path(value).expanduser())
+    for d in dirs:
+        try:
+            scene = json.loads((d / "run_metadata.json").read_text(encoding="utf-8")).get("scene")
+            if scene:
+                return str(scene)
+        except (OSError, ValueError, AttributeError):
+            pass
+    for d in dirs:
+        m = _SCENE_ID_RE.search(d.name)
+        if m:
+            return m.group(1)
+    return ""
+
+
 @app.get("/health")
 def get_pipeline_health():
     components = {}
@@ -2799,6 +2830,12 @@ def get_pipeline_health():
     task_cfg = CFG.get("task") or {}
     task_info = {"mode": str(task_cfg.get("mode") or "Building"),
                  "target": str((task_cfg.get("objectnav") or {}).get("target") or "")}
+    # *****
+    # Date: 2026-12-15
+    # Editor: WangZX
+    # Remark: Report the scene id (e.g. hm3d_00861) so the dashboard header can show it beside the task.
+    # *****
+    task_info["scene"] = _run_scene_id()
     # *****
     # Date: 2026-11-20
     # Editor: WangZX

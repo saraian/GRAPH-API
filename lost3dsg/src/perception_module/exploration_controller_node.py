@@ -28,6 +28,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -74,9 +75,16 @@ VIEWPOINT_SOURCES = frozenset({"pose_graph_view", "sampled_view"})
 
 def choose_candidate(candidates, blacklist, radius_m, min_utility=0.0, require_reachable=False,
                      exempt_sources=()):
-    """Prefer reachable candidates, then rank by combined geometric/semantic utility."""
+    """Prefer reachable candidates, then the router's order, then combined geometric/semantic utility.
+
+    2026-12-10 WangZX: lifecycle P2 -- when info_gain_node publishes route_rank (route mode "rpt"), the greedy
+    "highest utility first" re-sort would undo the route ordering, so route_rank wins among reachable
+    candidates. Candidates without it (route off, or not in the planned vertex set) fall back to utility.
+    """
     ranked = sorted(candidates or [], key=lambda c: (
-        not bool(c.get("reachable", False)), -float(c.get("utility", 0.0))))
+        not bool(c.get("reachable", False)),
+        float(c["route_rank"]) if c.get("route_rank") is not None else float("inf"),
+        -float(c.get("utility", 0.0))))
     for c in ranked:
         if require_reachable and not c.get("reachable"):
             continue
@@ -91,8 +99,14 @@ def choose_candidate(candidates, blacklist, radius_m, min_utility=0.0, require_r
     return None
 
 
-def replacement_candidate(candidates, active_xy, blacklist, radius_m, goal_tol, min_utility):
-    """Choose a materially better destination using map coordinates across rankings."""
+def replacement_candidate(candidates, active_xy, blacklist, radius_m, goal_tol, min_utility,
+                          hysteresis=0.9):
+    """Choose a materially better destination using map coordinates across rankings.
+
+    2026-12-10 WangZX: lifecycle P2 -- with an expected route cost (xi_first) the switch test is the same one
+    the router uses: change course only if the new route is at least `hysteresis` cheaper. Without xi_first
+    the pre-P2 utility rule (strictly 10% better) stays in force.
+    """
     best = choose_candidate(candidates, blacklist, radius_m, min_utility)
     if (best is None or not best.get("reachable")
             or math.dist(best["viewpoint"][:2], active_xy) <= max(radius_m, goal_tol)):
@@ -104,6 +118,10 @@ def replacement_candidate(candidates, active_xy, blacklist, radius_m, goal_tol, 
     current = min(nearby, key=lambda candidate: math.dist(candidate["viewpoint"][:2], active_xy))
     if bool(best.get("reachable")) != bool(current.get("reachable")):
         return best if best.get("reachable") else None
+    best_xi, current_xi = best.get("xi_first"), current.get("xi_first")
+    if best_xi is not None and current_xi is not None:
+        from hylr_route import should_switch
+        return best if should_switch(current_xi, best_xi, hysteresis) else None
     utility = float(current.get("utility", 0.0))
     return best if float(best.get("utility", 0.0)) > utility + 0.1 * abs(utility) else None
 
@@ -206,6 +224,9 @@ def _node_class():
             self.known_cost, self.known_info, self.known_key = None, None, None
             ecfg = cfg.get("exploration") or {}
             acfg = ecfg.get("auto") or {}
+            # 2026-12-10 WangZX: lifecycle P2 -- switch course only if the new route is this much cheaper
+            self.route_hysteresis = float(((cfg.get("task") or {}).get("objectnav") or {}).get(
+                "route", {}).get("hysteresis", 0.9))
             self.pparams = planner_params(ecfg.get("planner") or {})
             self.fparams = dict(ecfg.get("frontier") or {})
             self.replan_period = float((ecfg.get("planner") or {}).get("replan_period_s", 1.0))
@@ -221,6 +242,20 @@ def _node_class():
             self.goal_tol = float(acfg.get("goal_tol_m", 0.3))
             self.candidate_wait_s = float(acfg.get("candidate_wait_s", 8.0))
             self.min_candidate_utility = float(acfg.get("min_candidate_utility", 0.0))
+            # *****
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: Nav2 cool-down (exploration.auto.nav2_*): after nav2_fail_count goals that failed within
+            #         nav2_fail_fast_s of being sent, inside nav2_fail_window_s, every segment drives with the
+            #         grid planner for nav2_cooldown_s. 0 = off (behaviour before 2026-12-10).
+            # *****
+            self.nav2_fail_fast_s = float(acfg.get("nav2_fail_fast_s", 0.5))
+            self.nav2_fail_window_s = float(acfg.get("nav2_fail_window_s", 60.0))
+            self.nav2_fail_count = int(acfg.get("nav2_fail_count", 3))
+            self.nav2_cooldown_s = float(acfg.get("nav2_cooldown_s", 60.0))
+            self.nav2_fail_times = []             # monotonic times of instant Nav2 failures inside the window
+            self.nav2_cooldown_until = 0.0
+            self.nav2_goal_sent = 0.0
             self.world = (cfg.get("tf") or {}).get("world_frame", "map")
             bev = cfg.get("bev") or {}
             self.base = bev.get("base_frame", "base_link")
@@ -258,7 +293,32 @@ def _node_class():
             # *****
             self.object_pursuit = None
             self.object_given_up = set()
+            # 2026-12-10 WangZX: lifecycle P1 -- the position of every given-up object, for the reject set
+            self.given_up_objects = {}
             self.max_pursuits = int((task.get("objectnav") or {}).get("max_pursuits", 3))
+            # *****
+            # Date: 2026-12-14
+            # Editor: WangZX
+            # Remark: A found target that is not reachable *right now* (no stand-off cell and no frontier closer
+            #         to it, typically because the area around it is not mapped yet) is deferred, not given up:
+            #         it is retried once unreachable_retry_s passed and the mapped area grew by
+            #         unreachable_map_growth_m2 (at once when nothing else is left to explore, at the latest after
+            #         unreachable_max_wait_s), at most unreachable_max_retries times, then given up for good.
+            #         "Not reachable after max_pursuits frontiers" stays permanent. With recovery on, the P3 L2
+            #         ladder target_unreachable (defer_retry -> approach_other_side -> known_reachable) drives it
+            #         and writes M_E. Before: the first "no reachable frontier toward it" dropped the target for
+            #         good and info_gain rejected it (hm3d_00821: the real picture was dropped after 40 s).
+            # *****
+            on_cfg = task.get("objectnav") or {}
+            self.unreachable_retry_s = float(on_cfg.get("unreachable_retry_s", 45.0))
+            self.unreachable_growth_m2 = float(on_cfg.get("unreachable_map_growth_m2", 2.0))
+            self.unreachable_max_retries = int(on_cfg.get("unreachable_max_retries", 3))
+            self.unreachable_max_wait_s = float(on_cfg.get("unreachable_max_wait_s", 180.0))
+            self.other_side_radius_m = float(on_cfg.get("unreachable_other_side_m", 4.0))
+            self.object_deferred = {}             # object id -> {"object", "t", "area", "why", "forced"}
+            self.object_defer_count = {}          # object id -> deferrals so far
+            self.rect_target = None               # P3 L2 target_unreachable action in flight
+            self.rect_target_status = None
             # *****
             # Date: 2026-11-26
             # Editor: WangZX
@@ -312,7 +372,7 @@ def _node_class():
             # *****
             self.heading_mode = (str(objectnav.get("heading_mode") or "fov")
                                  if self.task_mode == "ObjectNav" else "scan360")
-            self.heading_dwell_frames = max(1, int(objectnav.get("heading_dwell_frames", 6)))
+            self.heading_dwell_frames = max(1, int(objectnav.get("heading_dwell_frames", 3)))   # 2026-12-14 WangZX
             # *****
             # Date: 2026-12-03
             # Editor: WangZX
@@ -358,6 +418,30 @@ def _node_class():
             self.nav2_replaced_targets = []
             self.nav2_retrace_needed = False
             self.nav2_fallback_request = None
+            # *****
+            # Date: 2026-12-14
+            # Editor: WangZX
+            # Remark: Lifecycle P3, level L1 (motion) of the closed-loop Monitor / Rectify (hylr_rectify.py,
+            #         task.objectnav.recovery). Detectors: stuck / oscillation / repeated failure. Ladder:
+            #         backtrack -> rotate_scan -> switch_driver -> blacklist, with M_E direct reuse and R+ / R- /
+            #         H^R ordering; an exhausted ladder is handed to info_gain_node as an L2 event (status
+            #         "rectify.escalate"). last_reached feeds info_gain_node's L2 check. mode off = no change.
+            # *****
+            from hylr_rectify import MiniLM, RecoveryHistory, enabled as recovery_enabled, recovery_params
+            self.recovery = recovery_params(objectnav.get("recovery"))
+            self.rect_on = self.task_mode == "ObjectNav" and recovery_enabled(self.recovery)
+            self.rect_lifecycle = dict(objectnav.get("lifecycle") or {})
+            self.rect_memory = None               # ExperienceMemory, opened at the first anomaly
+            self.rect_encoder = MiniLM().start() if self.rect_on else None
+            self.rect_history = RecoveryHistory()
+            self.rect_attempt = None
+            self.rect_track, self.rect_track_seq = [], None
+            self.rect_targets = []                # candidate goto targets in sending order
+            self.rect_failures = []               # (t, x, y) of failed gotos
+            self.rect_quiet_until = 0.0
+            self.rect_status = None
+            self.rect_escalate = None
+            self.last_reached = None
             self.state = {"auto": None, "phase": "idle", "target": None, "candidate_id": None,
                           "path_len_m": None, "plan_ms": None, "last_outcome": None, "message": "starting"}
             self.last_status_json = None
@@ -461,6 +545,7 @@ def _node_class():
             if stationary:
                 self.nav2_follower.sync(None)
                 return
+            self.nav2_goal_sent = time.monotonic()      # 2026-12-10 WangZX: for the instant-failure test
             self.nav2_follower.navigate(key, target, robot[:2])
             self.get_logger().info(f"goto #{seq}: Nav2 NavigateToPose ({target[0]:.2f}, {target[1]:.2f})")
 
@@ -511,6 +596,11 @@ def _node_class():
                 mode, why = "primitive", "RTAB-Map graph route"
             elif not self.nav2_follower.ready():
                 mode, why = "primitive", "Nav2 not ready"
+            elif time.monotonic() < self.nav2_cooldown_until:
+                # 2026-12-10 WangZX: Nav2 kept failing within a fraction of a second (node halt race) -- give the
+                # grid planner the segment instead of standing still through another abort/retry cycle
+                mode, why = "primitive", (f"Nav2 cooling down {self.nav2_cooldown_until - time.monotonic():.0f} s "
+                                          "after repeated instant failures")
             elif self.reachable_on_map(robot, target):
                 mode, why = "nav2", "reachable on the mapped floor"
             else:
@@ -524,6 +614,23 @@ def _node_class():
 
         def nav2_failed(self, key, error):
             """Nav2Follower hook: True = the grid planner takes the segment over (the feed is not told)."""
+            # *****
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: Cool-down accounting: a goal that failed within nav2_fail_fast_s of being sent is an
+            #         instant failure (the Nav2 node halts the goal and reports it). nav2_fail_count of them
+            #         inside nav2_fail_window_s hold Nav2 for nav2_cooldown_s (see choose_driver).
+            # *****
+            now = time.monotonic()
+            if self.nav2_cooldown_s > 0.0 and now - self.nav2_goal_sent <= self.nav2_fail_fast_s:
+                self.nav2_fail_times = [t for t in self.nav2_fail_times if now - t <= self.nav2_fail_window_s]
+                self.nav2_fail_times.append(now)
+                if len(self.nav2_fail_times) >= max(1, self.nav2_fail_count):
+                    self.nav2_cooldown_until = now + self.nav2_cooldown_s
+                    self.nav2_fail_times = []
+                    self.get_logger().warn(
+                        f"Nav2 failed {self.nav2_fail_count} times within {self.nav2_fail_window_s:.0f} s of the goal "
+                        f"being sent; grid planner for the next {self.nav2_cooldown_s:.0f} s")
             if self.target_found_sent or key != self.hybrid_key:
                 return False
             self.hybrid_primitive_seqs.add(key[0])
@@ -659,6 +766,15 @@ def _node_class():
                       and self.object_step(robot, active, st)):
                     return
             seq = active.get("seq") if active else None
+            rect_reached, rect_failed = False, None      # 2026-12-14 WangZX: P3 L1 inputs of this tick
+            if self.rect_on:
+                if active and robot is not None and active.get("phase") != "scan":
+                    if seq != self.rect_track_seq:
+                        self.rect_track, self.rect_track_seq = [], seq
+                    self.rect_track.append((time.time(), float(robot[0]), float(robot[1])))
+                    self.rect_track = [t for t in self.rect_track if t[0] >= time.time() - 120.0]
+                else:
+                    self.rect_track, self.rect_track_seq = [], None
             # A goto ended (or was replaced): remember when, and count failures of this node's own gotos.
             if self.prev_seq is not None and seq != self.prev_seq:
                 self.goto_end = time.monotonic()
@@ -670,6 +786,10 @@ def _node_class():
                 # scan) must not send the robot back to a place it has already scanned from.
                 if outcome == "reached" and last.get("seq") == self.prev_seq and last.get("target_ros"):
                     self.reached.append(list(last["target_ros"][:2]))
+                    rect_reached = True
+                    self.last_reached = {"xy": [round(float(v), 3) for v in last["target_ros"][:2]],
+                                         "candidate_id": self.state.get("candidate_id"), "t": time.time(),
+                                         "seq": self.prev_seq}
                     if self.sent_at is None and self.state.get("candidate_id") is not None:
                         self.nav2_backtrack_attempts.clear()
                         self.nav2_idle_scan = None
@@ -685,6 +805,8 @@ def _node_class():
                         self.nav2_retrace_needed = True
                     key = (round(self.auto_target[0], 1), round(self.auto_target[1], 1))
                     self.failures[key] = self.failures.get(key, 0) + 1
+                    rect_failed = tuple(self.auto_target[:2])
+                    self.rect_failures.append((time.time(), rect_failed[0], rect_failed[1]))
                     if key in self.topology_retry_targets:
                         self.topology_retry_targets.remove(key)
                     self.topology_retry_targets.append(key)
@@ -723,6 +845,8 @@ def _node_class():
                                                    f"{self.auto_target[1]:.2f}) refused again; blacklisted")
                     self.auto_target = None
 
+            if self.rect_on and self.rectify_step(robot, active, rect_reached, rect_failed):
+                return
             if (active and active.get("phase") == "scan" and self.dwell_goto
                     and self.dwell_arrival is None):     # 2026-12-03 WangZX: heading goto reached
                 self.dwell_arrival = time.monotonic()
@@ -760,7 +884,8 @@ def _node_class():
             if not rows and payload.get("target_found"):
                 rows = [payload.get("found_object")]
             return next((r for r in rows if isinstance(r, dict) and r.get("bbox")
-                         and r.get("object_id") not in self.object_given_up), None)
+                         and r.get("object_id") not in self.object_given_up
+                         and r.get("object_id") not in self.object_deferred), None)
 
         def try_approach(self, robot, found):
             """Approach goal next to the object, or None when no reachable stand-off cell exists yet."""
@@ -842,11 +967,194 @@ def _node_class():
 
         def give_up(self, found, why):
             self.object_given_up.add(found["object_id"])
+            self.object_deferred.pop(found["object_id"], None)          # 2026-12-14 WangZX
+            if self.rect_target is not None and self.rect_target["oid"] == found["object_id"]:
+                self.rect_target_judge(False, why)
+            # *****
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: Lifecycle P1: the given-up object and its 3D position go out in the status, where
+            #         info_gain_node adds it to the reject set (it used to stay S = 1 for every viewpoint).
+            # *****
+            box = found.get("bbox") or {}
+            try:
+                self.given_up_objects[found["object_id"]] = {
+                    "object_id": found["object_id"], "label": found.get("label"),
+                    "xyz": [(float(box[f"{a}_min"]) + float(box[f"{a}_max"])) / 2.0 for a in "xyz"]}
+            except (KeyError, TypeError, ValueError):
+                self.given_up_objects[found["object_id"]] = {"object_id": found["object_id"],
+                                                             "label": found.get("label")}
             self.object_pursuit = None
             self.state["target_object"] = None          # 2026-12-03 WangZX
             self.goto_end = time.monotonic()
             self.state.update(phase="idle", message=f"ObjectNav: gave up {found['label']} ({why}); searching")
             self.get_logger().warn(f"ObjectNav: gave up {found['label']} {found['object_id']}: {why}")
+
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: Deferral of a target that is not reachable yet, and the P3 L2 ladder target_unreachable (see
+        #         __init__). target_blocked() replaces the old immediate give_up() on "no reachable frontier".
+        # *****
+        def known_area(self):
+            if self.map is None or self.map.info.width == 0:
+                return 0.0
+            return float(np.count_nonzero(np.asarray(self.map.data) >= 0)) * float(self.map.info.resolution) ** 2
+
+        def target_ready(self, oid):
+            """False while the object is deferred; a deferral ends (True, logged once) when the map grew enough
+            after unreachable_retry_s, after unreachable_max_wait_s, or when nothing else is left (forced)."""
+            d = self.object_deferred.get(oid)
+            if d is None:
+                return True
+            age = time.monotonic() - d["t"]
+            why = ("nothing else left to explore" if d.get("forced") else
+                   f"waited {age:.0f} s" if age >= self.unreachable_max_wait_s else None)
+            if why is None and age >= self.unreachable_retry_s:
+                grown = self.known_area() - d["area"]
+                if grown >= self.unreachable_growth_m2:
+                    why = f"the map grew {grown:.1f} m^2"
+            if why is None:
+                return False
+            del self.object_deferred[oid]
+            self.checked_match = None
+            self.get_logger().info(f"ObjectNav: retrying {d['object'].get('label')} {oid} ({why})")
+            return True
+
+        def defer_target(self, found, why):
+            """Park a not-yet-reachable target (the search goes on); give it up for good after the last retry."""
+            oid = found["object_id"]
+            n = self.object_defer_count.get(oid, 0)
+            if n >= self.unreachable_max_retries:
+                self.give_up(found, f"{why}; still not reachable after {n} retries")
+                return False
+            self.object_defer_count[oid] = n + 1
+            self.object_deferred[oid] = {"object": found, "t": time.monotonic(), "area": self.known_area(),
+                                         "why": why, "forced": None}
+            self.object_pursuit = None
+            self.state["target_object"] = None
+            self.goto_end = time.monotonic()
+            msg = (f"ObjectNav: deferred {found['label']} {oid}: {why}; retry after {self.unreachable_retry_s:.0f} s "
+                   f"once the map grew {self.unreachable_growth_m2:.1f} m^2 [{n + 1}/{self.unreachable_max_retries}]")
+            self.state.update(phase="idle", message=msg)
+            self.get_logger().warn(msg)
+            return False
+
+        def target_blocked(self, robot, found, payload, why):
+            """The target cannot be reached now: P3 ladder (recovery on) or a plain deferral. True = a goto runs."""
+            if self.rect_on and robot is not None:
+                return self.rect_target_step(robot, found, payload or {}, why)
+            return self.defer_target(found, why)
+
+        def rect_target_available(self, robot, found):
+            avail = {"approach_other_side"}
+            if self.object_defer_count.get(found["object_id"], 0) < self.unreachable_max_retries:
+                avail.add("defer_retry")
+            if self.reached:
+                avail.add("known_reachable")
+            return avail
+
+        def rect_target_execute(self, action, robot, found, payload, why):
+            """-> (description, goto started) or (None, False) when the action cannot run here."""
+            b = found["bbox"]
+            centre = ((b["x_min"] + b["x_max"]) / 2.0, (b["y_min"] + b["y_max"]) / 2.0)
+            if action == "defer_retry":
+                self.defer_target(found, why)
+                return (f"retry after {self.unreachable_retry_s:.0f} s once the map grew "
+                        f"{self.unreachable_growth_m2:.1f} m^2", False)
+            skip = self.blacklist + self.reached
+            if action == "approach_other_side":
+                # the reachable frontier nearest the object on any side (the plain pursuit only takes frontiers
+                # that bring the robot closer)
+                best = None
+                for c in payload.get("candidates") or []:
+                    vp = c.get("viewpoint") or []
+                    if len(vp) < 2 or not c.get("reachable") or any(
+                            math.hypot(vp[0] - q[0], vp[1] - q[1]) <= self.blacklist_radius for q in skip):
+                        continue
+                    d = math.dist(vp[:2], centre)
+                    if d <= self.other_side_radius_m and (best is None or d < best[0]):
+                        best = (d, c)
+                if best is None:
+                    return None, False
+                goal, label = list(best[1]["viewpoint"][:2]), f"via F{best[1].get('id')}"
+                if not self.send_goto(robot, goal, best[1].get("id")):
+                    return None, False
+            elif action == "known_reachable":
+                far = 3.0
+                spots = [(math.dist(q[:2], centre), q) for q in self.reached
+                         if math.dist(q[:2], centre) <= far and math.dist(q[:2], robot[:2]) > 0.5]
+                if not spots:
+                    return None, False
+                d, q = min(spots, key=lambda t: t[0])
+                goal, label = [float(q[0]), float(q[1])], "from a reached point"
+                best = (d, None)
+                if not self.send_goto(robot, goal, None):
+                    return None, False
+            else:
+                return None, False
+            self.object_pursuit = {"object": found, "tries": 0, "goal": goal, "sent": time.monotonic(), "seq": None,
+                                   "direct": False, "direct_failed": True, "rect": action}
+            self.auto_target = self.sent_at = self.prev_seq = None
+            self.mark_target(robot, found, f"not reachable yet, {label} (recovery {action})")
+            self.state.update(phase="pursue", message=f"ObjectNav: {found['label']} {label} (recovery {action})")
+            return f"{label} ({goal[0]:.1f}, {goal[1]:.1f}), {best[0]:.1f} m from it", True
+
+        def rect_target_judge(self, ok, why):
+            """Outcome of the target_unreachable action in flight; ok None = unavailable (not written to M_E)."""
+            from hylr_rectify import log_outcome
+            att, self.rect_target = self.rect_target, None
+            if att is None:
+                return
+            entry = None
+            if ok is not None:
+                entry = self.rect_open_memory().record(att["key"], att["event"], att["action"], ok,
+                                                       {"node": "controller", "target": att["event"].evidence})
+            self.rect_history.add(att["event"].cluster(), att["action"],
+                                  "unavailable" if ok is None else ("success" if ok else "failed"))
+            self.get_logger().warn(log_outcome(att["event"], att["action"], ok, why, entry))
+            self.rect_target_status = {"level": "L2", "type": "target_unreachable", "action": att["action"],
+                                       "active": False, "why": why,
+                                       "outcome": "unavailable" if ok is None else ("success" if ok else "failed")}
+
+        def rect_target_step(self, robot, found, payload, why):
+            from hylr_rectify import AnomalyEvent, choose_action, log_monitor, log_rectify
+            oid, label = found["object_id"], found.get("label")
+            att = self.rect_target
+            if att is not None and att["oid"] == oid:
+                self.rect_target_judge(False, why)          # the action in flight did not make it reachable
+                event = att["event"]
+            else:
+                if att is not None:
+                    self.rect_target_judge(None, f"another target ({label}) took over")
+                b = found["bbox"]
+                cx, cy = (b["x_min"] + b["x_max"]) / 2.0, (b["y_min"] + b["y_max"]) / 2.0
+                event = AnomalyEvent("L2", "target_unreachable",
+                                     f"{label} {oid} at ({cx:.1f}, {cy:.1f}), {math.dist(robot[:2], (cx, cy)):.1f} m "
+                                     f"away: {why}", {"object_id": oid, "label": label}, (cx, cy))
+                self.get_logger().warn(log_monitor(event))
+            key = self.rect_key(event)
+            memory = self.rect_open_memory()
+            while True:
+                choice = choose_action(event, key, memory, self.rect_history, self.recovery,
+                                       self.rect_target_available(robot, found))
+                if choice is None:
+                    self.get_logger().warn(f"[HyLR][RECTIFY] {event.label} target_unreachable ladder exhausted -> "
+                                           f"give up {label} (permanent)")
+                    self.rect_target_status = {"level": "L2", "type": "target_unreachable", "action": None,
+                                               "active": False, "how": "exhausted", "cause": event.cause}
+                    self.give_up(found, f"{why} (recovery ladder exhausted)")
+                    return False
+                detail, started = self.rect_target_execute(choice["action"], robot, found, payload, why)
+                if detail is None:
+                    self.rect_history.add(event.cluster(), choice["action"], "unavailable")
+                    continue
+                self.get_logger().warn(log_rectify(event, choice, detail))
+                self.rect_target = {"oid": oid, "event": event, "choice": choice, "key": key,
+                                    "action": choice["action"], "t0": time.monotonic()}
+                self.rect_target_status = {"level": "L2", "type": "target_unreachable", "action": choice["action"],
+                                           "active": True, "how": choice["how"], "cause": event.cause}
+                return started
 
         def pursuit_step(self, robot, active, status):
             p = self.object_pursuit
@@ -888,7 +1196,17 @@ def _node_class():
             else:
                 self.reached.append(list(p["goal"]))
                 p["tries"] += 1
+            payload = self.candidates[1] if self.candidates else {}
+            # 2026-12-14 WangZX: a P3 recovery leg ended: approach now, else the ladder's next action
+            if p.get("rect") and robot is not None:
+                goal = self.try_approach(robot, found)
+                if goal is not None:
+                    self.object_pursuit = None
+                    return self.start_approach(robot, found, goal)
+                return self.target_blocked(robot, found, payload, f"no stand-off cell after {p['rect']}")
             if p["tries"] >= self.max_pursuits:
+                if self.rect_on and robot is not None:      # 2026-12-14 WangZX: the ladder decides
+                    return self.target_blocked(robot, found, payload, f"not reachable after {p['tries']} frontiers")
                 self.give_up(found, f"not reachable after {p['tries']} frontiers")
                 return False
             if robot is not None and self.candidates:
@@ -898,8 +1216,8 @@ def _node_class():
                     return self.start_approach(robot, found, goal)
                 if self.start_pursuit(robot, found, self.candidates[1]):
                     return True
-            self.give_up(found, "no reachable frontier toward it")
-            return False
+            # 2026-12-14 WangZX: not reachable *now* -> deferral / P3 ladder instead of a permanent give-up
+            return self.target_blocked(robot, found, payload, "no reachable frontier toward it")
 
         # *****
         # Date: 2026-12-03
@@ -933,6 +1251,9 @@ def _node_class():
             self.auto_target = self.sent_at = self.prev_seq = None
             self.state.update(phase="approach", message=f"ObjectNav: approaching {found['label']}")
             self.get_logger().info(self.state["message"])
+            self.object_deferred.pop(found.get("object_id"), None)
+            if self.rect_target is not None and self.rect_target["oid"] == found.get("object_id"):
+                self.rect_target_judge(True, "stand-off reachable, approaching")     # 2026-12-14 WangZX
             return True
 
         def retarget_frontier(self, robot, active):
@@ -951,7 +1272,8 @@ def _node_class():
             candidates = self.candidates[1].get("candidates") or []
             skipped = self.blacklist + self.reached + self.nav2_replaced_targets
             best = replacement_candidate(candidates, target, skipped,
-                                         self.blacklist_radius, self.goal_tol, self.min_candidate_utility)
+                                         self.blacklist_radius, self.goal_tol, self.min_candidate_utility,
+                                         self.route_hysteresis)
             if best is None:
                 self.nav2_replacement = None
                 return False
@@ -980,7 +1302,21 @@ def _node_class():
             approach = self.object_approach
             received, payload = self.candidates or (None, {})
             objects = [o for o in (payload.get("matching_objects") or [])
-                       if isinstance(o, dict) and o.get("object_id") not in self.object_given_up]
+                       if isinstance(o, dict) and o.get("object_id") not in self.object_given_up
+                       and self.target_ready(o.get("object_id"))]        # 2026-12-14 WangZX: deferral
+            # *****
+            # Date: 2026-12-15
+            # Editor: WangZX
+            # Remark: A same-label match accepted while a group match (confirm group-yes: a sofa judged a chair)
+            #         is being approached or pursued replaces it, if it has a reachable stand-off. 00821: the
+            #         real chair was accepted 0.4 s after the controller had committed to the sofa.
+            # *****
+            current = (approach or {}).get("object") or (self.object_pursuit or {}).get("object")
+            if (current is not None and current.get("confirm") == "group-yes" and robot is not None
+                    and self.map is not None and getattr(self, "switch_checked", None) != received):
+                self.switch_checked = received
+                if self.switch_to_same_label(robot, objects, current):
+                    return True
             if approach is None and self.object_pursuit is not None:
                 return self.pursuit_step(robot, active, status)
             if approach is None:
@@ -1000,8 +1336,9 @@ def _node_class():
                         continue
                     return self.start_approach(robot, found, goal)
                 found = objects[0]
-                return self.start_pursuit(robot, found, payload) or (
-                    self.give_up(found, "no reachable frontier toward it") or False)
+                # 2026-12-14 WangZX: not reachable *now* -> deferral / P3 ladder instead of a permanent give-up
+                return self.start_pursuit(robot, found, payload) or self.target_blocked(
+                    robot, found, payload, "no reachable frontier toward it")
 
             goal, found = approach["goal"], approach["object"]
             active = active or {}
@@ -1060,6 +1397,30 @@ def _node_class():
                 self.nav2_retrace_needed = True
             self.object_approach = None
             self.goto_end = time.monotonic()
+            return False
+
+        def switch_to_same_label(self, robot, objects, current):
+            """2026-12-15 WangZX: approach the nearest same-label match with a reachable stand-off instead of
+            the group match `current`; False (keep going) when there is none."""
+            same = [o for o in objects if o.get("confirm") != "group-yes" and o.get("bbox")
+                    and o.get("object_id") != current.get("object_id")]
+            if not same:
+                return False
+            cost, info = self.costmap()
+            if cost is None:
+                return False
+            grid = np.asarray(self.map.data).reshape(cost.shape)
+            for found in same:
+                failed = self.object_attempts.setdefault(found["object_id"], [])
+                goal = object_approach_goal(cost, grid, info, robot, found["bbox"], self.pparams["robot_radius_m"],
+                                            self.object_standoff, failed, self.goal_tol, self.fparams)
+                if goal is None:
+                    continue
+                self.get_logger().info(
+                    f"ObjectNav: same-label match {found.get('label')} {found['object_id']} accepted; leaving the "
+                    f"group match {current.get('label')} {current.get('object_id')}")
+                self.object_approach = self.object_pursuit = None
+                return self.start_approach(robot, found, goal)
             return False
 
         def at_observed_object(self, robot, box):
@@ -1191,6 +1552,21 @@ def _node_class():
                 return True
             if not self.may_give_up() or not fresh or not self.scanned_here(robot):
                 return False
+            # 2026-12-14 WangZX: nothing left to explore -> retry the deferred targets before aborting; one that
+            # info_gain no longer lists (still deferred 15 s after being forced) is given up for good
+            if self.object_deferred:
+                now = time.monotonic()
+                fresh_force = [d for d in self.object_deferred.values() if d.get("forced") is None]
+                for d in fresh_force:
+                    d["forced"] = now
+                if fresh_force:
+                    self.checked_match = None
+                    return False
+                if any(now - d["forced"] < 15.0 for d in self.object_deferred.values()):
+                    return False
+                for oid, d in list(self.object_deferred.items()):
+                    del self.object_deferred[oid]
+                    self.give_up(d["object"], "deferred and no longer offered")
             if self.uses_nav2:
                 # the sampled viewpoints must have been offered too: the ranking answered this request, or
                 # info_gain had twice the candidate wait to do so
@@ -1282,17 +1658,25 @@ def _node_class():
             """Goto to a ranked candidate; in heading mode with its best heading (2026-12-03 WangZX)."""
             yaw = cand.get("best_yaw")
             if getattr(self, "heading_mode", "scan360") == "fov" and isinstance(yaw, (int, float)):
+                # 2026-12-15 WangZX: look-up frames after the dwell when info_gain_node asks for them
+                look, extra = cand.get("look_up_frames"), {}
+                if isinstance(look, (int, float)) and look > 0:
+                    extra = {"look_up": int(look), "look_up_deg": cand.get("look_up_deg")}
                 return self.send_goto(robot, cand["viewpoint"], cand.get("id"), yaw=float(yaw),
-                                      dwell=self.heading_dwell_frames)
+                                      dwell=self.heading_dwell_frames, **extra)
             return self.send_goto(robot, cand["viewpoint"], cand.get("id"))
 
-        def send_goto(self, robot, xy, cid, retrace=False, yaw=None, dwell=None):
+        def send_goto(self, robot, xy, cid, retrace=False, yaw=None, dwell=None, look_up=None, look_up_deg=None):
             params = {"act": "goto", "x": f"{xy[0]:.3f}", "y": f"{xy[1]:.3f}", "z": f"{robot[2]:.3f}"}
             if retrace:
                 params["retrace"] = 1
             if yaw is not None:                         # 2026-12-03 WangZX: heading mode
                 params["yaw"] = f"{yaw:.4f}"
                 params["amount"] = int(dwell or 1)
+                if look_up:                             # 2026-12-15 WangZX: look-up frames after the dwell
+                    params["look_up"] = int(look_up)
+                    if isinstance(look_up_deg, (int, float)):
+                        params["look_up_deg"] = f"{float(look_up_deg):.1f}"
             q = urllib.parse.urlencode(params)
             try:
                 result = self._http("/action?" + q)
@@ -1302,6 +1686,8 @@ def _node_class():
                 self.get_logger().warn(f"auto goto failed to send: {exc}", throttle_duration_sec=10.0)
                 return
             self.auto_target = [float(xy[0]), float(xy[1])]
+            if cid is not None and getattr(self, "rect_on", False):          # 2026-12-14 WangZX: P3 L1
+                self.rect_targets = (self.rect_targets + [(float(xy[0]), float(xy[1]))])[-8:]
             self.dwell_goto, self.dwell_arrival = yaw is not None, None      # 2026-12-03 WangZX
             self.nav2_replacement = None
             self.nav2_fallback_request = None
@@ -1314,6 +1700,10 @@ def _node_class():
             description = f"F{cid}" if cid is not None else "recovery waypoint"
             if yaw is not None:
                 description += f", heading {math.degrees(yaw):.0f} deg, dwell {int(dwell or 1)} frames"
+                if look_up:                             # 2026-12-15 WangZX
+                    description += (f", look up {int(look_up)} frames"
+                                    + (f" at {float(look_up_deg):+.0f} deg"
+                                       if isinstance(look_up_deg, (int, float)) else ""))
             if retrace:
                 description = "local retrace"
             elif cid is None and math.dist(robot[:2], xy[:2]) <= self.goal_tol:
@@ -1321,6 +1711,151 @@ def _node_class():
             self.get_logger().info(f"auto goto -> {description} "
                                    f"({xy[0]:.2f}, {xy[1]:.2f})")
             return True
+
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: Lifecycle P3 L1 Monitor / Rectify (see __init__). One action at a time: an action in flight is
+        #         judged (moved l1_success_move_m within l1_success_s, or a goto reached); a failed one is followed
+        #         by the next action of the ladder for the same anomaly; an exhausted ladder escalates to L2.
+        # *****
+        def rectify_step(self, robot, active, reached, failed_xy):
+            from hylr_rectify import (detect_oscillation, detect_repeat_failure, detect_stuck, judge_l1,
+                                      log_monitor)
+            if robot is None:
+                return False
+            now = time.time()
+            if self.rect_attempt is not None:
+                done, ok, why = judge_l1(self.rect_attempt, robot[:2], now, reached, self.recovery)
+                if not done:
+                    return False
+                event = self.rect_attempt.event
+                self.rect_finish(ok, why)
+                if ok:
+                    return False
+                return self.rect_act(event, robot, active)
+            if now < self.rect_quiet_until:
+                return False
+            event = None
+            if active and active.get("phase") != "scan":
+                event = detect_stuck(self.rect_track, now, self.recovery)
+            if event is None and failed_xy is not None:
+                event = detect_repeat_failure(self.rect_failures, failed_xy, self.recovery)
+            if event is None:
+                event = detect_oscillation(self.rect_targets, self.recovery)
+                if event is not None:
+                    self.rect_targets.clear()
+            if event is None:
+                return False
+            self.rect_track = []
+            self.get_logger().warn(log_monitor(event))
+            return self.rect_act(event, robot, active)
+
+        def rect_key(self, event):
+            from hylr_rectify import event_key, room_context
+            grid, res, ox, oy = None, 0.05, 0.0, 0.0
+            if self.map is not None and self.map.info.width > 0:
+                info = self.map.info
+                grid = np.asarray(self.map.data, dtype=np.int16).reshape(info.height, info.width)
+                res, ox, oy = info.resolution, info.origin.position.x, info.origin.position.y
+            doc = None
+            try:
+                out_dir = os.environ.get("GRAPH_API_OUTPUT_DIR") or os.environ.get("LOST3DSG_OUTPUT_DIR") or "output"
+                doc = json.loads((Path(out_dir) / "room.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            _, rtype, doors = room_context(doc, event.xy)
+            event.room_type = event.room_type or rtype
+            encoder = self.rect_encoder if (self.rect_encoder is not None
+                                            and self.rect_encoder.model is not None) else None
+            return event_key(event, encoder, grid, res, ox, oy, doors)
+
+        def rect_open_memory(self):
+            if self.rect_memory is None:
+                from hylr_memory import experience_path, write_enabled
+                from hylr_rectify import ExperienceMemory
+                self.rect_memory = ExperienceMemory(experience_path(self.rect_lifecycle), self.recovery,
+                                                    writable=write_enabled(self.rect_lifecycle))
+            return self.rect_memory
+
+        def rect_act(self, event, robot, active):
+            from hylr_rectify import Attempt, choose_action, log_escalate, log_hold, log_rectify
+            if event.xy is None:
+                event.xy = (float(robot[0]), float(robot[1]))
+            key = self.rect_key(event)
+            memory = self.rect_open_memory()
+            available = {"backtrack", "rotate_scan", "blacklist"} | ({"switch_driver"} if self.uses_nav2 else set())
+            while True:
+                choice = choose_action(event, key, memory, self.rect_history, self.recovery, available)
+                if choice is None and not self.rect_history.failed(event.cluster()):
+                    # 2026-12-14 WangZX: nothing ran and failed -> no hand-over to L2
+                    self.get_logger().warn(log_hold(event, self.rect_history.actions(event.cluster())))
+                    self.rect_status = {"active": False, "level": event.level, "type": event.type,
+                                        "action": None, "how": "hold", "cause": event.cause}
+                    self.rect_quiet_until = time.time() + 10.0
+                    return False
+                if choice is None:
+                    nxt = event.escalate()
+                    self.get_logger().warn(log_escalate(event, nxt))
+                    self.rect_escalate = dict(nxt.to_dict(), id=f"{event.type}@{time.time():.1f}") if nxt else None
+                    self.rect_status = {"active": False, "level": event.level, "type": event.type,
+                                        "action": None, "how": "exhausted", "cause": event.cause}
+                    self.rect_quiet_until = time.time() + 10.0
+                    return False
+                detail = self.rect_execute(choice["action"], event, robot, active)
+                if detail is None:
+                    self.rect_history.add(event.cluster(), choice["action"], "unavailable")
+                    continue
+                self.get_logger().warn(log_rectify(event, choice, detail))
+                self.rect_attempt = Attempt(event, choice, key, start_xy=tuple(robot[:2]))
+                self.rect_status = self.rect_attempt.status()
+                return True
+
+        def rect_execute(self, action, event, robot, active):
+            """Run one L1 action; a short description, or None when it cannot run here."""
+            if action == "backtrack":
+                if not self.try_backtrack_nav2(robot):
+                    return None
+                xy = self.nav2_backtrack_attempts[-1]
+                return f"to ({xy[0]:.1f}, {xy[1]:.1f})"
+            if action == "rotate_scan":
+                if not self.send_goto(robot, robot, None):
+                    return None
+                self.nav2_idle_scan = tuple(robot[:2])
+                return "in place"
+            if action == "switch_driver":
+                self.nav2_cooldown_until = time.monotonic() + max(30.0, self.nav2_cooldown_s)
+                if active and active.get("seq") is not None:
+                    self.hybrid_primitive_seqs.add(active.get("seq"))
+                    self.hybrid_key = None
+                elif event.xy is not None and not self.send_goto(robot, event.xy, None):
+                    return None
+                return "grid planner (Nav2 paused)"
+            if action == "blacklist":
+                target = list(event.xy) if event.xy is not None else (list(self.auto_target) if self.auto_target
+                                                                       else None)
+                if target is None:
+                    return None
+                self.blacklist.append(target)
+                if active:
+                    self.send_goto(robot, robot, None)
+                return f"({target[0]:.1f}, {target[1]:.1f})"
+            return None
+
+        def rect_finish(self, ok, why):
+            from hylr_rectify import log_outcome
+            att = self.rect_attempt
+            self.rect_attempt = None
+            entry = None
+            if self.rect_memory is not None:
+                entry = self.rect_memory.record(att.key, att.event, att.action, ok,
+                                                {"node": "controller", "executor": self.task_executor})
+            self.rect_history.add(att.event.cluster(), att.action, "success" if ok else "failed")
+            self.get_logger().warn(log_outcome(att.event, att.action, ok, why, entry))
+            self.rect_status = dict(att.status(), active=False, outcome="success" if ok else "failed", why=why)
+            if ok:
+                self.rect_quiet_until = time.time() + 5.0
+                self.rect_track = []
 
         def publish_status(self):
             out = dict(self.state, stamp=time.time())
@@ -1332,12 +1867,26 @@ def _node_class():
             #         used to follow info_gain's best_id even when the controller had skipped it).
             # *****
             out["skipped"] = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in self.blacklist + self.reached]
+            # 2026-12-14 WangZX: deferred (not yet reachable) targets and the P3 target_unreachable action
+            if self.object_deferred:
+                out["deferred_objects"] = [{"object_id": oid, "label": d["object"].get("label"),
+                                            "retry": self.object_defer_count.get(oid, 0)}
+                                           for oid, d in self.object_deferred.items()]
+            if self.rect_target_status:
+                out["rectify_target"] = self.rect_target_status
             out["skip_radius_m"] = self.blacklist_radius
+            # 2026-12-10 WangZX: lifecycle P1 -- objects given up on, by position (info_gain_node's reject set)
+            if self.given_up_objects:
+                out["given_up_objects"] = list(self.given_up_objects.values())
             out["executor"] = self.task_executor
             if self.hybrid_key is not None:            # 2026-12-02 WangZX: driver of the current segment
                 out["driver"] = self.hybrid_mode
             if self.nav2_fallback_request is not None:
                 out["viewpoint_request"] = self.nav2_fallback_request
+            # 2026-12-14 WangZX: lifecycle P3 -- L1 rectify state, the hand-over to L2, the last arrival
+            if getattr(self, "rect_on", False):
+                out["rectify"] = dict(self.rect_status or {"active": False}, escalate=self.rect_escalate)
+                out["last_reached"] = self.last_reached
             text = json.dumps(out)
             self.pub_status.publish(String(data=text))
 

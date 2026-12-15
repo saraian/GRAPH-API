@@ -83,6 +83,45 @@ def is_plain_target(text):
 
 
 # *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: A confusable class that is a kind of the target ("side table" for "table": the target's words end the
+#         class's words, plurals folded) is not another class. Offered beside the target in the confirmation
+#         multiple choice it wins on any distinctive table and rejects real targets, so it is not offered.
+#         A sibling ("side table" for "coffee table") stays.
+# *****
+def label_words(text):
+    words = str(text or "").strip().lower().replace("_", " ").replace("-", " ").split()
+    return [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words]
+
+
+def narrower_class(name, target):
+    """True when `name` names a kind of `target` (more words, ending with the target's)."""
+    c, t = label_words(name), label_words(target)
+    return bool(t) and len(c) > len(t) and c[-len(t):] == t
+
+# *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: Group judge prompt. "Could this object reasonably be called a chair?" let a sofa seen from one arm end
+#         through as "a single-seat upholstered chair" (00821, 2.46 m long). Now: is it a <target>, or another
+#         kind that only resembles one; the crop may show part of it; the measured 3D size is given.
+# *****
+def group_judge_prompt(seen_label, target, aliases=(), extents=None):
+    seen = str(seen_label or "").split("#", 1)[0].strip()
+    also = f" (also known as: {', '.join(aliases)})" if aliases else ""
+    try:
+        dims = sorted((float(v) for v in extents), reverse=True) if extents else []
+    except (TypeError, ValueError):
+        dims = []
+    size = (f" Its measured size is about {' x '.join(f'{v:.2f}' for v in dims[:3])} m (longest side first)."
+            if len(dims) >= 3 and dims[0] > 0 else "")
+    return (f"Look at the object in the centre of this image. It was detected as \"{seen}\". The crop may show "
+            f"only part of it.{size}\nIs this object a \"{target}\"{also}? Answer \"no\" if it is a different "
+            f"kind of object that only resembles a \"{target}\" or shares parts with one.\n"
+            'Return JSON {"answer": "yes" or "no", "reason": "<at most 15 words>"}.')
+
+# *****
 # Date: 2026-11-27
 # Editor: WangZX
 # Remark: Evidence of one successful episode for the template write-back: room type of the reached object
@@ -150,6 +189,102 @@ def _node_class():
                 "observation_max_age_s", OBJECT_NAV_OBSERVATION_MAX_AGE_S))
             # 2026-12-03 WangZX: the freshness rule below follows the controller's arrival rule switch
             self.arrival_reobserve = bool(objectnav_cfg.get("arrival_reobserve", False))
+            # *****************************************************************************************
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: HyLR lifecycle (task.objectnav.lifecycle; switches documented in graphapi.yaml).
+            #         where   WhereBelief, built with the anchor hypotheses (belief bayes) -- init_anchor
+            #         what    WhatBelief (confirm evidence), ObjectNav with a target only
+            #         rejects RejectSet (reject_memory)
+            #         record  EpisodeRecord <run>/memory/episode_record.json (episode_record)
+            # *****************************************************************************************
+            from hylr_belief import RejectSet, WhatBelief, lifecycle_params
+            from hylr_memory import EpisodeRecord
+            objectnav_task = bool(self.task_mode == "ObjectNav" and self.objectnav_target)
+            self.lifecycle = lifecycle_params(objectnav_cfg.get("lifecycle"))
+            self.belief_mode = str(self.lifecycle.get("belief") or "hard")
+            self.confirm_mode = str(self.lifecycle.get("confirm") or "oneshot")
+            self.where = None
+            self.what = WhatBelief(self.lifecycle) if (objectnav_task and self.confirm_mode == "evidence") else None
+            self.rejects = (RejectSet(float(self.lifecycle["reject_radius_m"]))
+                            if (objectnav_task and self.lifecycle.get("reject_memory")) else None)
+            self.record = EpisodeRecord(_output_dir(), enabled=objectnav_task and bool(
+                self.lifecycle.get("episode_record", True)))
+            self.record.set("run_id", _run_id())
+            self.record.set("target", self.objectnav_target or None)
+            self.record.set("switches", {k: self.lifecycle.get(k) for k in
+                                         ("belief", "confirm", "reject_memory", "memory_write", "episode_record",
+                                          "s_score")})
+            self.z_alarmed = False
+            self.seen_frontiers = False
+            # *****************************************************************************************
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: Lifecycle P2 -- route-aware Hybrid (task.objectnav.route; switches in graphapi.yaml).
+            #         mode "greedy" keeps the pre-P2 ranking: no anchor viewpoints, no route ordering.
+            # *****************************************************************************************
+            from hylr_route import route_params
+            self.route = route_params(objectnav_cfg.get("route"))
+            self.route_mode = str(self.route.get("mode") or "greedy")
+            self.record.set("route", {k: self.route.get(k) for k in
+                                      ("mode", "coarse_res_m", "unknown_cost", "max_vertices",
+                                       "hysteresis", "anchor_viewpoints")})
+            self._coarse = None
+            # *****************************************************************************************
+            # Date: 2026-12-14
+            # Editor: WangZX
+            # Remark: Lifecycle P3 -- closed-loop Monitor / Rectify, levels L2-L4 (hylr_rectify.py;
+            #         task.objectnav.recovery, mode off = behaviour before P3). L1 runs in the controller.
+            #         L2 viewpoint: a reached viewpoint added less coverage than its expectation E^ predicted.
+            #         L3 semantic: a mapped room contradicts the template (carrier missing / feasible carrier not
+            #         in the template / no room type). L4 hypothesis: Z_t below z_alarm, or arrivals stagnate.
+            #         Only L3 / L4 may call the LLM (llm_max_calls per episode).
+            # *****************************************************************************************
+            from hylr_rectify import RecoveryHistory, enabled as recovery_enabled, recovery_params
+            self.recovery = recovery_params(objectnav_cfg.get("recovery"))
+            self.rect_on = bool(objectnav_task and recovery_enabled(self.recovery))
+            self.rect_memory = None
+            self.rect_history = RecoveryHistory()
+            self.rect_attempt = None
+            self.rect_expect = {}             # rounded viewpoint -> {"expected": {inst: d}, "before", "labels"}
+            self.rect_pending_l2 = None       # an arrival waiting for its look to be judged
+            self.rect_arrivals = []           # (t, x, y, Z_t) of reached viewpoints
+            self.rect_skip = []               # [x, y, radius] viewpoints skipped by L2 actions
+            self.rect_extra = []              # [x, y] viewpoints added by L2 known_reachable
+            self.rect_inbox = []              # ("reached" | "escalate", payload) from the controller status
+            self.rect_seen = {"reached": None, "escalate": None}
+            self.rect_llm_calls = 0
+            self.rect_llm_busy = False
+            self.rect_llm_result = None
+            self.rect_reported = {}           # anomaly cluster -> last detection time
+            self.rect_last_l3 = 0.0
+            self.rect_unclassified = {}       # room id -> first time it was mapped and still unclassified
+            self.rect_feasible = None
+            self.rect_status = None
+            self.rect_log = []                # recent events for the BEV anchor panel
+            # *****
+            # Date: 2026-12-14
+            # Editor: WangZX
+            # Remark: L2/verify (hylr_verify): a target candidate whose VLM "no" came from an unusable view (cut
+            #         by the image border / tiny) is re-viewed instead of rejected: recrop -> approach_view ->
+            #         alt_side_view; verify_negatives "no" answers on qualified views, or the exhausted ladder,
+            #         reject it for good. Without recovery (mode off) the VLM verdict stays final, as before.
+            # *****
+            self.verify_inbox = []            # events queued by the confirm worker thread
+            self.verify_tail = None           # hylr_verify.DetectionTail on the run's detections.jsonl
+            self.verify_center = {}           # object id -> 3D centre (from the row the confirm was asked for)
+            self.verify_negatives = {}        # object id -> VLM "no" answers on qualified views
+            self.verify_asked = {}            # object id -> detection ids already shown to the VLM
+            self.verify_vlm = {}              # object id -> {"state": pending | yes | no | error, ...}
+            self.verify_sizes = {}            # frame id -> (width, height) or None
+            self.verify_vp = None             # {"xy", "oid", "action"}: viewpoint of the action in flight
+            self.verify_prev = None           # the previous one (alt_side_view avoids it)
+            self.verify_lock = threading.Lock()   # the confirm worker and the ranking both read the archive
+            self.rect_grid = None             # (grid, gi) of this ranking, for the viewpoint actions
+            self.rect_robot = None
+            self.record.set("recovery", {k: self.recovery.get(k) for k in
+                                         ("mode", "top_n", "sim_reuse", "rho_plus", "rho_minus", "n_min",
+                                          "capacity", "llm_max_calls", "experience_write")})
             # *****
             # Date: 2026-11-24
             # Editor: WangZX
@@ -170,6 +305,27 @@ def _node_class():
             self.params["heading_mode"] = self.heading_mode
             self.params["heading_turn_cost"] = float(objectnav_cfg.get("heading_turn_cost", 0.3))
             self.params["hfov_deg"] = float((cfg.get("habitat") or {}).get("hfov", 90.0))
+            # *****
+            # Date: 2026-12-15
+            # Editor: WangZX
+            # Remark: Look-up frames (task.objectnav.look_up): a heading goto may end with `frames` frames at
+            #         `pitch_deg` (the feed raises the camera, then puts it back). Asked for on every heading
+            #         candidate when the target is a high category (labels), and on the L2/verify viewpoint
+            #         of a candidate cut by the top border.
+            # *****
+            from hylr_verify import LOOK_UP_LABELS, high_label
+            look_cfg = objectnav_cfg.get("look_up") or {}
+            self.look_up = {"on": bool(look_cfg.get("enabled", True)) and self.heading_mode == "fov",
+                            "frames": max(0, int(look_cfg.get("frames", 3))),
+                            "deg": float(look_cfg.get("pitch_deg", 10.0)),
+                            "labels": list(look_cfg.get("labels") or LOOK_UP_LABELS)}
+            self.look_up["on"] = self.look_up["on"] and self.look_up["frames"] > 0
+            self.target_high = bool(self.look_up["on"] and self.task_mode == "ObjectNav"
+                                    and high_label(self.objectnav_target, self.look_up["labels"]))
+            if self.target_high:
+                self.get_logger().info(f"[HyLR][LOOKUP] target {self.objectnav_target!r} is a high category: "
+                                       f"every heading goto ends with {self.look_up['frames']} frames at "
+                                       f"{self.look_up['deg']:+.0f} deg")
             self.world = (cfg.get("tf") or {}).get("world_frame", "map")
             self.map_topic = (cfg.get("bev") or {}).get("map_topic", "/rtabmap/map")
             self.active = self.enabled and self.task_mode != "Building"
@@ -266,6 +422,7 @@ def _node_class():
             self.anchor_gain = None
             # 2026-11-25 WangZX: where the initialisation is (lookup / scan / llm / ready / failed) and since when
             self.anchor_stage = {"stage": "lookup", "since": time.time()}
+            self.deferred_l = None            # 2026-12-14 WangZX: background mode L (start_deferred_l)
             self.room_labels = {}
             self.room_polygons = {}
             self.confirm = {}
@@ -273,6 +430,25 @@ def _node_class():
             self.vetoed = {}
             self.group_judge = {}             # 2026-12-03 WangZX: object_id -> VLM yes/no verdict (same-group)
             self.group_member = {}
+            # *****
+            # Date: 2026-12-14
+            # Editor: WangZX
+            # Remark: Target confirmation (task.objectnav.anchor). vlm_confirm "all": every candidate needs a VLM
+            #         yes on its crop (multiple choice: target / confusable classes / none of these), confusable
+            #         classes or not; a VLM timeout or error or a missing crop leaves it pending (neither accepted
+            #         nor rejected) and the VLM is asked again after vlm_retry_s. "confusable" (old true): only
+            #         when the template lists confusable classes, VLM failure -> the old rule. "off" (old false).
+            #         size_gate "found": FOUND envelope check at confirmation (target_size): severe oversize ->
+            #         not accepted in this ranking, mild oversize -> a VLM yes is required. Not a global filter.
+            # *****
+            from hylr_belief import vlm_confirm_mode
+            self.vlm_mode = vlm_confirm_mode(self.anchor_cfg.get("vlm_confirm", True))
+            self.vlm_retry_s = float(self.anchor_cfg.get("vlm_retry_s", 20.0))
+            self.size_gate = str(self.anchor_cfg.get("size_gate", "off") or "off").strip().lower()
+            self.size_severe = float(self.anchor_cfg.get("size_severe_factor", 2.0))
+            self.size_state = {}              # object_id -> last size grade (logged on change)
+            if self.what is not None:
+                self.what.require_vlm = self.vlm_mode == "all"
             self.removal_range = float(perception.get("fov_max_depth_m", 1.8))
             self.scan_done = threading.Event()
             if self.anchor_enabled:
@@ -289,6 +465,9 @@ def _node_class():
                 self.learned = False
                 self.create_subscription(String, "/exploration/status", self.on_status_learn, 10)
                 self.get_logger().info(f"HyLR anchor template cache enabled: {self.anchor_cfg}")
+            # 2026-12-10 WangZX: lifecycle P1 -- objects the controller gave up on join the reject set
+            if self.rejects is not None:
+                self.create_subscription(String, "/exploration/status", self.on_status_memory, 10)
             if self.task_mode == "ObjectNav":
                 if self.objectnav_target:
                     fallback_target = {"label": self.objectnav_target,
@@ -327,6 +506,8 @@ def _node_class():
             else:
                 self.create_subscription(OccupancyGrid, self.map_topic, self.on_map, latched)
             self.create_subscription(String, FRONTIERS_TOPIC, self.on_frontiers, latched)
+            if self.rect_on:                  # 2026-12-14 WangZX: lifecycle P3 (arrivals, L1 hand-over)
+                self.create_subscription(String, "/exploration/status", self.on_status_rectify, 10)
             # 2026-12-02 WangZX: executor hybrid also drives with Nav2 (and asks for sampled viewpoints)
             if (self.task.get("executor") or "hybrid") in ("nav2", "hybrid"):
                 self.create_subscription(String, "/exploration/status", self.on_exploration_status, latched)
@@ -476,8 +657,17 @@ def _node_class():
                 model = self.sem_context.get("embedding_model")
                 st = getattr(model, "st_model", None)
                 embed_fn = (lambda texts: st.encode(list(texts))) if st is not None else None
-                cache = AnchorCache(self.anchor_cfg.get("cache_path") or None,
-                                    self.anchor_cfg.get("online_cache_path") or None)
+                # 2026-12-10 WangZX: the online layer lives in the run's memory directory (hylr_memory.py)
+                from hylr_memory import memory_dir, memory_source, online_cache_path, write_enabled
+                online_path = online_cache_path(self.anchor_cfg, self.lifecycle)
+                cache = AnchorCache(self.anchor_cfg.get("cache_path") or None, str(online_path))
+                self.record.set("memory", {"dir": str(memory_dir(self.lifecycle)),
+                                           "source": memory_source(self.lifecycle),
+                                           "online_cache": str(online_path),
+                                           "write": write_enabled(self.lifecycle)})
+                self.get_logger().info(f"[HyLR][MEMORY] dir {memory_dir(self.lifecycle)} "
+                                       f"({memory_source(self.lifecycle)}), online layer {online_path}, "
+                                       f"write-back {'on' if write_enabled(self.lifecycle) else 'OFF'}")
                 wait_s = float(self.anchor_cfg.get("scan_wait_s", 60.0))
                 # *****
                 # Date: 2026-11-25
@@ -511,7 +701,19 @@ def _node_class():
                     # 2026-12-02 WangZX: FOUND's SUN RGB-D table replaces b0 where it has support
                     compat=(getattr(self.sem_context.get("room_prior"), "compat", None)
                             if self.anchor_cfg.get("sun_prior", True) else None),
-                    sun_min_samples=int(self.params.get("room_min_target_samples", 30)))
+                    sun_min_samples=int(self.params.get("room_min_target_samples", 30)),
+                    defer_l=bool(self.anchor_cfg.get("llm_async", True)))
+                # *****
+                # Date: 2026-12-14
+                # Editor: WangZX
+                # Remark: Deferred mode L (anchor.llm_async): Prompt B runs in the background; the episode waits
+                #         at most anchor.llm_wait_s for it, else starts on the fallback prior and mode L is
+                #         swapped in when it answers (apply_deferred_l, from process()).
+                # *****
+                resume = res.pop("resume_l", None)
+                if resume is not None:
+                    res = self.start_deferred_l(resume, res, float(self.anchor_cfg.get("llm_wait_s", 0.0)),
+                                                llm_timeout)
                 objectnav = self.task.get("objectnav") or {}
                 gain = AnchorGain(self.semantic, res["hypotheses"],
                                   aliases=(res["template"].get("key") or {}).get("aliases") or [],
@@ -519,6 +721,35 @@ def _node_class():
                                   label_threshold=float(objectnav.get("found_label_threshold", 0.75)),
                                   anchor_mode=res["template"].get("anchor_mode") or "surface")
                 gain.set_rooms(self.room_labels, self.room_polygons)
+                # *****
+                # Date: 2026-12-10
+                # Editor: WangZX
+                # Remark: Lifecycle P1: attach the Where belief (from the same hypotheses), the What belief and
+                #         the reject set to the anchor score; H0 into the episode record.
+                # *****
+                if self.belief_mode == "bayes":
+                    from hylr_belief import WhereBelief
+                    self.where = WhereBelief(res["hypotheses"], self.lifecycle, region_mode=gain.region_mode)
+                    self.where.set_rooms(gain.rooms)
+                    gain.where = self.where
+                if self.what is not None:
+                    gain.what = self.what_probability
+                gain.rejects = self.rejects
+                gain.p_accept = float(self.lifecycle["p_accept"])
+                gain.s_mode = str(self.lifecycle.get("s_score") or "decoupled")   # 2026-12-10 WangZX
+                gain.s_w_target = float(self.lifecycle["s_w_target"])
+                gain.s_w_room = float(self.lifecycle["s_w_room"])
+                # 2026-12-15 WangZX: T ramp for related objects, R from the room next to the viewpoint
+                for key in ("s_related_lo", "s_related_hi", "s_related_max", "s_room_adjacent_m"):
+                    setattr(gain, key, float(self.lifecycle[key]))
+                self.record.set("h0", {"mode": res.get("mode"), "how": res.get("how"),
+                                       "b0_source": res.get("b0_source"),
+                                       "anchor_mode": "region" if gain.region_mode else "surface",
+                                       "hypotheses": [{"region_type": h["region_type"], "b0": h["b0"],
+                                                       "anchors": [[x["carrier"], x["rel"], x["p"]]
+                                                                   for x in h["anchors"]],
+                                                       "other": h["other"]} for h in res["hypotheses"]]})
+                self.record.flush(force=True)
                 self.anchor, self.anchor_gain = res, gain
                 stage("ready")
                 self.object_generation += 1
@@ -526,6 +757,92 @@ def _node_class():
                 self.anchor_stage = {"stage": "failed", "since": time.time()}
                 self.get_logger().error("HyLR anchor initialisation failed; LOST semantic gain kept:\n"
                                         + traceback.format_exc())
+
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: Deferred mode L. start_deferred_l runs resume_l (scan wait, Prompt B, write-back) in a thread
+        #         and returns the mode-L result if it lands within wait_s of Prompt B going out, else the
+        #         fallback result the episode starts on. apply_deferred_l (process() thread, so the belief is
+        #         never changed under a ranking) swaps the mode-L hypotheses into AnchorGain and the Where
+        #         belief: carrier instances, their coverage and the visited rooms are kept (instances are bound
+        #         by the vocabulary, not the template), only the room-type prior and the anchors change.
+        # *****
+        def start_deferred_l(self, resume, res, wait_s, budget_s):
+            box = {"done": threading.Event(), "t0": time.time(), "fallback": res.get("reason")}
+
+            def work():
+                try:
+                    box["res"] = resume()
+                except Exception as exc:          # noqa: BLE001 - the fallback stays
+                    box["error"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    box["done"].set()
+
+            threading.Thread(target=work, daemon=True, name="hylr-mode-l").start()
+            if wait_s > 0:
+                limit = time.time() + float(self.anchor_cfg.get("scan_wait_s", 60.0)) + wait_s
+                sent = None
+                while not box["done"].wait(0.2) and time.time() < limit:
+                    if sent is None and self.anchor_stage["stage"] == "llm":
+                        sent = time.time()
+                    if sent is not None and time.time() - sent >= wait_s:
+                        break
+            if box["done"].is_set():
+                age = time.time() - box["t0"]
+                if "res" in box:
+                    self.get_logger().info(f"[HyLR][INIT] mode L ready within the wait ({age:.1f} s); "
+                                           "fallback not used")
+                    return box["res"]
+                res["reason"] = f"mode L failed: {box['error']}; {res.get('reason')}"
+                self.get_logger().warn(f"[HyLR][INIT] mode L failed after {age:.1f} s ({box['error']}); "
+                                       "fallback kept")
+                return res
+            self.deferred_l = box
+            res["deferred_l"] = {"state": "pending"}
+            self.get_logger().info(f"[HyLR][INIT] exploring on the fallback prior; mode L is swapped in when "
+                                   f"Prompt B answers (budget {budget_s:.0f} s)")
+            return res
+
+        def apply_deferred_l(self):
+            box, self.deferred_l = self.deferred_l, None
+            age = round(time.time() - box["t0"], 1)
+            self.anchor_stage = {"stage": "ready", "since": time.time()}     # the background L set it to "llm"
+            if "res" not in box:
+                self.get_logger().warn(f"[HyLR][INIT] mode L failed in the background after {age:.0f} s "
+                                       f"({box.get('error')}); fallback prior kept")
+                if self.anchor is not None:
+                    self.anchor["deferred_l"] = {"state": "failed", "after_s": age, "error": box.get("error")}
+                self.record.set("deferred_l", {"state": "failed", "after_s": age, "error": box.get("error")})
+                self.record.flush(force=True)
+                return False
+            new, gain = box["res"], self.anchor_gain
+            tmpl = new["template"]
+            gain.hypotheses = new["hypotheses"]
+            gain.aliases = [a for a in (tmpl.get("key") or {}).get("aliases") or [] if a]
+            gain.anchor_free = not any(h.get("anchors") for h in gain.hypotheses)
+            gain.region_mode = tmpl.get("anchor_mode") == "region" or gain.anchor_free
+            if self.where is not None:
+                self.where.region_mode = gain.region_mode
+                self.where.reset_hypotheses(new["hypotheses"], keep_b0=False)
+            old = self.anchor or {}
+            new["deferred_l"] = {"state": "applied", "after_s": age, "replaced": old.get("mode"),
+                                 "fallback": box.get("fallback")}
+            self.anchor = new
+            hyps = new["hypotheses"]
+            self.record.set("deferred_l", {"state": "applied", "after_s": age, "timing": new.get("timing"),
+                                           "replaced": old.get("mode"), "b0_source": new.get("b0_source"),
+                                           "anchor_mode": "region" if gain.region_mode else "surface",
+                                           "hypotheses": [{"region_type": h["region_type"], "b0": h["b0"],
+                                                           "anchors": [[x["carrier"], x["rel"], x["p"]]
+                                                                       for x in h["anchors"]],
+                                                           "other": h["other"]} for h in hyps]})
+            self.record.flush(force=True)
+            self.get_logger().info(f"[HyLR][INIT] mode L applied after {age:.0f} s (Prompt B "
+                                   f"{(new.get('timing') or {}).get('llm_s')} s): {old.get('mode')} -> L, "
+                                   f"{len(hyps)} hypotheses, coverage kept")
+            self.object_generation += 1
+            return True
 
         # *****
         # Date: 2026-12-02
@@ -575,17 +892,70 @@ def _node_class():
             try:
                 import anchor_template as at
                 from anchor_cache import AnchorCache
+                from hylr_memory import online_cache_path, write_enabled
+                # *****
+                # Date: 2026-12-10
+                # Editor: WangZX
+                # Remark: Lifecycle P0 write gate: no write-back when memory writing is off (lifecycle.memory_write
+                #         false / runner --memory-freeze), or, with the What belief, when the reached object is
+                #         believed less than learn_min_belief (a false positive must not become a prior).
+                # *****
+                belief = found.get("belief")
+                if not write_enabled(self.lifecycle):
+                    why = "memory write-back off (ablation)"
+                elif self.what is not None and (belief is None
+                                                or float(belief) < float(self.lifecycle["learn_min_belief"])):
+                    why = f"target belief {belief} < learn_min_belief {self.lifecycle['learn_min_belief']}"
+                else:
+                    why = None
+                if why is not None:
+                    self.get_logger().info(f"[HyLR][LEARN] no write-back: {why}")
+                    self.record.set("learn", {"written": False, "reason": why})
+                    self.record.flush(force=True)
+                    return
                 evidence = success_evidence(found, self.sem_context.get("objects") or [], self.anchor_gain)
                 evidence["run"] = _run_id()
                 label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
                 cache = AnchorCache(self.anchor_cfg.get("cache_path") or None,
-                                    self.anchor_cfg.get("online_cache_path") or None)
+                                    str(online_cache_path(self.anchor_cfg, self.lifecycle)))
                 cache.record_success(label, evidence,
                                      n0_offline=float(self.anchor_cfg.get("learn_n0_offline", at.LEARN_N0["offline"])),
                                      n0_online=float(self.anchor_cfg.get("learn_n0_online", at.LEARN_N0["online"])),
                                      log=self.get_logger().info)
+                self.record.set("learn", {"written": True, "belief": belief, "evidence": evidence})
+                self.record.flush(force=True)
             except Exception:
                 self.get_logger().error("HyLR template write-back failed:\n" + traceback.format_exc())
+
+        # *****
+        # Date: 2026-12-10
+        # Editor: WangZX
+        # Remark: Lifecycle P1. what_probability: P(target) of a scene-graph object for AnchorGain (None = not a
+        #         tracked candidate). on_status_memory: objects the controller gave up on (unreachable) join the
+        #         reject set by position. reject: one place that adds to the reject set and logs it once.
+        # *****
+        def what_probability(self, obj):
+            it = self.what.lookup(obj) if self.what is not None else None
+            return None if it is None else self.what.probability(it)
+
+        def on_status_memory(self, msg):
+            try:
+                gone = (json.loads(msg.data) or {}).get("given_up_objects") or []
+            except (ValueError, AttributeError):
+                return
+            for g in gone:
+                xyz = g.get("xyz")
+                if isinstance(xyz, (list, tuple)) and len(xyz) >= 2:
+                    self.reject({"object_id": g.get("object_id"), "label": g.get("label")},
+                                "given up by the controller (unreachable)", xyz=tuple(float(v) for v in xyz))
+
+        def reject(self, row, reason, xyz=None):
+            if self.rejects is None:
+                return
+            if self.rejects.add(row, reason, xyz=xyz):
+                self.object_generation += 1
+                self.get_logger().info(f"[HyLR][REJECT] {row.get('object_id')} "
+                                       f"{str(row.get('label') or '').split('#', 1)[0]!r}: {reason}")
 
         def scene_snapshot(self):
             """Rooms seen (with mapped room types) and carriers seen, for Prompt B. Empty dict if nothing."""
@@ -614,6 +984,9 @@ def _node_class():
                     and current not in self.anchor_gain.checked_rooms):
                 self.anchor_gain.checked_rooms.add(current)
                 self.object_generation += 1
+            # 2026-12-10 WangZX: lifecycle P1 -- the Where belief covers every room the robot stood in (both modes)
+            if self.where is not None and current and self.where.visit_room(current):
+                self.object_generation += 1
             # 2026-11-25 WangZX: room polygons too -- objects and viewpoints are placed in rooms by geometry
             polys = {r.get("room_id"): r.get("polygon") for r in rooms or []
                      if isinstance(r, dict) and r.get("room_id") in labels and r.get("polygon")}
@@ -621,6 +994,8 @@ def _node_class():
                 self.room_labels, self.room_polygons = labels, polys
                 if self.anchor_gain is not None:
                     self.anchor_gain.set_rooms(labels, polys)
+                    if self.where is not None:              # 2026-12-10 WangZX: lifecycle P1
+                        self.where.set_rooms(self.anchor_gain.rooms)
                     self.object_generation += 1
 
         def update_checked(self, robot_xy, cam_z, grid, gi):
@@ -634,11 +1009,27 @@ def _node_class():
             # 2026-12-03 WangZX: heading mode turns to one heading instead of scanning, so only the carriers in
             # the camera's view at the robot's current yaw are checked (360 deg would zero unseen carriers)
             headings = None
+            yaw = None
             if self.heading_mode == "fov":
                 yaw = self.robot_yaw()
                 if yaw is None:
                     return
                 headings = [yaw]
+            # *****
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: Lifecycle P1 (belief bayes): the look raises the soft coverage of every carrier in view out to
+            #         detect_zero_m (probability alpha_detect * pd(distance), one count per pose cell and heading
+            #         bin); "checked" (BEV / summary) = coverage >= 0.8. Hard mode below is unchanged.
+            # *****
+            if self.where is not None:
+                camera_far = dict(camera, max_range_m=float(self.lifecycle["detect_zero_m"]))
+                rows = [r for r in objects_in_camera_view(robot_xy, self.sem_context.get("objects"), camera_far,
+                                                          include_nodes=True, headings=headings)
+                        if headings is None or r.get("headings")]
+                self.where.observe(rows, at.bind_carrier, robot_xy, yaw)
+                self.anchor_gain.checked = {i["oid"] for i in self.where.instances if i["c"] >= 0.8 and i["oid"]}
+                return
             for row in objects_in_camera_view(robot_xy, self.sem_context.get("objects"), camera,
                                               headings=headings):
                 if headings is not None and not row.get("headings"):
@@ -714,13 +1105,18 @@ def _node_class():
             oid = row.get("object_id")
             state = self.group_judge.get(oid)
             if state is not None:
-                return state["state"]
-            self.group_judge[oid] = {"state": "pending"}
-            threading.Thread(target=self._judge_group_worker, args=(oid, row.get("label")), daemon=True,
-                             name="objectnav-group-judge").start()
+                # 2026-12-14 WangZX: vlm_confirm all -- a failed judgement is asked again after vlm_retry_s
+                if state["state"] != "retry":
+                    return state["state"]
+                if time.monotonic() < state["after"]:
+                    return "pending"
+            self.group_judge[oid] = {"state": "pending", "fails": (state or {}).get("fails", 0)}
+            from hylr_belief import object_extents      # 2026-12-15 WangZX: the measured size goes into the prompt
+            threading.Thread(target=self._judge_group_worker, args=(oid, row.get("label"), object_extents(row)),
+                             daemon=True, name="objectnav-group-judge").start()
             return "pending"
 
-        def _judge_group_worker(self, oid, seen_label):
+        def _judge_group_worker(self, oid, seen_label, extents=None):
             import base64
             import urllib.request
             t0 = time.perf_counter()
@@ -731,13 +1127,13 @@ def _node_class():
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/crop/{oid}", timeout=3.0) as r:
                     img = base64.b64encode(r.read()).decode()
             except Exception as exc:
+                if self.vlm_mode == "all":                  # 2026-12-14 WangZX: pending, asked again
+                    self.vlm_retry(self.group_judge, oid, f"no crop for the group judge ({exc})", t0)
+                    return
                 self.group_judge[oid] = {"state": "rejected", "reason": f"no crop: {exc}"}
                 self.get_logger().info(f"[HyLR][CONFIRM] {oid}: no crop for the group judge, not accepted ({exc})")
                 return
-            prompt = (f"Look at the object in the centre of this image. It was detected as "
-                      f"\"{str(seen_label).split('#', 1)[0]}\". Could this object reasonably be called a "
-                      f"\"{target}\"" + (f" (also known as: {', '.join(aliases)})" if aliases else "") + "?\n"
-                      'Return JSON {"answer": "yes" or "no", "reason": "<at most 15 words>"}.')
+            prompt = group_judge_prompt(seen_label, target, aliases, extents)
             try:
                 from cv_utils import vlm_call
                 raw = vlm_call(prompt, encoded_image=img, timeout=30.0, response_format={"type": "json_object"},
@@ -745,6 +1141,9 @@ def _node_class():
                 reply = json.loads(raw)
                 answer = str(reply.get("answer") or "").strip().lower()
             except Exception as exc:
+                if self.vlm_mode == "all":                  # 2026-12-14 WangZX: pending, asked again
+                    self.vlm_retry(self.group_judge, oid, f"group judge failed ({exc})", t0)
+                    return
                 self.group_judge[oid] = {"state": "rejected", "reason": f"VLM: {exc}"}
                 self.get_logger().info(f"[HyLR][CONFIRM] {oid}: group judge failed, not accepted ({exc}) "
                                        f"({time.perf_counter() - t0:.1f} s)")
@@ -756,28 +1155,166 @@ def _node_class():
                                    f"{self.group_judge[oid]['reason']}")
             self.object_generation += 1
 
-        def confirm_target(self, row):
+        # *****
+        # Date: 2026-12-10
+        # Editor: WangZX
+        # Remark: Lifecycle P1 (confirm evidence): the What belief decides the target instead of the first match
+        #         that passes the thresholds. Every candidate (exact label / passes the thresholds / FOUND
+        #         same-group) accumulates evidence -- label prior, one count per newer observation, one VLM
+        #         verdict -- and is accepted at p_accept, rejected at p_reject (-> reject set). The VLM is asked
+        #         once per undecided candidate only (slow system), so an exact label with no confusable class and
+        #         an explicit VLM yes are accepted at once, as with confirm oneshot.
+        # *****
+        def evidence_confirm(self, current_matches, passing, required_fields, objectnav_cfg):
+            taken = {r.get("object_id") for r in passing}
+            attrs = [k for k in required_fields if k != "label"]
+            group_threshold = float(objectnav_cfg.get("group_label_threshold", 0.6))
+            groups_on = bool(objectnav_cfg.get("group_candidates", True))
+            confusables = bool(((self.anchor or {}).get("template") or {}).get("confirmation", {})
+                               .get("confusables"))
+            exact = float(self.lifecycle["exact_label"])
+            target = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+            accepted = []
+            for row in current_matches:
+                oid = row.get("object_id")
+                if self.rejects is not None and self.rejects.contains(row):
+                    continue
+                ok_fields = all((row.get("evidence") or {}).get(k) for k in required_fields)
+                ok_attrs = all((row.get("evidence") or {}).get(k) for k in attrs)
+                if row.get("label_similarity", 0.0) >= exact and ok_fields:
+                    kind = "exact"
+                elif oid in taken:
+                    kind = "pass"
+                elif (groups_on and ok_attrs and row.get("label_similarity", 0.0) >= group_threshold
+                        and self.in_target_group(row)):
+                    kind = "group"
+                else:
+                    continue
+                # 2026-12-14 WangZX: FOUND size check at confirmation -- severe oversize: not accepted in this
+                # ranking (no reject: the box may shrink as observations merge); mild: a VLM yes is required
+                size = self.target_size(row, target)
+                if size == "severe":
+                    continue
+                # 2026-12-10 WangZX: pass the scored row itself -- SemanticGain.score_visible_objects returns
+                # flat rows (bbox / label / object_id) and NOT "_node"; taking "_node" here gave every candidate
+                # a position of None, so nothing was ever accepted and "found" stayed None in every run.
+                it = self.what.update(row, kind, confusable=confusables,
+                                      stamp=row.get("observation_stamp"))
+                if it is None:
+                    continue
+                it["size"] = size
+                if (self.confirm.get(oid) or {}).get("state") == "verify":
+                    self.what.require_check(it)            # 2026-12-14 WangZX: L2/verify pending: VLM yes needed
+                if size == "mild":
+                    self.what.require_check(it)            # 2026-12-14 WangZX: takes a VLM-less acceptance back
+                if it["state"] == "candidate" and it["vlm"] is None:
+                    force = self.what.needs_vlm(it)        # 2026-12-14 WangZX: vlm_confirm all / mild oversize
+                    state = self.judge_group(row) if kind == "group" else self.confirm_target(row, force=force)
+                    # 2026-12-10 WangZX: "unavailable" (no crop / VLM error) keeps the pre-2026-12-10 rule -- the
+                    # thresholds decide. Without this an exact label whose crop could not be fetched sat at 0.85
+                    # and was never accepted: the target took much longer to show, or never did.
+                    # 2026-12-14 WangZX: not for a candidate that needs a VLM yes (it stays pending instead)
+                    if state == "unavailable" and kind == "exact" and not force:
+                        it["l"], it["state"] = max(it["l"], math.log(0.95 / 0.05)), "accepted"
+                    elif state in ("accepted", "rejected"):
+                        self.what.vlm(it, state == "accepted")
+                        if state == "rejected" and kind != "group":
+                            self.reject(row, self.confirm.get(oid, {}).get("why")      # 2026-12-14 WangZX
+                                        or f"VLM picked another class ({self.confirm.get(oid, {}).get('choice')})")
+                        elif state == "rejected":
+                            self.reject(row, "VLM judged it not the target (same-group)")
+                if self.disjoint_veto(row):
+                    self.what.veto(it)
+                    self.reject(row, "FOUND disjoint class (veto)")
+                    continue
+                if it["state"] == "rejected":
+                    self.reject(row, "belief rejected (evidence)")
+                if it["state"] == "accepted":
+                    accepted.append(dict(row, confirm=("group-yes" if kind == "group" else "evidence"),
+                                         belief=round(self.what.probability(it), 3)))
+            # 2026-12-15 WangZX: same-label matches before group matches, each by distance
+            accepted.sort(key=lambda r: (r.get("confirm") == "group-yes", r.get("distance_m") or 0.0))
+            return accepted
+
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: FOUND size check at target confirmation (anchor.size_gate: found | off). The candidate's
+        #         extents against the TARGET class's measured envelopes (FoundAnchorAligner.size_envelopes,
+        #         hylr_belief.size_check): "ok" / "mild" / "severe", None to abstain (no FOUND, no envelope, no
+        #         box). Checked every ranking, so a box that shrinks after a merge is accepted again; logged on a
+        #         change of grade only.
+        # *****
+        def target_size(self, row, target):
+            if self.size_gate != "found" or not target:
+                return None
+            aligner = self.found_aligner()
+            if aligner is None or not callable(getattr(aligner, "size_envelopes", None)):
+                return None
+            from hylr_belief import object_extents, size_check
+            ext = object_extents(row)
+            grade, ratio, env = size_check(ext, aligner.size_envelopes(target), self.size_severe)
+            oid = row.get("object_id")
+            last = self.size_state.get(oid)
+            self.size_state[oid] = grade
+            if grade != last and (grade in ("mild", "severe") or last in ("mild", "severe")):
+                what = {"severe": f"> {self.size_severe:g}x: not accepted in this ranking",
+                        "mild": "outside: VLM check required"}.get(grade, "within the envelope again")
+                dims = "x".join(f"{v:.2f}" for v in sorted(ext or (), reverse=True))
+                self.get_logger().info(
+                    f"[HyLR][SIZE] {oid} {str(row.get('label') or '').split('#', 1)[0]!r} as {target!r}: "
+                    f"{dims} m, {ratio}x the FOUND envelope ({env['key']}, n={env['n']}, "
+                    f"large <= {env['large'][1]:.2f} m) -> {grade}: {what}"
+                    if env else f"[HyLR][SIZE] {oid}: {dims} m -> {grade}: {what}")
+            return grade
+
+        def confirm_target(self, row, force=False):
             """VLM multiple choice between the target and its confusable classes on the object's crop.
-            Returns 'accepted', 'rejected', 'pending' or 'unavailable' (no crop / VLM error -> old rule)."""
-            if not self.anchor_cfg.get("vlm_confirm", True) or self.anchor is None:
-                return "unavailable"
-            confus = ((self.anchor.get("template") or {}).get("confirmation") or {}).get("confusables") or []
-            if not confus:
+            Returns 'accepted', 'rejected', 'pending' or 'unavailable' (no crop / VLM error -> old rule).
+            2026-12-14 WangZX: vlm_confirm all or force (a candidate that needs a VLM yes): asked without
+            confusable classes too ("target / none of these"), and a failure is 'pending' until asked again."""
+            confus = (((self.anchor or {}).get("template") or {}).get("confirmation") or {}).get("confusables") or []
+            # 2026-12-15 WangZX: kinds of the target are not counter-classes (see narrower_class)
+            target = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+            narrow = [c.get("class") for c in confus if narrower_class(c.get("class"), target)]
+            if narrow:
+                confus = [c for c in confus if not narrower_class(c.get("class"), target)]
+                if not getattr(self, "narrow_said", False):
+                    self.narrow_said = True
+                    self.get_logger().info(
+                        f"[HyLR][CONFIRM] {', '.join(repr(n) for n in narrow)} "
+                        f"{'is a kind' if len(narrow) == 1 else 'are kinds'} of {target!r}: "
+                        f"not offered as another class")
+            must = force or self.vlm_mode == "all"
+            if not must and (self.vlm_mode == "off" or self.anchor is None or not confus):
                 return "unavailable"
             oid = row.get("object_id")
+            from hylr_verify import bbox_center          # 2026-12-14 WangZX: L2/verify needs the object's centre
+            self.verify_center[oid] = bbox_center(row.get("bbox")) or self.verify_center.get(oid)
             state = self.confirm.get(oid)
             if state is not None:
-                return state["state"]
-            self.confirm[oid] = {"state": "pending"}
+                if state["state"] != "retry" and not (must and state["state"] == "unavailable"):
+                    return state["state"]
+                if state["state"] == "retry" and time.monotonic() < state["after"]:
+                    return "pending"
+            self.confirm[oid] = {"state": "pending", "fails": (state or {}).get("fails", 0), "retry": must}
             threading.Thread(target=self._confirm_worker, args=(oid, confus), daemon=True,
                              name="objectnav-confirm").start()
             return "pending"
+
+        def vlm_retry(self, table, oid, why, t0):
+            """A VLM verdict that could not be had: pending, asked again after vlm_retry_s (2026-12-14 WangZX)."""
+            fails = int((table.get(oid) or {}).get("fails", 0)) + 1
+            table[oid] = {"state": "retry", "after": time.monotonic() + self.vlm_retry_s, "fails": fails,
+                          "reason": why}
+            self.get_logger().info(f"[HyLR][CONFIRM] {oid}: {why} ({time.perf_counter() - t0:.1f} s); pending, "
+                                   f"VLM asked again in {self.vlm_retry_s:.0f} s (failure {fails})")
 
         def _confirm_worker(self, oid, confus):
             import base64
             import urllib.request
             label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
-            attrs = ((self.anchor.get("template") or {}).get("confirmation") or {}).get("attributes") or []
+            attrs = (((self.anchor or {}).get("template") or {}).get("confirmation") or {}).get("attributes") or []
             letters = "ABCDEFG"
             options = [(label, "; ".join(attrs))] + [(c["class"], c.get("cue", "")) for c in confus[:5]]
             text = "\n".join(f"{letters[i]}) {n}" + (f" -- {cue}" if cue else "")
@@ -792,6 +1329,9 @@ def _node_class():
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/crop/{oid}", timeout=3.0) as r:
                     img = base64.b64encode(r.read()).decode()
             except Exception as exc:
+                if (self.confirm.get(oid) or {}).get("retry"):     # 2026-12-14 WangZX: pending, asked again
+                    self.vlm_retry(self.confirm, oid, f"no crop ({exc})", t0)
+                    return
                 self.confirm[oid] = {"state": "unavailable", "reason": f"no crop: {exc}"}
                 self.get_logger().info(f"[HyLR][CONFIRM] {oid}: no crop, old rule applies ({exc})")
                 return
@@ -799,16 +1339,24 @@ def _node_class():
                 from cv_utils import vlm_call
                 raw = vlm_call(prompt, encoded_image=img, timeout=30.0, response_format={"type": "json_object"},
                                image_mime_type="image/jpeg", request_kind="objectnav_confirm")
-                choice = str(json.loads(raw).get("choice") or "").strip().upper()[:1]
+                reply = json.loads(raw)
+                choice = str(reply.get("choice") or "").strip().upper()[:1]
+                reason = str(reply.get("reason") or "").strip()[:120]      # 2026-12-14 WangZX: logged
             except Exception as exc:
+                if (self.confirm.get(oid) or {}).get("retry"):     # 2026-12-14 WangZX: pending, asked again
+                    self.vlm_retry(self.confirm, oid, f"VLM failed ({exc})", t0)
+                    return
                 self.confirm[oid] = {"state": "unavailable", "reason": f"VLM: {exc}"}
                 self.get_logger().info(f"[HyLR][CONFIRM] {oid}: VLM failed, old rule applies ({exc})")
                 return
             state = "accepted" if choice == "A" else "rejected"
             picked = options[letters.index(choice)][0] if choice in letters[:len(options)] else "none"
-            self.confirm[oid] = {"state": state, "choice": picked}
+            # 2026-12-14 WangZX: a "no" on an unusable view goes to L2/verify instead of rejecting for good
+            if state == "rejected" and self.rect_on and self.verify_handoff(oid, label, picked, reason):
+                state = "verify"
+            self.confirm[oid] = {"state": state, "choice": picked, "reason": reason}
             self.get_logger().info(f"[HyLR][CONFIRM] {oid}: VLM picked {picked!r} -> {state} "
-                                   f"({time.perf_counter() - t0:.1f} s)")
+                                   f"({time.perf_counter() - t0:.1f} s): {reason or 'no reason given'}")
             self.object_generation += 1
 
             target_fields = self.sem_context.get("target_fields") or {}
@@ -1000,6 +1548,803 @@ def _node_class():
                 self.get_logger().warn(f"room polygons/types unavailable: {exc}",
                                        throttle_duration_sec=15.0)
 
+        # *****
+        # Date: 2026-12-10
+        # Editor: WangZX
+        # Remark: Lifecycle P2 -- route-aware Hybrid helpers. route_anchor_viewpoints adds one viewpoint per top
+        #         uncovered carrier (nearest to the robot, not blacklisted) and keeps the coarse grid for the
+        #         ordering; apply_route annotates every candidate with route_rank / xi_first / unknown_frac.
+        #         Both run only with route mode "rpt".
+        # *****
+        def route_anchor_viewpoints(self, scored_fr, grid, gi):
+            self._coarse = None
+            if self.where is None or self.anchor_gain is None:
+                return
+            targets = self.where.top_targets(self.route["anchor_viewpoints"],
+                                             self.route["anchor_cover_max"],
+                                             self.route["anchor_min_p"])
+            if not targets:
+                return
+            from hylr_route import CoarseGrid, anchor_viewpoints, cell_cost, distance_field
+            try:
+                cg = CoarseGrid(grid, gi, self.route)
+            except ValueError:
+                return
+            self._coarse = cg
+            robot = (scored_fr.get("robot") or [None, None])[:2]
+            # 2026-12-10 WangZX: reachability comes from the same coarse grid the router uses (unknown passable at
+            # unknown_cost); without the flag evaluate_candidates would apply unreachable_factor to every anchor
+            # viewpoint (the frontier payload carries reachability, these entries are built here).
+            field = distance_field(cg, robot) if robot[0] is not None else None
+            skip = self.skipped_viewpoints
+            radius = float(self.viewpoint_skip_radius)
+            added = 0
+            for target in targets:
+                points = anchor_viewpoints(cg, target["xyz"][:2], self.route)
+                if robot[0] is not None:
+                    points.sort(key=lambda p: math.dist(p, robot))
+                for x, y in points:
+                    if any(math.hypot(x - sx, y - sy) <= radius for sx, sy in skip):
+                        continue
+                    if any(math.hypot(x - sx, y - sy) <= sr for sx, sy, sr in self.rect_skip):   # 2026-12-14
+                        continue
+                    reachable = field is None or math.isfinite(cell_cost(field, cg, (x, y)))
+                    if not reachable:
+                        continue
+                    scored_fr["frontiers"].append({
+                        "id": f"A{added}", "viewpoint": [x, y], "source": "anchor", "reachable": True,
+                        "anchor": {"carrier": target["carrier"],
+                                   "xyz": [round(float(v), 2) for v in target["xyz"][:3]],
+                                   "p": round(target["p"], 4), "c": round(target["c"], 3)}})
+                    added += 1
+                    break                    # one viewpoint per carrier, the rest is covered by re-scoring
+
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: Lifecycle P3 L2-L4 Monitor / Rectify (see __init__). rectify() runs once per ranking on the
+        #         fresh posterior: judge the action in flight, read the controller's arrivals and escalations,
+        #         run the detectors, act. Returns True when the Where belief was edited (recompute).
+        # *****
+        def on_status_rectify(self, msg):
+            try:
+                st = json.loads(msg.data) or {}
+            except (ValueError, AttributeError):
+                return
+            lr = st.get("last_reached")
+            if isinstance(lr, dict) and lr.get("t") != self.rect_seen["reached"]:
+                self.rect_seen["reached"] = lr.get("t")
+                self.rect_inbox.append(("reached", lr))
+            esc = (st.get("rectify") or {}).get("escalate")
+            if isinstance(esc, dict) and esc.get("id") != self.rect_seen["escalate"]:
+                self.rect_seen["escalate"] = esc.get("id")
+                self.rect_inbox.append(("escalate", esc))
+                self.object_generation += 1
+
+        def rect_open_memory(self):
+            if self.rect_memory is None:
+                from hylr_memory import experience_path, write_enabled
+                from hylr_rectify import ExperienceMemory
+                self.rect_memory = ExperienceMemory(experience_path(self.lifecycle), self.recovery,
+                                                    writable=write_enabled(self.lifecycle))
+                self.get_logger().info(f"[HyLR][MEMORY] M_E {self.rect_memory.path} "
+                                       f"({len(self.rect_memory.entries)} entries, write-back "
+                                       f"{'on' if self.rect_memory.writable else 'OFF'})")
+            return self.rect_memory
+
+        def rect_room_doc(self):
+            try:
+                with open(os.path.join(_output_dir(), "room.json")) as fh:
+                    return json.load(fh)
+            except (OSError, ValueError):
+                return None
+
+        def rect_key(self, event, grid, gi):
+            from hylr_rectify import event_key, room_context
+            _, rtype, doors = room_context(self.rect_room_doc(), event.xy)
+            event.room_type = event.room_type or rtype
+            st = getattr(self.sem_context.get("embedding_model"), "st_model", None)
+            encoder = (lambda texts: st.encode(list(texts))) if st is not None else None
+            return event_key(event, encoder, grid, gi.resolution, gi.origin_x, gi.origin_y, doors)
+
+        def rect_note(self, kind, event, choice=None, outcome=None, why=None):
+            item = {"t": round(time.time(), 1), "kind": kind, "level": event.level, "type": event.type,
+                    "cause": event.cause, "action": choice["action"] if choice else None,
+                    "how": choice["how"] if choice else None, "outcome": outcome, "why": why}
+            self.rect_log = (self.rect_log + [item])[-20:]
+            self.record.append("anomalies", dict(item, xy=event.xy, room_type=event.room_type))
+
+        def rect_inst_cover(self, keys):
+            by_key = {i["key"]: i for i in self.where.instances}
+            return {k: float(by_key[k]["c"]) for k in keys if k in by_key}
+
+        def rect_detect(self, robot, grid, gi):
+            """Run the L2-L4 detectors; the first new event, or None."""
+            from hylr_rectify import (AnomalyEvent, detect_expectation_miss, detect_prior_contradicted,
+                                      detect_semantic_mismatch, detect_stagnation)
+            p, now = self.recovery, time.time()
+            for kind, payload in self.rect_inbox:
+                if kind == "reached":
+                    xy = tuple(float(v) for v in (payload.get("xy") or [])[:2])
+                    if len(xy) < 2:
+                        continue
+                    self.rect_arrivals = (self.rect_arrivals + [(now, xy[0], xy[1], self.where.z)])[-20:]
+                    near = min(self.rect_expect.items(), key=lambda kv: math.dist(kv[0], xy), default=None)
+                    if near is not None and math.dist(near[0], xy) <= 0.3:
+                        e = near[1]
+                        self.rect_pending_l2 = {"xy": xy, "expected": dict(e["expected"]), "labels": e["labels"],
+                                                "before": dict(e["before"]), "t": now}
+            escalations = [pl for k, pl in self.rect_inbox if k == "escalate"]
+            self.rect_inbox = []
+            if escalations:
+                e = escalations[-1]
+                return AnomalyEvent(e.get("level", "L2"), "escalated", e.get("cause") or "L1 exhausted",
+                                    e.get("evidence"), e.get("xy"), e.get("room_type"))
+            while self.verify_inbox:                      # 2026-12-14 WangZX: L2/verify from the confirm worker
+                v = self.verify_inbox.pop(0)
+                if (self.confirm.get(v["oid"]) or {}).get("state") != "verify":
+                    continue
+                return AnomalyEvent("L2", "verify", (
+                    f"{v['label']!r} {v['oid']}: VLM {v['picked']!r} on a {v['grade'] or 'unchecked'} view "
+                    f"({v['detail']}) -> needs a better view"),
+                    {"oid": v["oid"], "labels": [v["label"]], "center": list(v["center"]),
+                     "negatives": self.verify_negatives.get(v["oid"], 0), "reason": v["reason"],
+                     "edges": v.get("edges") or [], "camera": v.get("camera")},    # 2026-12-15 WangZX
+                    v["center"][:2])
+            pend = self.rect_pending_l2
+            if pend is not None and now - pend["t"] >= float(p["expect_settle_s"]):
+                self.rect_pending_l2 = None
+                after = self.rect_inst_cover(pend["expected"].keys())
+                ev = detect_expectation_miss(pend["expected"], pend["before"], after, p, pend["xy"], pend["labels"])
+                if ev is not None:
+                    return ev
+            ev = detect_prior_contradicted(self.where.z, p, robot)
+            if ev is not None and not self.z_alarmed:
+                return ev
+            ev = detect_stagnation(self.rect_arrivals, p)
+            if ev is not None and now - self.rect_reported.get(ev.cluster(), 0.0) > float(p["l4_window_s"]):
+                self.rect_reported[ev.cluster()] = now
+                return ev
+            if now - self.rect_last_l3 < 5.0 or self.anchor_gain is None:
+                return None
+            self.rect_last_l3 = now
+            if self.rect_feasible is None:
+                try:
+                    from hylr_rectify import feasible_carriers
+                    label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+                    self.rect_feasible = feasible_carriers(label)
+                except Exception:                 # noqa: BLE001 - FOUND priors missing: no unexpected-carrier check
+                    self.rect_feasible = []
+            for rid in sorted(self.where.visited_rooms, key=str):
+                poly = self.room_polygons.get(rid)
+                if not poly:
+                    continue
+                explored = self.rect_explored(poly, grid, gi)
+                rtype = self.where.rooms.get(rid)
+                present = {i["carrier"] for i in self.where.instances if i.get("room") == rid}
+                # 2026-12-14 WangZX: how long the room has been mapped and unclassified (classifier latency)
+                if rtype or explored < float(p["l3_room_explored"]):
+                    self.rect_unclassified.pop(rid, None)
+                    unclassified_s = None
+                else:
+                    unclassified_s = now - self.rect_unclassified.setdefault(rid, now)
+                for ev in detect_semantic_mismatch(rid, rtype, explored, self.where.expected_carriers(rtype),
+                                                   present, self.rect_feasible, p, self.rect_centroid(poly),
+                                                   unclassified_s=unclassified_s):
+                    ev.room_type = rtype
+                    if ev.cluster() in self.rect_reported:
+                        continue
+                    self.rect_reported[ev.cluster()] = now
+                    return ev
+            return None
+
+        @staticmethod
+        def rect_centroid(poly):
+            return (sum(float(q[0]) for q in poly) / len(poly), sum(float(q[1]) for q in poly) / len(poly))
+
+        @staticmethod
+        def rect_explored(poly, grid, gi):
+            """Share of the room polygon's cells that are mapped (not unknown)."""
+            import cv2
+            pts = np.array([[int((float(q[0]) - gi.origin_x) / gi.resolution),
+                             int((float(q[1]) - gi.origin_y) / gi.resolution)] for q in poly], dtype=np.int32)
+            mask = np.zeros(grid.shape, dtype=np.uint8)
+            cv2.fillPoly(mask, [pts], 1)
+            inside = mask.astype(bool)
+            n = int(inside.sum())
+            return float((grid[inside] >= 0).sum()) / n if n else 0.0
+
+        def rect_available(self, event):
+            llm_ok = (self.rect_llm_calls < int(self.recovery["llm_max_calls"]) and not self.rect_llm_busy
+                      and self.anchor is not None and bool(self.anchor_cfg.get("online_llm", True)))
+            llm = {"L3": {"llm_reground"}, "L4": {"llm_reinstantiate"}}.get(event.level, set()) if llm_ok else set()
+            if event.type == "verify":                   # 2026-12-14 WangZX: L2/verify ladder
+                return self.verify_available(event)
+            if event.level == "L2":
+                return {"alt_viewpoint", "blacklist_viewpoint", "known_reachable"}
+            if event.level == "L3":
+                base = {"missing_carrier": {"drop_carrier"}, "unexpected_carrier": {"add_carrier"},
+                        "unclassified_room": {"split_room_type"}}.get(event.type, {"drop_carrier"})
+                # 2026-12-14 WangZX: re-grounding the hypotheses does not classify a room
+                return base if event.type == "unclassified_room" else base | llm
+            return {"discount_coverage", "boost_other_region"} | llm
+
+        def rectify(self, fr, grid, gi):
+            from hylr_rectify import log_monitor
+            robot = tuple(float(v) for v in (fr.get("robot") or [])[:2]) or None
+            self.rect_grid, self.rect_robot = (grid, gi), robot      # 2026-12-14 WangZX: L2/verify viewpoints
+            changed = self.rect_apply_llm()
+            if self.rect_attempt is not None:
+                changed |= self.rect_judge(robot, grid, gi)
+                if self.rect_attempt is not None:
+                    self.rect_inbox = [m for m in self.rect_inbox if m[0] == "reached"]
+                    return changed
+            event = self.rect_detect(robot, grid, gi)
+            if event is None:
+                return changed
+            if event.xy is None and robot is not None:
+                event.xy = robot
+            self.get_logger().warn(log_monitor(event))
+            self.rect_note("monitor", event)
+            return self.rect_act(event, grid, gi) or changed
+
+        def rect_act(self, event, grid, gi):
+            from hylr_rectify import Attempt, choose_action, log_escalate, log_hold, log_rectify
+            key = self.rect_key(event, grid, gi)
+            memory = self.rect_open_memory()
+            changed = False
+            while True:
+                choice = choose_action(event, key, memory, self.rect_history, self.recovery,
+                                       self.rect_available(event))
+                if choice is None and event.type == "verify":   # 2026-12-14 WangZX: ends in a decision
+                    tried = self.rect_history.actions(event.cluster())
+                    why = f"verify ladder exhausted ({', '.join(tried) or 'no action could run'})"
+                    self.get_logger().warn(f"[HyLR][RECTIFY] {event.label} verify exhausted -> final rejection "
+                                           f"of {event.evidence.get('oid')} ({', '.join(tried) or 'none ran'})")
+                    self.verify_decide(event.evidence.get("oid"), False, why)
+                    self.rect_note("exhausted", event, why=why)
+                    self.rect_status = {"active": False, "level": event.level, "type": event.type,
+                                        "action": None, "how": "final rejection", "cause": event.cause}
+                    return changed
+                if choice is None and not self.rect_history.failed(event.cluster()):
+                    # 2026-12-14 WangZX: no action ran and failed -> no evidence this level is insufficient
+                    self.get_logger().warn(log_hold(event, self.rect_history.actions(event.cluster())))
+                    self.rect_note("hold", event, why="nothing ran and failed")
+                    self.rect_status = {"active": False, "level": event.level, "type": event.type,
+                                        "action": None, "how": "hold", "cause": event.cause}
+                    return changed
+                if choice is None:
+                    nxt = event.escalate()
+                    self.get_logger().warn(log_escalate(event, nxt))
+                    self.rect_note("escalate", event, why=nxt.level if nxt else "none")
+                    if nxt is None:
+                        self.rect_status = {"active": False, "level": event.level, "type": event.type,
+                                            "action": None, "how": "exhausted", "cause": event.cause}
+                        return changed
+                    event, key = nxt, self.rect_key(nxt, grid, gi)
+                    continue
+                detail = self.rect_execute(choice, event)
+                if detail is None:
+                    self.rect_history.add(event.cluster(), choice["action"], "unavailable")
+                    continue
+                self.get_logger().warn(log_rectify(event, choice, detail))
+                self.rect_note("rectify", event, choice)
+                baseline = {"z": self.where.z, "esc": self.rect_seen["escalate"], "cover": self.rect_inst_cover(
+                    [int(k) if str(k).isdigit() else k for k in event.evidence.get("carriers") or []])}
+                if choice["action"] == "split_room_type":     # 2026-12-14 WangZX: for the classifier check
+                    baseline.update(room_id=event.evidence.get("room_id"),
+                                    room_type=self.where.rooms.get(event.evidence.get("room_id")))
+                self.rect_attempt = Attempt(event, choice, key, baseline=baseline)
+                self.rect_status = self.rect_attempt.status()
+                return True
+
+        def rect_execute(self, choice, event):
+            """Run one L2-L4 action; a short description, or None when it does not apply."""
+            a, w, ev = choice["action"], self.where, event.evidence
+            xy = event.xy
+            if a == "recrop":                             # 2026-12-14 WangZX: L2/verify actions
+                return self.verify_ask(event)
+            if a in ("approach_view", "alt_side_view", "look_up_view"):     # 2026-12-15 WangZX: + look_up_view
+                return self.verify_go(event, {"approach_view": "near", "alt_side_view": "far"}.get(a, "look"), a)
+            if a == "alt_viewpoint" and xy is not None:
+                self.rect_skip.append([xy[0], xy[1], float(self.recovery["l2_skip_radius_m"])])
+                return f"skip ({xy[0]:.1f}, {xy[1]:.1f}); another side of the carrier"
+            if a == "blacklist_viewpoint" and xy is not None:
+                self.rect_skip.append([xy[0], xy[1], 2.0 * float(self.recovery["l2_skip_radius_m"])])
+                return f"skip {2.0 * float(self.recovery['l2_skip_radius_m']):.1f} m around ({xy[0]:.1f}, {xy[1]:.1f})"
+            if a == "known_reachable":
+                keys = [int(k) if str(k).isdigit() else k for k in ev.get("carriers") or []]
+                insts = [i for i in w.instances if i["key"] in keys and i.get("xyz")]
+                if not insts:
+                    return None
+                far = float(self.lifecycle["detect_zero_m"])
+                spots = [(math.dist(a_[1:3], insts[0]["xyz"][:2]), a_[1:3]) for a_ in self.rect_arrivals
+                         if xy is None or math.dist(a_[1:3], xy) > 0.5]
+                spots = [sp for sp in spots if sp[0] <= far]
+                if not spots:
+                    return None
+                best = min(spots)[1]
+                self.rect_extra.append([best[0], best[1]])
+                return f"look again from reached ({best[0]:.1f}, {best[1]:.1f})"
+            if a == "drop_carrier":
+                carriers = ev.get("carriers") or []
+                if event.type == "escalated":           # instance keys from L2: their carrier types
+                    keys = {int(k) if str(k).isdigit() else k for k in carriers}
+                    pairs = {(i["carrier"], w.rooms.get(i.get("room"))) for i in w.instances if i["key"] in keys}
+                else:
+                    pairs = {(c, event.room_type) for c in carriers}
+                moved = sum(w.drop_carrier(c, rt, keep=0.0 if event.type != "escalated" else 0.5) for c, rt in pairs)
+                if moved <= 0.0:
+                    return None
+                return f"{', '.join(sorted(c for c, _ in pairs))} (p moved {moved:.2f} to the room residual)"
+            if a == "add_carrier":
+                added = sum(w.add_carrier(c, event.room_type) for c in ev.get("carriers") or [])
+                if added <= 0.0:
+                    return None
+                return f"{', '.join(ev.get('carriers') or [])} into {event.room_type} (p {added:.2f})"
+            if a == "split_room_type":
+                # 2026-12-14 WangZX: by the carriers found in the room, not the target's most likely type
+                rid = ev.get("room_id")
+                present = {i["carrier"] for i in w.instances if i.get("room") == rid}
+                rtype = w.type_from_carriers(present) if rid else None
+                if not rtype:
+                    return None
+                w.set_room_type(rid, rtype)
+                return f"room {rid} -> {rtype} (by {', '.join(sorted(present)) or 'no carriers'})"
+            if a == "discount_coverage":
+                n = w.discount_coverage(0.5)
+                return f"coverage x0.5 on {n} carriers (revisits allowed)"
+            if a == "boost_other_region":
+                b = w.boost_other(0.3)
+                return f"b0(other_region) -> {b:.2f}"
+            if a in ("llm_reground", "llm_reinstantiate"):
+                return self.rect_start_llm(choice, event)
+            return None
+
+        def rect_start_llm(self, choice, event):
+            from hylr_rectify import llm_hypotheses, recovery_note
+            label = (self.sem_context.get("target_fields") or {}).get("label") or self.objectnav_target
+            template = (self.anchor or {}).get("template")
+            if template is None:
+                return None
+            snapshot = self.scene_snapshot()
+            note = recovery_note(event, choice, self.rect_history)
+            keep_b0 = choice["action"] == "llm_reground"
+            timeout = float(self.recovery.get("llm_timeout_s") or self.anchor_cfg.get("llm_timeout_s", 30.0))
+            self.rect_llm_calls += 1
+            self.rect_llm_busy = True
+
+            def work():
+                try:
+                    from llm_utils import llm_call
+                    hyps, notes, meta = llm_hypotheses(
+                        label, template, snapshot,
+                        lambda sy, us, t: llm_call(sy, us, temperature=t, timeout=timeout, retries=0,
+                                                   log=self.get_logger().warn), note)
+                    self.rect_llm_result = {"hyps": hyps, "keep_b0": keep_b0, "notes": notes,
+                                            "latency": meta.get("latency_s")}
+                except Exception as exc:            # noqa: BLE001 - judged as a failed action
+                    self.rect_llm_result = {"error": f"{type(exc).__name__}: {exc}"}
+                finally:
+                    self.rect_llm_busy = False
+
+            threading.Thread(target=work, daemon=True, name="hylr-rectify-llm").start()
+            return (f"Prompt B with recovery context ({len(snapshot.get('rooms') or [])} rooms, "
+                    f"call {self.rect_llm_calls}/{self.recovery['llm_max_calls']}, "
+                    f"{'anchors only' if keep_b0 else 'b0 + anchors'})")
+
+        def rect_apply_llm(self):
+            res, self.rect_llm_result = self.rect_llm_result, None
+            if res is None:
+                return False
+            att = self.rect_attempt
+            if res.get("error") or not res.get("hyps"):
+                if att is not None and att.action in ("llm_reground", "llm_reinstantiate"):
+                    # 2026-12-14 WangZX: an exception / timeout is infrastructure ("unavailable"); an answer
+                    # with no usable hypothesis is a failed action
+                    if res.get("error"):
+                        att.baseline["llm_unavailable"] = res["error"]
+                    else:
+                        att.baseline["llm_failed"] = "no hypotheses"
+                return False
+            self.where.reset_hypotheses(res["hyps"], keep_b0=res["keep_b0"])
+            if self.anchor is not None:
+                self.anchor["hypotheses"] = res["hyps"]
+            self.get_logger().info(f"[HyLR][RECTIFY] LLM hypotheses applied ({len(res['hyps'])} room types, "
+                                   f"{res.get('latency')} s): {[h['region_type'] for h in res['hyps']]}")
+            self.object_generation += 1
+            return True
+
+        def rect_judge(self, robot, grid, gi):
+            """Success / failure of the action in flight; a failure moves on to the next action."""
+            from hylr_rectify import log_outcome
+            att, p, now = self.rect_attempt, self.recovery, time.time()
+            lvl, age = att.event.level, now - att.t0
+            done, ok, why, stop = False, False, "", False
+            if att.baseline.get("llm_unavailable"):
+                return self.rect_unavailable(att, f"LLM: {att.baseline['llm_unavailable']}", grid, gi)
+            if att.baseline.get("llm_failed"):
+                done, why = True, f"LLM: {att.baseline['llm_failed']}"
+            elif att.event.type == "verify":              # 2026-12-14 WangZX: L2/verify (hylr_verify)
+                res = self.verify_judge(att, age)
+                if res is not None:
+                    done, ok, why, stop = True, res[0], res[1], res[2]
+                    self.verify_prev, self.verify_vp = self.verify_vp or self.verify_prev, None
+            elif att.action == "split_room_type":
+                # 2026-12-14 WangZX: confirmed only by the room classifier; when it disagrees the room is
+                # classified anyway (anomaly gone): record the failure, do not climb the ladder
+                rid, given = att.baseline.get("room_id"), att.baseline.get("room_type")
+                raw = (getattr(self.where, "rooms_raw", {}) or {}).get(rid)
+                if raw:
+                    done, ok, stop = True, raw == given, True
+                    why = f"classifier says {raw}" + ("" if ok else f", not {given}")
+                elif age >= float(p["l3_confirm_s"]):
+                    return self.rect_unavailable(att, f"not confirmed by the classifier in {age:.0f} s",
+                                                 grid, gi, retry=False)
+            elif lvl == "L2" and not att.baseline["cover"]:
+                # no carrier involved (hand-over from L1): success = no further L1 hand-over in the window
+                if self.rect_seen["escalate"] != att.baseline.get("esc"):
+                    done, why = True, "L1 handed over again"
+                elif age >= float(p["l2_window_s"]):
+                    done, ok, why = True, True, f"no L1 hand-over for {age:.0f} s"
+            elif lvl == "L2":
+                cov = self.rect_inst_cover(att.baseline["cover"].keys())
+                best = max(cov.values(), default=0.0)
+                if best >= float(p["l2_success_cover"]):
+                    done, ok, why = True, True, f"carrier coverage {best:.2f}"
+                elif age >= float(p["l2_window_s"]):
+                    done, why = True, f"coverage {best:.2f} after {age:.0f} s"
+            elif lvl == "L3":
+                again = self.rect_reported.get(att.event.cluster(), 0.0) > att.t0
+                if again:
+                    done, why = True, "anomaly recurred"
+                elif age >= float(p["l3_quiet_s"]):
+                    done, ok, why = True, True, f"quiet for {age:.0f} s"
+            else:
+                z_ok = self.where.z >= float(p["z_alarm"])
+                if att.action in ("llm_reground", "llm_reinstantiate") and self.rect_llm_busy:
+                    pass
+                elif att.event.type == "prior_contradicted" and z_ok:
+                    done, ok, why = True, True, f"Z_t {self.where.z:.3f}"
+                elif age >= float(p["l4_window_s"]):
+                    ok = z_ok and self.rect_reported.get(att.event.cluster(), 0.0) <= att.t0
+                    done, why = True, f"Z_t {self.where.z:.3f} after {age:.0f} s"
+            if not done:
+                return False
+            self.rect_attempt = None
+            entry = self.rect_open_memory().record(att.key, att.event, att.action, ok,
+                                                   {"node": "info_gain", "target": self.objectnav_target})
+            self.rect_history.add(att.event.cluster(), att.action, "success" if ok else "failed")
+            self.get_logger().warn(log_outcome(att.event, att.action, ok, why, entry))
+            self.rect_note("outcome", att.event, att.choice, "success" if ok else "failed", why)
+            self.rect_status = dict(att.status(), active=False, outcome="success" if ok else "failed", why=why)
+            if ok or stop:
+                return False
+            return self.rect_act(att.event, grid, gi)
+
+        def rect_unavailable(self, att, why, grid, gi, retry=True):
+            """2026-12-14 WangZX: the action could not be judged (LLM timeout / exception, no confirmation):
+            no M_E write-back, H^R marks it unavailable, and the ladder goes on (retry) or stops."""
+            from hylr_rectify import log_outcome
+            self.rect_attempt = None
+            self.rect_history.add(att.event.cluster(), att.action, "unavailable")
+            self.get_logger().warn(log_outcome(att.event, att.action, None, why))
+            self.rect_note("outcome", att.event, att.choice, "unavailable", why)
+            self.rect_status = dict(att.status(), active=False, outcome="unavailable", why=why)
+            return self.rect_act(att.event, grid, gi) if retry else False
+
+        def rect_add_viewpoints(self, scored_fr):
+            for k, (x, y) in enumerate(self.rect_extra[-3:]):
+                scored_fr["frontiers"].append({"id": f"R{k}", "viewpoint": [x, y], "source": "anchor",
+                                               "reachable": True, "rectify": "known_reachable"})
+            if self.verify_vp is not None:                # 2026-12-14 WangZX: L2/verify viewpoint (id V0)
+                x, y = self.verify_vp["xy"]
+                scored_fr["frontiers"].append({"id": "V0", "viewpoint": [x, y], "source": "anchor",
+                                               "reachable": True, "rectify": "verify"})
+
+        def rect_verify_first(self, out):
+            """2026-12-14 WangZX: the L2/verify viewpoint goes first (route_rank -1, top utility)."""
+            if self.verify_vp is None:
+                return
+            cands = out.get("candidates") or []
+            top = max((float(c.get("utility", 0.0)) for c in cands), default=0.0)
+            for c in cands:
+                if str(c.get("id")) == "V0":
+                    c["route_rank"], c["utility"], c["rectify"] = -1, round(top + 1.0, 4), "verify"
+                    # 2026-12-15 WangZX: face the object, and ask for look-up frames when the action wants them
+                    vp, center = self.verify_vp, self.verify_vp.get("center")
+                    if center and getattr(self, "heading_mode", "fov") == "fov":
+                        c["best_yaw"] = round(math.atan2(center[1] - vp["xy"][1], center[0] - vp["xy"][0]), 4)
+                    lk = getattr(self, "look_up", {})
+                    if vp.get("look_up") and lk.get("frames"):
+                        c["look_up_frames"], c["look_up_deg"] = lk["frames"], lk["deg"]
+
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: L2/verify helpers (see __init__ and hylr_verify). The view the VLM is asked on is rebuilt from
+        #         the archived frame (frames/<frame_id>.jpg) and the detection's 2D box: square, centred, with
+        #         context, the box drawn in red. Only views graded "ok" (not cut by the border, not tiny) count.
+        # *****
+        def verify_views(self, oid, since=None):
+            from hylr_verify import DetectionTail, views_of
+            with self.verify_lock:
+                if self.verify_tail is None:
+                    self.verify_tail = DetectionTail(os.path.join(_output_dir(), "detections.jsonl"))
+                rows = list(self.verify_tail.poll())
+            return views_of(rows, self.verify_center.get(oid), float(self.recovery["verify_match_m"]), since=since)
+
+        def verify_size(self, frame_id):
+            if frame_id not in self.verify_sizes:
+                import cv2
+                from hylr_verify import frame_path
+                img = cv2.imread(frame_path(_output_dir(), frame_id))
+                self.verify_sizes[frame_id] = (img.shape[1], img.shape[0]) if img is not None else None
+            return self.verify_sizes[frame_id]
+
+        def verify_handoff(self, oid, label, picked, reason):
+            """Called by the confirm worker on a VLM "no": True = L2/verify takes over (queued), False = the
+            verdict stands (a qualified view, and a confusable class picked or enough "no" answers)."""
+            from hylr_verify import crop_grade
+            center = self.verify_center.get(oid)
+            if center is None:
+                return False
+            views = self.verify_views(oid)
+            first = views[0] if views else None   # the admission view: the crop the VLM was shown
+            size = self.verify_size(first["frame_id"]) if first else None
+            grade, detail = (crop_grade(first["bbox_2d"], size[0], size[1], self.recovery) if size
+                             else (None, "admission view not found in the archive"))
+            if grade == "ok":
+                self.verify_asked.setdefault(oid, set()).add(first["id"])
+                if picked != "none":
+                    return False
+                n = self.verify_negatives[oid] = self.verify_negatives.get(oid, 0) + 1
+                if n >= int(self.recovery["verify_negatives"]):
+                    return False
+            from hylr_verify import cut_edges        # 2026-12-15 WangZX: which border, and where it was seen from
+            edges = cut_edges(first["bbox_2d"], size[0], size[1], self.recovery) if size else []
+            self.verify_inbox.append({"oid": oid, "label": label, "picked": picked, "reason": reason,
+                                      "grade": grade, "detail": detail, "center": center, "edges": edges,
+                                      "camera": (first or {}).get("camera")})
+            return True
+
+        def verify_available(self, event):
+            out = {"approach_view", "alt_side_view"}
+            if self.verify_pick(event.evidence.get("oid"))[0] is not None:
+                out.add("recrop")
+            if self.verify_look_up(event):                # 2026-12-15 WangZX: top cut or a high category
+                out.add("look_up_view")
+            return out
+
+        def verify_look_up(self, event):
+            """2026-12-15 WangZX: look-up frames help this candidate (cut by the top border, or a high label)."""
+            from hylr_verify import high_label
+            if not getattr(self, "look_up", {}).get("on"):
+                return False
+            ev = event.evidence
+            return ("top" in (ev.get("edges") or []) or self.target_high
+                    or any(high_label(l, self.look_up["labels"]) for l in ev.get("labels") or []))
+
+        def verify_pick(self, oid, since=None):
+            from hylr_verify import best_view
+            return best_view(self.verify_views(oid, since=since), self.verify_size, self.recovery,
+                             exclude=self.verify_asked.get(oid, set()))
+
+        def verify_ask(self, event, since=None):
+            """Ask the VLM on the best qualified view not shown yet; a description, or None (no such view)."""
+            import base64
+            import cv2
+            from hylr_verify import build_view_crop, frame_path, verify_prompt
+            oid = event.evidence.get("oid")
+            row, detail = self.verify_pick(oid, since=since)
+            if row is None:
+                return None
+            jpg = build_view_crop(cv2.imread(frame_path(_output_dir(), row["frame_id"])), row["bbox_2d"],
+                                  self.recovery)
+            if jpg is None:
+                return None
+            self.verify_asked.setdefault(oid, set()).add(row["id"])
+            label = (event.evidence.get("labels") or [self.objectnav_target])[0]
+            attrs = (((self.anchor or {}).get("template") or {}).get("confirmation") or {}).get("attributes") or []
+            confus = (((self.anchor or {}).get("template") or {}).get("confirmation") or {}).get("confusables") or []
+            options = [(label, "; ".join(attrs))] + [(c["class"], c.get("cue", "")) for c in confus[:5]]
+            self.verify_vlm[oid] = {"state": "pending", "view": row["frame_id"], "detail": detail}
+            img = base64.b64encode(jpg).decode()
+
+            def work():
+                t0 = time.perf_counter()
+                try:
+                    from cv_utils import vlm_call
+                    raw = vlm_call(verify_prompt(options), encoded_image=img, timeout=30.0,
+                                   response_format={"type": "json_object"}, image_mime_type="image/jpeg",
+                                   request_kind="objectnav_verify")
+                    reply = json.loads(raw)
+                    choice = str(reply.get("choice") or "").strip().upper()[:1]
+                    letters = "ABCDEFG"
+                    picked = options[letters.index(choice)][0] if choice in letters[:len(options)] else "none"
+                    self.verify_vlm[oid] = {"state": "yes" if choice == "A" else "no", "picked": picked,
+                                            "reason": str(reply.get("reason") or "").strip()[:120],
+                                            "view": row["frame_id"], "detail": detail,
+                                            "latency": round(time.perf_counter() - t0, 1)}
+                except Exception as exc:                  # noqa: BLE001 - judged as a failed look
+                    self.verify_vlm[oid] = {"state": "error", "reason": f"{type(exc).__name__}: {exc}",
+                                            "view": row["frame_id"], "detail": detail}
+                self.object_generation += 1
+
+            threading.Thread(target=work, daemon=True, name="hylr-verify-vlm").start()
+            return f"asking the VLM on view {row['frame_id']} ({detail})"
+
+        def verify_go(self, event, side, action):
+            """Viewpoint facing the object on the robot's side (near) or the other side (far); None if none."""
+            from hylr_route import CoarseGrid, anchor_viewpoints
+            from hylr_verify import look_up_distance, side_viewpoint
+            center, oid = event.evidence.get("center"), event.evidence.get("oid")
+            if not center or self.rect_grid is None:
+                return None
+            grid, gi = self.rect_grid
+            try:
+                cg = CoarseGrid(grid, gi, self.route)
+            except ValueError:
+                return None
+            # 2026-12-15 WangZX: look_up_view stands where the object was admitted from (clamped), not closer
+            cam = event.evidence.get("camera")
+            if not (cam and len(cam) >= 2 and cam[0] is not None and cam[1] is not None):
+                cam = self.rect_robot or center
+            stand = (look_up_distance(cam, center, self.recovery) if side == "look"
+                     else float(self.recovery["verify_view_m"]))
+            points = anchor_viewpoints(cg, center[:2], dict(self.route, anchor_view_m=stand))
+            robot = self.rect_robot
+            last = self.verify_vp or self.verify_prev
+            if last is not None and side == "far":
+                points = [p for p in points if math.dist(p, last["xy"]) > 0.5] or points
+            xy = side_viewpoint(points, center[:2], robot, "far" if side == "far" else "near")
+            if xy is None:
+                return None
+            # 2026-12-15 WangZX: face the object; raise the camera on look_up_view, and on every view of a
+            # candidate cut by the top border (driving closer alone cuts more of it)
+            lk = getattr(self, "look_up", {"on": False, "frames": 0, "deg": 0.0})
+            look = action == "look_up_view" or (lk["on"] and "top" in (event.evidence.get("edges") or []))
+            self.verify_vp = {"xy": [float(xy[0]), float(xy[1])], "oid": oid, "action": action,
+                              "center": [float(center[0]), float(center[1])], "look_up": bool(look)}
+            return (f"drive to ({xy[0]:.1f}, {xy[1]:.1f}), {math.dist(xy, center[:2]):.1f} m from the object, "
+                    f"{'its other side' if side == 'far' else 'facing it'}"
+                    + (f", camera raised to {lk['deg']:+.0f} deg for {lk['frames']} frames" if look else ""))
+
+        def verify_decide(self, oid, yes, why):
+            """The final verdict of L2/verify, applied by the next ranking (What belief + reject set)."""
+            if oid is None:
+                return
+            self.verify_vp = None
+            label = (self.confirm.get(oid) or {}).get("choice")
+            self.confirm[oid] = ({"state": "accepted", "choice": label, "why": why} if yes else
+                                 {"state": "rejected", "choice": "none", "why": f"L2/verify: {why}"})
+            self.get_logger().info(f"[HyLR][CONFIRM] {oid}: L2/verify -> {'accepted' if yes else 'rejected'} "
+                                   f"({why})")
+            self.object_generation += 1
+
+        def verify_judge(self, att, age):
+            """-> None (not decided yet) or (success, why, stop) for the L2/verify action in flight."""
+            ev, p = att.event.evidence, self.recovery
+            oid = ev.get("oid")
+            res = self.verify_vlm.get(oid)
+            if res is not None and res["state"] != "pending":
+                self.verify_vlm.pop(oid, None)
+                if res["state"] == "yes":
+                    why = f"VLM picked the target on view {res['view']} ({res['detail']}): {res.get('reason')}"
+                    self.verify_decide(oid, True, why)
+                    return True, why, True
+                if res["state"] == "error":
+                    return False, f"VLM failed: {res['reason']}", False
+                n = self.verify_negatives[oid] = self.verify_negatives.get(oid, 0) + 1
+                why = (f"VLM {res['picked']!r} on qualified view {res['view']} ({n}/{p['verify_negatives']}): "
+                       f"{res.get('reason')}")
+                if n >= int(p["verify_negatives"]) or res["picked"] != "none":
+                    self.verify_decide(oid, False, why)
+                    return False, why, True
+                return False, why, False
+            if res is not None:                           # the VLM is still answering
+                return (False, "VLM did not answer", False) if age > float(p["verify_window_s"]) + 60.0 else None
+            if att.action in ("approach_view", "alt_side_view", "look_up_view"):   # 2026-12-15 WangZX
+                detail = self.verify_ask(att.event, since=att.t0)
+                if detail is not None:
+                    self.get_logger().info(f"[HyLR][RECTIFY] {att.event.label} verify {att.action}: new view, "
+                                           f"{detail}")
+                    return None
+            if age >= float(p["verify_window_s"]):
+                self.verify_vp = None
+                return False, f"no qualified view in {age:.0f} s", False
+            return None
+
+        def rect_candidates(self, out):
+            """Drop L2-skipped candidates; attach the expected observation E^ (carrier key -> d) to the rest."""
+            from hylr_belief import detection_probability
+            cands = out.get("candidates") or []
+            if self.rect_skip:
+                cands = [c for c in cands if not any(
+                    math.hypot(float(c["viewpoint"][0]) - sx, float(c["viewpoint"][1]) - sy) <= sr
+                    for sx, sy, sr in self.rect_skip)]
+                out["candidates"] = cands
+            alpha = float(self.lifecycle["alpha_detect"])
+            by_key = {i["key"]: i for i in self.where.instances}
+            for c in cands:
+                expected, labels = {}, {}
+                for row in c.get("visible_objects") or []:
+                    if not row.get("carrier") or row.get("in_view") is False:
+                        continue
+                    inst = self.where.instance_of(row, row["carrier"])
+                    if inst is None:
+                        continue
+                    d = alpha * detection_probability(row.get("distance_m"), self.lifecycle)
+                    if d > expected.get(inst["key"], 0.0):
+                        expected[inst["key"]] = d
+                        labels[inst["key"]] = inst.get("label") or row["carrier"]
+                if not expected:
+                    continue
+                c["expect"] = {str(k): round(v, 3) for k, v in expected.items()}
+                vp = c["viewpoint"]
+                self.rect_expect[(round(float(vp[0]), 1), round(float(vp[1]), 1))] = {
+                    "expected": expected, "labels": labels,
+                    "before": {k: float(by_key[k]["c"]) for k in expected if k in by_key}}
+            if len(self.rect_expect) > 400:
+                self.rect_expect = dict(list(self.rect_expect.items())[-200:])
+
+        def apply_route(self, out, fr, grid, gi):
+            robot = fr.get("robot")
+            if robot is None:
+                return
+            from hylr_route import CoarseGrid, plan_route
+            cg = self._coarse
+            if cg is None:
+                try:
+                    cg = CoarseGrid(grid, gi, self.route)
+                except ValueError:
+                    return
+            self._coarse = None
+            # *****
+            # Date: 2026-12-14
+            # Editor: WangZX
+            # Remark: p_model elements (default): the remaining probability q of the route is computed on the
+            #         belief elements with identical views counted once (hylr_route.ElementCover), so overlapping
+            #         viewpoints no longer count the same evidence twice. p_model fused = the 12-10 heuristic
+            #         p(v) = 1 - (1 - S)(1 - geo_weight * G/maxG) with independent vertices (ablation).
+            # *****
+            from hylr_route import belief_elements, fused_probability
+            candidates = out.get("candidates") or []
+            if self.route.get("p_model") == "elements" and self.where is not None:
+                mass, cover_of = belief_elements(candidates, self.where, self.lifecycle)
+                plan = plan_route(candidates, cg, robot[:2], self.route, cover_of=cover_of, mass=mass)
+                for candidate in candidates:
+                    if str(candidate.get("id")) in plan.get("p", {}):
+                        candidate["p_route"] = plan["p"][str(candidate.get("id"))]
+            else:
+                fused = fused_probability(candidates, self.route["geo_weight"])
+                for candidate in candidates:
+                    candidate["p_route"] = round(fused.get(str(candidate.get("id")), 0.0), 4)
+                plan = plan_route(candidates, cg, robot[:2], self.route,
+                                  p_of=lambda c: fused.get(str(c.get("id")), 0.0))
+            if not plan["vertices"]:
+                return
+            rank = {cid: i for i, cid in enumerate(plan["order"])}
+            for candidate in out.get("candidates") or []:
+                cid = str(candidate.get("id"))
+                if cid not in plan["per_first"]:
+                    continue
+                candidate["route_rank"] = rank.get(cid, len(rank))
+                candidate["xi_first"] = plan["per_first"][cid]
+                candidate["unknown_frac"] = plan["unknown_frac"].get(cid)
+            # 2026-12-10 WangZX: the full ordered route (path + waypoints) travels with the payload so the BEV can
+            #                 draw the whole RPT* plan, not only the leg the executor is currently driving.
+            out["route"] = {"first": plan["first"], "order": plan["order"],
+                            "vertices": plan["vertices"], "xi": plan["per_first"],
+                            "unknown_frac": plan["unknown_frac"],
+                            "path": plan.get("path") or [],
+                            "waypoints": plan.get("waypoints") or [],
+                            "p_model": plan.get("p_model")}
+            self.get_logger().info(
+                f"[HyLR][ROUTE] first {plan['first']} xi {plan['per_first'].get(plan['first'])} "
+                f"over {plan['vertices']} vertices, unknown share "
+                f"{plan['unknown_frac'].get(plan['first'])}", throttle_duration_sec=10.0)
+
         def process(self, fr, msg):
             info = msg.info
             if info.width <= 0 or info.height <= 0 or len(msg.data) != info.width * info.height:
@@ -1061,10 +2406,59 @@ def _node_class():
             # Remark: Anchor score instead of LOST once the template initialisation is done (switch on only).
             # *****
             scorer = self.semantic
+            # 2026-12-14 WangZX: a background mode L that has answered is swapped in before the ranking
+            if self.deferred_l is not None and self.anchor_gain is not None and self.deferred_l["done"].is_set():
+                self.apply_deferred_l()
             if self.anchor_gain is not None:
+                # *****
+                # Date: 2026-12-10
+                # Editor: WangZX
+                # Remark: Lifecycle P1 (belief bayes): register the carriers of the scene graph, add this look,
+                #         recompute the posterior before scoring. Exploration counts as exhausted only once the
+                #         frontier list is empty after having been non-empty (not at the very start).
+                # *****
+                if self.where is not None:
+                    import anchor_template as at
+                    has_frontiers = bool(fr.get("frontiers"))
+                    self.seen_frontiers = self.seen_frontiers or has_frontiers
+                    self.where.exhausted = self.seen_frontiers and not has_frontiers
+                    self.where.sync_objects(sem_context.get("objects") or [], at.bind_carrier,
+                                            self.anchor_gain.object_room)
                 self.update_checked(fr.get("robot"), cam_z, grid, gi)
+                if self.where is not None:
+                    self.where.compute()
+                    # 2026-12-14 WangZX: lifecycle P3 -- L2-L4 Monitor / Rectify on the fresh posterior
+                    if self.rect_on and self.rectify(fr, grid, gi):
+                        self.where.compute()
+                    # *****
+                    # Date: 2026-12-10
+                    # Editor: WangZX
+                    # Remark: Lifecycle P2: viewpoints around the best uncovered carriers join the candidate set
+                    #         even while frontiers are still left, so "the table was clean, check the counter in
+                    #         this room" is reachable at all. The coarse grid is reused by the route ordering.
+                    # *****
+                    if self.route_mode == "rpt":
+                        self.route_anchor_viewpoints(scored_fr, grid, gi)
+                    if self.rect_on:
+                        self.rect_add_viewpoints(scored_fr)
+                    alarm = self.where.z < float(self.lifecycle["z_alarm"])
+                    if alarm and not self.z_alarmed:
+                        self.get_logger().warn(f"[HyLR][BELIEF] evidence Z_t={self.where.z:.3f} < z_alarm "
+                                               f"{self.lifecycle['z_alarm']}: the prior is contradicted "
+                                               f"(rooms {self.where.summary()['rooms']})")
+                    self.z_alarmed = alarm
                 scorer = self.anchor_gain
             out = evaluate_candidates(grid, gi, scored_fr, self.params, scorer, sem_context)
+            if self.rect_on and self.where is not None:       # 2026-12-14 WangZX: P3 L2 skips and E^
+                self.rect_candidates(out)
+            if self.route_mode == "rpt" and out.get("candidates"):
+                self.apply_route(out, fr, grid, gi)
+            if self.rect_on and self.where is not None:       # 2026-12-14 WangZX: L2/verify viewpoint first
+                self.rect_verify_first(out)
+            if getattr(self, "target_high", False):           # 2026-12-15 WangZX: look-up frames, high target
+                for c in out.get("candidates") or []:
+                    if "look_up_frames" not in c and isinstance(c.get("best_yaw"), (int, float)):
+                        c["look_up_frames"], c["look_up_deg"] = self.look_up["frames"], self.look_up["deg"]
             if self.viewpoint_request is not None:
                 out["viewpoint_request"] = self.viewpoint_request
             target_fields = self.sem_context.get("target_fields") or {}
@@ -1144,47 +2538,62 @@ def _node_class():
                            and row.get("label_similarity", 0.0) >= label_threshold
                            and all((row.get("evidence") or {}).get(key) for key in required_fields)]
                 passing.sort(key=lambda row: (row.get("distance_m") or 0.0, -row.get("lost_similarity", 0.0)))
-                passing = [row for row in passing if not self.disjoint_veto(row)]   # 2026-12-02 WangZX
-                found = passing[0] if passing else None
                 # *****
-                # Date: 2026-11-25
+                # Date: 2026-12-10
                 # Editor: WangZX
-                # Remark: Switch on and the template lists confusable classes: the nearest match must also pass a
-                #         VLM multiple choice on its crop (pending -> not found yet, rejected -> next match,
-                #         no crop / VLM error -> the old rule). One VLM call per object, cached.
+                # Remark: Lifecycle P1. reject_memory: a match in the reject set (by position) is skipped, so a
+                #         merge that renames a rejected object neither revives it nor costs a second VLM call;
+                #         veto and genuine VLM "no" verdicts are added to it. confirm evidence: the What belief
+                #         decides (evidence_confirm); confirm oneshot: the rule below, unchanged otherwise.
                 # *****
-                ok_rows = list(passing)
-                waiting = False
-                if self.anchor_gain is not None:
-                    ok_rows = []
-                    for row in passing:
-                        state = self.confirm_target(row)
-                        if state in ("accepted", "unavailable"):
-                            ok_rows.append(dict(row, confirm=state))
-                        elif state == "pending":
-                            waiting = True
-                            break
-                    found = ok_rows[0] if ok_rows else None
-                # 2026-12-03 WangZX: same-group candidates (see in_target_group), after the ordinary matches,
-                # nearest first, one VLM judgement at a time; only an explicit yes is accepted
+                if self.rejects is not None:
+                    passing = [row for row in passing if not self.rejects.contains(row)]
                 objectnav_cfg = self.task.get("objectnav") or {}
-                if not waiting and bool(objectnav_cfg.get("group_candidates", True)):
-                    group_threshold = float(objectnav_cfg.get("group_label_threshold", 0.6))
-                    taken = {r.get("object_id") for r in passing}
-                    attrs = [k for k in required_fields if k != "label"]
-                    group = sorted((row for row in current_matches
-                                    if row.get("object_id") not in taken
-                                    and row.get("label_similarity", 0.0) >= group_threshold
-                                    and all((row.get("evidence") or {}).get(k) for k in attrs)
-                                    and not self.disjoint_veto(row) and self.in_target_group(row)),
-                                   key=lambda row: row.get("distance_m") or 0.0)
-                    for row in group:
-                        state = self.judge_group(row)
-                        if state == "accepted":
-                            ok_rows.append(dict(row, confirm="group-yes"))
-                        elif state == "pending":
-                            break
+                if self.what is not None:
+                    ok_rows = self.evidence_confirm(current_matches, passing, required_fields, objectnav_cfg)
                     found = ok_rows[0] if ok_rows else None
+                else:
+                    passing = [row for row in passing if not self.disjoint_veto(row)]   # 2026-12-02 WangZX
+                    found = passing[0] if passing else None
+                    # *****
+                    # Date: 2026-11-25
+                    # Editor: WangZX
+                    # Remark: Switch on and the template lists confusable classes: the nearest match must also pass a
+                    #         VLM multiple choice on its crop (pending -> not found yet, rejected -> next match,
+                    #         no crop / VLM error -> the old rule). One VLM call per object, cached.
+                    # *****
+                    ok_rows = list(passing)
+                    waiting = False
+                    if self.anchor_gain is not None:
+                        ok_rows = []
+                        for row in passing:
+                            state = self.confirm_target(row)
+                            if state in ("accepted", "unavailable"):
+                                ok_rows.append(dict(row, confirm=state))
+                            elif state == "pending":
+                                waiting = True
+                                break
+                        found = ok_rows[0] if ok_rows else None
+                    # 2026-12-03 WangZX: same-group candidates (see in_target_group), after the ordinary matches,
+                    # nearest first, one VLM judgement at a time; only an explicit yes is accepted
+                    objectnav_cfg = self.task.get("objectnav") or {}
+                    if not waiting and bool(objectnav_cfg.get("group_candidates", True)):
+                        group_threshold = float(objectnav_cfg.get("group_label_threshold", 0.6))
+                        taken = {r.get("object_id") for r in passing}
+                        attrs = [k for k in required_fields if k != "label"]
+                        group = sorted((row for row in current_matches
+                                        if row.get("object_id") not in taken
+                                        and row.get("label_similarity", 0.0) >= group_threshold
+                                        and all((row.get("evidence") or {}).get(k) for k in attrs)
+                                        and not self.disjoint_veto(row) and self.in_target_group(row)),
+                                       key=lambda row: row.get("distance_m") or 0.0)
+                        for row in group:
+                            state = self.judge_group(row)
+                            if state == "accepted":
+                                ok_rows.append(dict(row, confirm="group-yes"))
+                            elif state == "pending":
+                                break
+                        found = ok_rows[0] if ok_rows else None
                 # *****
                 # Date: 2026-11-25
                 # Editor: WangZX
@@ -1201,6 +2610,11 @@ def _node_class():
                 #         matching_objects (every accepted match, with observation_stamp) feeds the controller's
                 #         approach and its arrival confirmation.
                 # *****
+                # 2026-12-10 WangZX: lifecycle P1 -- belief of every accepted match (None without the What belief)
+                if self.what is not None:
+                    for row in ok_rows:
+                        if row.get("belief") is None:
+                            row["belief"] = round(self.what.probability(self.what.lookup(row)), 3)
                 out["matching_objects"] = ok_rows
                 # *****
                 # Date: 2026-12-03
@@ -1227,6 +2641,18 @@ def _node_class():
                 out["found_object"] = found
                 if found is not None:
                     self.last_found = found            # 2026-11-27 WangZX: evidence for the write-back
+                    # 2026-12-10 WangZX: lifecycle P0/P1 -- the found decision and its evidence into the record
+                    self.record.set("found", {
+                        "object_id": found.get("object_id"), "label": found.get("label"),
+                        "distance_m": found.get("distance_m"), "lost_similarity": found.get("lost_similarity"),
+                        "label_similarity": found.get("label_similarity"), "belief": found.get("belief"),
+                        "confirm": found.get("confirm"),
+                        "what": [{"label": i["label"], "p": round(self.what.probability(i), 3),
+                                  "state": i["state"], "kind": i["kind"], "vlm": i["vlm"],
+                                  "size": i.get("size")}
+                                 for i in sorted(self.what.items, key=lambda x: -x["l"])[:8]]
+                        if self.what is not None else None})
+                    self.record.set("rejects", self.rejects.summary() if self.rejects is not None else None)
             # *****
             # Date: 2026-11-25
             # Editor: WangZX
@@ -1244,6 +2670,7 @@ def _node_class():
                     "b0_source": a.get("b0_source"), "sun_prior": a.get("sun_prior"),   # 2026-12-02 WangZX
                     # 2026-11-26 WangZX: init wall time and the mode L steps (dashboard COMPUTATION panel)
                     "init_s": a.get("latency_s"), "timing": a.get("timing"),
+                    "deferred_l": a.get("deferred_l"),            # 2026-12-14 WangZX: pending / applied / failed
                     # 2026-11-27 WangZX: how S is scored (template anchor_mode), template origin and experience
                     "anchor_mode": (self.anchor_gain and ("region" if self.anchor_gain.region_mode else "surface"))
                     or (a.get("template") or {}).get("anchor_mode"),
@@ -1257,7 +2684,29 @@ def _node_class():
                     "checked": sorted(self.anchor_gain.checked) if self.anchor_gain else [],
                     "checked_rooms": sorted(self.anchor_gain.checked_rooms) if self.anchor_gain else [],
                     "rooms": dict(self.anchor_gain.rooms) if self.anchor_gain else {},
-                    "confirm": self.confirm}
+                    "confirm": self.confirm,
+                    # *****
+                    # Date: 2026-12-10
+                    # Editor: WangZX
+                    # Remark: Lifecycle P1 posteriors for the BEV / replay / episode record: Where belief (Z_t,
+                    #         room-type posterior, top anchors with coverage), What belief (top candidates) and
+                    #         the reject set. None when the phase is off.
+                    # *****
+                    # 2026-12-10 WangZX: each part is optional -- the reject set exists from the start while the
+                    # Where belief only after the anchor initialisation; calling summary() unguarded raised
+                    # AttributeError and killed the whole ranking (run 20261210_130547, twice at startup)
+                    "belief": ({"where": self.where.summary() if self.where is not None else None,
+                                "what": self.what.summary() if self.what is not None else None,
+                                "rejects": self.rejects.summary() if self.rejects is not None else None}
+                               if (self.where is not None or self.what is not None or self.rejects is not None)
+                               else None)}
+                if self.rect_on:              # 2026-12-14 WangZX: lifecycle P3 state for the anchor panel
+                    out["anchor"]["rectify"] = {"status": self.rect_status, "recent": self.rect_log[-5:],
+                                                "llm_calls": self.rect_llm_calls}
+                if self.where is not None:
+                    self.record.set("belief", self.where.summary())
+                self.record.set("rooms", {str(k): v for k, v in (self.room_labels or {}).items()})
+                self.record.flush()
             best = out["candidates"][0] if out["candidates"] else None
             if best and self.params.get("w_sem", 0.0):
                 best_label = "V" if best.get("source") in {"pose_graph_view", "sampled_view"} else "F"
@@ -1281,11 +2730,13 @@ def _node_class():
             arr.markers.append(clear)
             gold = ColorRGBA(r=1.0, g=0.8, b=0.1, a=1.0)
             white = ColorRGBA(r=0.95, g=0.95, b=0.95, a=0.95)
-            for c in out["candidates"]:
+            for k, c in enumerate(out["candidates"]):
                 best = c["rank"] == 0
                 t = Marker()
                 t.header.frame_id, t.header.stamp = self.world, stamp
-                t.ns, t.id, t.type, t.action = "candidate_gain", c["id"], Marker.TEXT_VIEW_FACING, Marker.ADD
+                # 2026-12-15 WangZX: Marker.id must be an int; rectify/verify candidates carry "R0"/"V0" ids
+                mid = c["id"] if isinstance(c.get("id"), int) else 10000 + k
+                t.ns, t.id, t.type, t.action = "candidate_gain", mid, Marker.TEXT_VIEW_FACING, Marker.ADD
                 t.pose.position.x, t.pose.position.y, t.pose.position.z = c["viewpoint"][0], c["viewpoint"][1], 0.7
                 t.pose.orientation.w = 1.0
                 t.scale.z = 0.22 if best else 0.16

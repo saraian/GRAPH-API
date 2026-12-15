@@ -49,6 +49,8 @@ class FoundAnchorAligner:
         self._iri = {}                          # aligned class local name -> class IRI
         self._disjoint = {}
         self._groups = None                     # confusability groups: list of sets of class IRIs
+        self._gate = None                       # 2026-12-14 WangZX: found.admission.Gate for size_envelopes
+        self._size_cache = {}                   # 2026-12-14 WangZX: label -> envelopes | None
 
     # *****
     # Date: 2026-12-02
@@ -68,6 +70,46 @@ class FoundAnchorAligner:
             return None
         env = self._dims.envelope(str(name))
         return dict(env) if env else None
+
+    # *****
+    # Date: 2026-12-14
+    # Editor: WangZX
+    # Remark: size_envelopes(label): the measured envelopes FOUND's admission gate would judge an object of
+    #         this class against -- found.admission.Gate's same-concept keys (most specific key, then the
+    #         curated aliases with support; FITS-ANY), each with support >= the gate's min_support. Used by the
+    #         target-confirmation size check (info_gain_node, hylr_belief.size_check); FOUND's global admission
+    #         filter is not installed. [] = the class has no usable envelope, None = FOUND unavailable. The
+    #         gate is built once with an empty room table (the room prior is not used here) and this adapter's
+    #         ontology aligner, so no second model is loaded.
+    # *****
+    def size_envelopes(self, label):
+        key = str(label or "").strip().lower()
+        if not key:
+            return []
+        if key in self._size_cache:
+            return self._size_cache[key]
+        try:
+            gate = self._gate
+            if gate is None:
+                from found.admission import Gate
+                if not self._dims:
+                    from found.dims import DimensionDB
+                    self._dims = DimensionDB()
+                gate = self._gate = Gate(db=self._dims, aligner=self.inner,
+                                         rooms={"compat": {}, "scenes": {}})
+            res = self.inner.align(label)
+            out = []
+            if getattr(res, "placed", False) and getattr(res, "aligned", None):
+                for k in gate._same_concept_keys(res.aligned):
+                    env = self._dims.envelope(k) if k else None
+                    n = self._dims.support(k) if k else 0
+                    if env and n >= gate.min_support:
+                        out.append({"key": str(k), "n": int(n), "class": str(res.aligned),
+                                    **{a: [float(v) for v in env[a]] for a in ("small", "mid", "large")}})
+        except Exception:                       # noqa: BLE001 - FOUND unavailable: the check abstains
+            out = None
+        self._size_cache[key] = out
+        return out
 
     def aligned_class(self, label):
         key = str(label or "").strip().lower()

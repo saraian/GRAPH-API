@@ -1788,11 +1788,18 @@ fi
 # The ports are already environment-driven and must also differ per pipeline:
 # FEED_PORT (7799), FEED_CTRL_PORT (7790), BRIDGE_PORT (8081).
 #
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: HyLR lifecycle -- forward the long-term memory location / write gate (OVON runner --memory,
+#         --memory-freeze) into the ROS stack; without them the nodes fell back to /ws/anchor_cache.
+# *****
 # NO COMMENT LINES INSIDE THIS COMMAND. Every line below is joined by a trailing backslash, so
 # a "#" line here is not a comment -- docker receives "#" and each following word as ARGUMENTS.
 # `bash -n` accepts it, because it is valid syntax; only the run fails. Done once, 2026-09-11.
 docker run --name "${GRAPH_API_CONTAINER_NAME:-graphapi_live}" --rm --init --label "graphapi.operation=${GRAPHAPI_OPERATION_ID:-legacy}" --entrypoint bash --gpus "${GRAPH_API_GPUS:-all}" --network=host \
   -e OPENAI_API_KEY -e GEMINI_API_KEY -e GOOGLE_API_KEY -e CFG_NAME -e PERCEPTION_EXECUTABLE -e MODAL_PERCEPTION_URL -e PERCEPTION_DEBUG \
+  -e GRAPH_API_MEMORY_DIR -e GRAPH_API_MEMORY_WRITE \
   -e GRAPH_API_RUN_ID -e FEED_GT_SEMANTIC -e FEED_GT_BBOX -e FEED_GT_BBOX_ALL_FLOORS -e ROS_DOMAIN_ID \
   -e GA493_REPLAY_CAPTURE_DIR -e GA493_REPLAY_CAPTURE_MAX_CYCLES -e GA493_REPLAY_CAPTURE_MAX_BYTES \
   -e FRAME_QUEUE_MAX -e SCAN_COMPLETE_TOPIC -e SCAN_MERGE_SETTLE_S -e MOTION_POSITION_THRESHOLD \

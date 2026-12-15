@@ -945,6 +945,12 @@
              ***** -->
         <div class="hud-stat-badge" id="badgeTask"><i data-lucide="target" style="width:13px;height:13px;"></i> CURRENT TASK: <b id="statTask" style="color:#facc15;">&mdash;</b></div>
         <!-- *****
+             Date: 2026-12-15
+             Editor: WangZX
+             Remark: Current scene badge (e.g. hm3d_00861), filled from /health "task.scene", shown in yellow.
+             ***** -->
+        <div class="hud-stat-badge" id="badgeScene"><i data-lucide="map" style="width:13px;height:13px;"></i> SCENE: <b id="statScene" style="color:#facc15;">&mdash;</b></div>
+        <!-- *****
              Date: 2026-11-20
              Editor: WangZX
              Remark: Current VLM model badge, filled from /health "vlm" and shown in yellow.
@@ -955,10 +961,12 @@
         <div class="hud-stat-badge"><i data-lucide="box" style="width:13px;height:13px;"></i> OBJECTS: <b id="statNodes">0</b></div>
         <div class="hud-stat-badge"><i data-lucide="share-2" style="width:13px;height:13px;"></i> EDGES: <b id="statEdges">0</b></div>
         <div id="pipelineStatusBadges" style="display:flex; gap:6px; align-items:center;">
-          <div class="hud-stat-badge" id="badgeFeed"><i data-lucide="video" style="width:12px;height:12px;"></i> FEED: <b style="color:#eab308;">CHECKING</b></div>
-          <div class="hud-stat-badge" id="badgeBridge"><i data-lucide="network" style="width:12px;height:12px;"></i> BRIDGE: <b style="color:#eab308;">CHECKING</b></div>
-          <div class="hud-stat-badge" id="badgePerception"><i data-lucide="eye" style="width:12px;height:12px;"></i> PERCEPTION: <b style="color:#eab308;">CHECKING</b></div>
-          <div class="hud-stat-badge" id="badgeObjManager"><i data-lucide="database" style="width:12px;height:12px;"></i> OBJ MGR: <b style="color:#eab308;">CHECKING</b></div>
+          <!-- *****
+               Date: 2026-12-15
+               Editor: WangZX
+               Remark: FEED / BRIDGE / PERCEPTION / OBJ MGR status badges removed from the header.
+                       Component health still drives the offline overlay (see presentViewerMode).
+               ***** -->
           <!-- RVIZ LIVES WITH THE LIVE STACK (owner 2026-09-11), not in the menu. It starts a
                viewer on the SERVER's display against the running bridge, so it means nothing
                on a page that is not showing a run -- which is where the menu put it. Hidden
@@ -1660,6 +1668,11 @@
             <input id="bevShowDoorways" type="checkbox" checked onchange="drawBEV(lastBEVData);">
             <span style="color:#fb7185;font-weight:700;">Doorways</span>
           </label>
+          <!-- 2026-12-10 WangZX: lifecycle P2 -- full RPT* route overlay, off by default (planned leg only) -->
+          <label style="display:flex;align-items:center;gap:8px;color:#e2e8f0;font-size:0.78rem;">
+            <input id="bevShowRoute" type="checkbox" onchange="drawBEV(lastBEVData);">
+            <span style="color:#8b5cf6;font-weight:700;">RPT* route</span>
+          </label>
           <!-- The IN / OUT / RESET row lived here. Zoom is now on the map itself:
                wheel about the cursor, drag to pan, double-click to zoom, and a +/-
                cluster pinned in the canvas corner. Those buttons also never redrew
@@ -2242,9 +2255,15 @@
       const offline = [];
       Object.entries(badgeMap).forEach(([key, id]) => {
         const badge = document.getElementById(id);
-        const value = badge ? badge.querySelector('b') : null;
-        if (!value) return;
         const comp = viewerPresentationState.components && viewerPresentationState.components[key];
+        // 2026-12-15 WangZX: the header badges are gone; offline components still feed the overlay
+        if (!badge) {
+          if (mode === 'live' && state === 'live-connected' && comp && comp.enabled !== false && !comp.active)
+            offline.push(`${comp.name || key}: ${comp.details || 'offline'}`);
+          return;
+        }
+        const value = badge.querySelector('b');
+        if (!value) return;
         if (mode === 'replay') {
           value.textContent = 'NOT USED';
           value.style.color = '#94a3b8';
@@ -2340,6 +2359,9 @@
             const mode = task.mode || '\u2014';
             taskEl.textContent = (mode === 'ObjectNav' && task.target) ? `${mode} (${task.target})` : mode;
           }
+          // 2026-12-15 WangZX: scene id beside the task (textContent: run metadata text)
+          const sceneEl = document.getElementById('statScene');
+          if (sceneEl) sceneEl.textContent = (data.task && data.task.scene) || '\u2014';
           // 2026-11-26 WangZX: the same target in the expanded BEV side panel (textContent: user-given text)
           {
             const task = data.task || {};
@@ -2436,9 +2458,15 @@
                                           'frontier', 'feed'] };
     const KEY_LOG_RULES = [
       // 2026-12-03 WangZX: the target was found and the robot heads to it (or reached / gave it up)
+      // 2026-12-14 WangZX: lifecycle P3 -- anomaly class (MONITOR L1-L4) and the rectification chosen (RECTIFY:
+      // action, M_E reuse / ladder position, outcome, escalation); L1 from the controller, L2-L4 from info_gain
+      ['controller', 'RECOV', /\[HyLR\]\[(MONITOR|RECTIFY)\]/],
+      ['info_gain', 'RECOV', /\[HyLR\]\[(MONITOR|RECTIFY)\]/],
       ['controller', '\u2605 GOAL', /ObjectNav: (TARGET FOUND|reached|gave up|heading (directly|toward))/],
       ['controller', 'CTRL', /auto goto ->|: driver (nav2|primitive)|ObjectNav: (approaching|reached|looking)|blacklisted|refused|updating goal to|continuing with the grid planner|aborting the task|abort |holding up to|anchor (ready|failed|still)|pursu|giving up|given up|direct leg/],
-      ['info_gain', 'ANCHOR', /\[HyLR\]\[(TASK|ALIGN|TEMPLATE|PRIOR|INIT|STATE|FOUND|CONFIRM|VETO|LEARN)\]/],
+      // 2026-12-10 WangZX: lifecycle P0/P1 -- memory directory / write gate, where-belief Z_t alarm, rejected
+      // objects (VLM no, veto, given up) and write-back decisions
+      ['info_gain', 'ANCHOR', /\[HyLR\]\[(TASK|ALIGN|TEMPLATE|PRIOR|INIT|STATE|FOUND|LLM|CONFIRM|SIZE|VETO|LEARN|MEMORY|BELIEF|REJECT)\]/],   // 2026-12-14 WangZX: + SIZE, + LLM (Prompt B timing)
       ['info_gain', 'TARGET', /ObjectNav target in the scene graph/],
       ['feed', 'FEED', /TASK goto #\d+ \(|arrived at heading|turn frames; dwell|TASK goto (unreachable|timeout|refused)|goto refused|: driver \S+ -> |task_done|abort|TASK .*(ended|complete|failed)/],
       ['perception', 'VLM', /Unified VLM scene analysis|unified scene call FAILED/],
@@ -3836,7 +3864,7 @@
         hud.textContent = a.state !== 'ready' ? `ANCHOR: ${initText}`
           : `ANCHOR ${a.mode || '?'}·${a.how || '?'} | ${String(a.anchor_mode || '?').toUpperCase()}`
             + ` | LLM ${a.llm_calls ?? 0}`
-            + (lead ? ` | ${lead.region_type} ${Number(lead.b0).toFixed(2)}` : '');
+            + (lead ? ` | ${lead.region_type} ${Number(((a.belief || {}).where || {}).rooms?.[lead.region_type] ?? lead.b0).toFixed(2)}` : '');
         hud.title = hud.textContent;
       }
       body.replaceChildren();
@@ -3855,17 +3883,92 @@
         body.appendChild(el('div', 'ap-head ap-scoring', `S scoring: ${String(a.anchor_mode).toUpperCase()}`));
       }
       if (a.reason) body.appendChild(el('div', 'ap-head ap-warn', a.reason));
+      // *****
+      // Date: 2026-12-10
+      // Editor: WangZX
+      // Remark: HyLR lifecycle P1 fields (anchor.belief of /exploration/candidates): evidence Z_t with its alarm,
+      //         the room-type posterior, the strongest remaining anchors with their coverage, the undecided
+      //         candidates of the What belief and the rejected objects. Empty unless the lifecycle phase is on.
+      // *****
+      const bel = a.belief;
+      if (bel && typeof bel === 'object') {
+        const w = bel.where || {};
+        if (w.z != null) {
+          body.appendChild(el('div', 'ap-head' + (w.z_alarm ? ' ap-warn' : ''),
+            `Z_t ${Number(w.z).toFixed(3)}${w.z_alarm ? ' !prior contradicted' : ''}`
+            + ` · unexplored ${Number(w.unexplored || 0).toFixed(2)}`
+            + ` · carriers ${w.carriers || 0} (${w.covered || 0} covered)`));
+        }
+        (w.top_anchors || []).filter(x => Number(x.p) > 0.001).slice(0, 3).forEach(x => {
+          body.appendChild(el('div', 'ap-anc', `${x.carrier} p=${Number(x.p).toFixed(3)} c=${Number(x.c).toFixed(2)}`
+            + (x.room ? ` ${x.room}` : '')));
+        });
+        const undecided = (bel.what || []).filter(x => x.state === 'candidate').slice(0, 3);
+        if (undecided.length) {
+          body.appendChild(el('div', 'ap-anc',
+            'undecided: ' + undecided.map(x => `${x.label} ${Number(x.p).toFixed(2)}`).join(' · ')));
+        }
+        const rej = bel.rejects || [];
+        if (rej.length) {
+          body.appendChild(el('div', 'ap-head ap-warn',
+            `rejected ${rej.length}: ` + rej.slice(0, 3).map(r => `${r.label} (${r.reason})`).join('; ')));
+        }
+      }
+      // *****
+      // Date: 2026-12-14
+      // Editor: WangZX
+      // Remark: HyLR lifecycle P3 (anchor.rectify): the last anomaly class and the rectification in flight or
+      //         its outcome. The full sequence is in the KEY log (RECOV lines).
+      // *****
+      const rect = a.rectify;
+      if (rect && typeof rect === 'object') {
+        const st = rect.status;
+        const last = (rect.recent || []).filter(x => x.kind === 'monitor').slice(-1)[0];
+        if (last) {
+          body.appendChild(el('div', 'ap-head ap-warn', `anomaly ${last.level}/${last.type}: ${last.cause}`));
+        }
+        if (st && st.action) {
+          const state = st.active ? 'running' : (st.outcome || 'done');
+          body.appendChild(el('div', 'ap-anc', `rectify ${st.level} -> ${st.action} (${state}) [${st.how}]`
+            + (rect.llm_calls ? ` · LLM ${rect.llm_calls}` : '')));
+        } else if (st && st.how === 'exhausted') {
+          body.appendChild(el('div', 'ap-anc', `rectify ${st.level} exhausted`));
+        } else if (st && st.how === 'hold') {
+          // 2026-12-14 WangZX: ladder exhausted but nothing ran and failed -> no escalation
+          body.appendChild(el('div', 'ap-anc', `rectify ${st.level} hold (no action ran and failed, no escalation)`));
+        }
+      }
+      // *****
+      // Date: 2026-12-10
+      // Editor: WangZX
+      // Remark: Lifecycle P1: with the Where belief on, every hypothesis row shows "b0 -> b_t" and its bar is the
+      //         posterior b_t (refreshed with each candidates message); a thin tick marks the initial b0. Without
+      //         the belief (belief hard) the row and bar are b0 as before.
+      // *****
+      const postRooms = (bel && bel.where && bel.where.rooms && typeof bel.where.rooms === 'object')
+        ? bel.where.rooms : null;
       hyps.forEach(h => {
         const box = el('div', 'ap-hyp');
         const inst = byType[h.region_type] || [];
         const done = inst.length > 0 && inst.every(r => checkedRooms.has(r));
         const row = el('div', 'ap-row' + (done ? ' ap-done' : ''));
         row.appendChild(el('span', '', `${h.hid} ${h.region_type}` + (inst.length ? ` [${inst.join(',')}]` : '')));
-        row.appendChild(el('span', '', Number(h.b0).toFixed(2)));
+        const b0 = Number(h.b0);
+        const bt = postRooms && postRooms[h.region_type] != null ? Number(postRooms[h.region_type]) : null;
+        row.appendChild(el('span', '', bt == null ? b0.toFixed(2) : `${b0.toFixed(2)} → ${bt.toFixed(2)}`));
         box.appendChild(row);
         const bar = el('div', 'ap-bar'); const fill = el('i');
-        fill.style.width = Math.max(0, Math.min(100, Number(h.b0) * 100)) + '%';
-        bar.appendChild(fill); box.appendChild(bar);
+        fill.style.width = Math.max(0, Math.min(100, (bt == null ? b0 : bt) * 100)) + '%';
+        bar.appendChild(fill);
+        if (bt != null) {
+          bar.style.position = 'relative';
+          const tick = el('span', '');
+          tick.title = `initial b0 ${b0.toFixed(2)}`;
+          tick.style.cssText = 'position:absolute;top:-2px;bottom:-2px;width:2px;background:#e2e8f0;opacity:.8;left:'
+            + Math.max(0, Math.min(100, b0 * 100)) + '%';
+          bar.appendChild(tick);
+        }
+        box.appendChild(bar);
         (h.anchors || []).slice(0, 3).forEach(x => {
           box.appendChild(el('div', 'ap-anc', `${x[1]} ${x[0]} ${Number(x[2]).toFixed(2)}`));
         });
@@ -4273,6 +4376,57 @@
         ctx.strokeStyle = '#22c55e';
         ctx.lineWidth = 2.8;
         tracePlan(); ctx.stroke();
+        ctx.restore();
+      }
+
+      // *****
+      // Date: 2026-12-10
+      // Editor: WangZX
+      // Remark: Lifecycle P2 -- full RPT* route from info_gain_node (payload `route`: path + waypoints +
+      //         per-vertex order). The goto path above is only the leg the executor drives right now; this is
+      //         the whole planned order, so a reader can see WHY the first vertex was chosen (nearest, highest
+      //         probability, or the one that keeps the rest of the route cheap). Dashed violet, numbered
+      //         waypoints, first vertex ringed.
+      // *****
+      if (document.getElementById('bevShowRoute')?.checked === true
+          && data.route && Array.isArray(data.route.path) && data.route.path.length > 1) {
+        const rp = data.route.path;
+        const traceRoute = () => {
+          ctx.beginPath();
+          rp.forEach((pt, i) => {
+            const px = cx + (pt[0] - ax) * scale;
+            const py = cy + (pt[1] - az) * scale;
+            if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          });
+        };
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 4.2;
+        traceRoute(); ctx.stroke();
+        ctx.strokeStyle = '#8b5cf6';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([3, 4]);
+        traceRoute(); ctx.stroke();
+        ctx.setLineDash([]);
+        if (Array.isArray(data.route.waypoints)) {
+          data.route.waypoints.forEach((pt, i) => {
+            const px = cx + (pt[0] - ax) * scale;
+            const py = cy + (pt[1] - az) * scale;
+            ctx.beginPath();
+            ctx.arc(px, py, i === 0 ? 7 : 5.5, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.fill();
+            ctx.strokeStyle = '#8b5cf6';
+            ctx.lineWidth = i === 0 ? 2.4 : 1.6;
+            ctx.stroke();
+            ctx.fillStyle = '#4c1d95';
+            ctx.font = 'bold 8px system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(i + 1), px, py);
+          });
+        }
         ctx.restore();
       }
 

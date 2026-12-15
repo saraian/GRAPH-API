@@ -94,6 +94,7 @@ class RosBEV:
         # Remark: Also follow info_gain_node's candidate ranking (gain, utility, best candidate) for the BEV overlay.
         # *****
         self.candidates = None
+        self.route = None                          # 2026-12-10 WangZX: lifecycle P2 route overlay
         self.best_candidate = None
         self.candidates_received = None
         self.objectnav_found = None
@@ -160,12 +161,15 @@ class RosBEV:
             best = data.get('best_id')
             found = data.get('found_object') if data.get('target_found') else None
             anchor = data.get('anchor')        # 2026-12-01 WangZX: anchor summary for the BEV panel
+            # 2026-12-10 WangZX: lifecycle P2 -- full RPT* route (path + waypoints) for the BEV overlay
+            route = data.get('route') if isinstance(data.get('route'), dict) else None
         except (ValueError, AttributeError):
             return
         with self.lock:
             self.candidates = items
             self.best_candidate = best
             self.anchor = anchor if isinstance(anchor, dict) else None
+            self.route = route
             self.candidates_received = time.monotonic()
             # Keep the success marker latched for the rest of this run, even after the
             # task_done request stops frontier scoring and no more candidate messages arrive.
@@ -228,6 +232,7 @@ class RosBEV:
                     'candidates_age_s': c_age,
                     'objectnav_found': self.objectnav_found,
                     'anchor': self.anchor,          # 2026-12-01 WangZX: BEV anchor panel (None when disabled)
+                    'route': getattr(self, 'route', None),   # 2026-12-10 WangZX: lifecycle P2 route overlay
                     # *****
                     # Date: 2026-11-22
                     # Editor: WangZX

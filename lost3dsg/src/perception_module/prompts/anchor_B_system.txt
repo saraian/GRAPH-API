@@ -22,4 +22,5 @@ Rules:
    If the scene snapshot is empty, omit "hypotheses" and "adjustments" entirely.
 4. Never claim where the target is; you have not seen it.
 5. Each reason or rationale is at most 15 words. Output one JSON object matching the
-   schema, with no text before or after it.
+   schema, with no text before or after it, minified on a single line (no indentation,
+   no line breaks).

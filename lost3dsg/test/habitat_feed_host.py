@@ -915,7 +915,9 @@ class CtrlHandler(BaseHTTPRequestHandler):
             act = q.get("act") or q.get("action") or ""
             # 2026-12-03 WangZX: + yaw (ObjectNav heading mode); it was dropped here, so a heading goto fell back
             # to an in-place scan of `amount` frames, always counter-clockwise
-            params = {k: float(q[k]) for k in ("x", "y", "z", "amount", "yaw") if q.get(k)}
+            # 2026-12-15 WangZX: + look_up (frames) and look_up_deg (pitch of those frames)
+            params = {k: float(q[k]) for k in ("x", "y", "z", "amount", "yaw", "look_up", "look_up_deg")
+                      if q.get(k)}
             # `resume` stays a string: it is a flag, and float("0") would make "false" raise.
             if q.get("resume") is not None:
                 params["resume"] = q["resume"]
@@ -1920,6 +1922,45 @@ MOVERS = {"navigate": _move_navigate, "teleport": _move_teleport,
           "follower": _move_navigate, "straight": _move_navigate}
 
 
+# *****
+# Date: 2026-12-15
+# Editor: WangZX
+# Remark: Live camera pitch. set_sensor_pitch rotates every sensor node (rgb, depth, semantic together), the
+#         only way to change the pitch after make_sim. live_pitch_deg is the pitch the NEXT rendered frame
+#         has: the tour's tilt when one is applied, else the configured CAMERA_PITCH_DEG. The exported
+#         camera pose uses it, so a tilted frame is projected with the pitch it was rendered at.
+#         look_up_step is one frame of a heading goto's dwell with look-up frames after it:
+#           dwell_left > 0 -> "dwell" (base pitch, standing still)
+#           look_left  > 0 -> "tilt" (raise now) or "hold" (stay raised)
+#           otherwise      -> "restore" (back to the base pitch) or "done"; the goto ends on either.
+# *****
+def set_sensor_pitch(sim, deg):
+    import magnum as mn
+    for sensor in sim.get_agent(0)._sensors.values():
+        sensor.node.rotation = mn.Quaternion.rotation(
+            mn.Rad(math.radians(float(deg))), mn.Vector3.x_axis())
+
+
+def live_pitch_deg(tour, base_deg=None):
+    base = CAMERA_PITCH_DEG if base_deg is None else float(base_deg)
+    for attr in ("tilt_now", "_tilt_now"):
+        value = getattr(tour, attr, None)
+        if value is not None:
+            return float(value)
+    return base
+
+
+def look_up_step(dwell_left, look_left, tilted):
+    """-> (action, dwell_left, look_left); action dwell | tilt | hold | restore | done."""
+    if dwell_left > 0:
+        dwell_left -= 1
+        if dwell_left > 0 or look_left > 0:
+            return "dwell", dwell_left, look_left
+    elif look_left > 0:
+        return ("hold" if tilted else "tilt"), dwell_left, look_left - 1
+    return ("restore" if tilted else "done"), dwell_left, look_left
+
+
 def _tour_activity(tour):
     """-> "scan", "travel" or "done": what the agent is doing in THIS frame.
 
@@ -2096,10 +2137,7 @@ class ScheduledTour:
         if self._tilt_now == deg:
             return True
         try:
-            import magnum as mn
-            for sensor in self.sim.get_agent(0)._sensors.values():
-                sensor.node.rotation = mn.Quaternion.rotation(
-                    mn.Rad(math.radians(float(deg))), mn.Vector3.x_axis())
+            set_sensor_pitch(self.sim, deg)          # 2026-12-15 WangZX: shared with TaskExecutor
             self._tilt_now = deg
             return True
         except Exception as exc:
@@ -2301,6 +2339,9 @@ class RevisitState:
         self.yaw = None
         self.turned = False
         self.turn_frames = 0
+        # 2026-12-15 WangZX: look-up frames after a heading dwell (camera raised to look_up_deg)
+        self.look_up_left = 0
+        self.look_up_deg = None
 
     def status(self):
         return {"phase": self.phase, "target_ros": list(self.target_ros),
@@ -2309,7 +2350,8 @@ class RevisitState:
                 "retrace": self.retrace,
                 "arrival_stamp": self.arrival_stamp,
                 "resume": self.resume, "snap_distance_m": round(self.snap_distance_m, 3),
-                "seq": self.seq, "yaw": self.yaw}
+                "seq": self.seq, "yaw": self.yaw,
+                "look_up_left": self.look_up_left}       # 2026-12-15 WangZX
 
 
 # *****
@@ -2362,6 +2404,8 @@ class TaskExecutor:
         #         the stuck / path-wait bookkeeping of the travelling goto.
         # *****
         self.goto_seq = 0
+        self.tilt_now = None          # 2026-12-15 WangZX: applied look-up pitch (None = CAMERA_PITCH_DEG)
+        self.tilt_warned = False
         self.path_ros = []
         self.path_partial = False
         self.path_seen_at = None
@@ -2384,6 +2428,28 @@ class TaskExecutor:
         if guard is not None:
             guard.reanchor(self.floor_y)
 
+    # *****
+    # Date: 2026-12-15
+    # Editor: WangZX
+    # Remark: Raise the camera to `deg` (look-up frames) or, with None, put it back to CAMERA_PITCH_DEG. A tilt
+    #         the simulator refuses is said once and leaves the base pitch, so the pose stays truthful.
+    # *****
+    def _tilt(self, deg):
+        want = None if deg is None else float(deg)
+        if want == self.tilt_now:
+            return want is not None
+        try:
+            set_sensor_pitch(self.sim, CAMERA_PITCH_DEG if want is None else want)
+            self.tilt_now = want
+            return True
+        except Exception as exc:
+            self.tilt_now = None
+            if not self.tilt_warned:
+                self.tilt_warned = True
+                print(f"[feed] look-up tilt {deg} REFUSED ({type(exc).__name__}: {exc}); "
+                      "goto dwells stay at the base pitch", flush=True)
+            return False
+
     def _refuse(self, target_ros, detail):
         self.revisits_requested += 1
         self.revisits_failed += 1
@@ -2392,6 +2458,8 @@ class TaskExecutor:
         print(f"[feed] goto refused: {detail}", flush=True)
 
     def start_revisit(self, target_hab, target_ros, scan_frames, resume, snap_distance_m=0.0):
+        if self.tilt_now is not None:
+            self._tilt(None)          # 2026-12-15 WangZX: a new goto starts at the base pitch
         if self.house_done:
             return self._refuse(target_ros, "the task has ended")
         # *****
@@ -2604,6 +2672,8 @@ class TaskExecutor:
         if self.executor in ("nav2", "hybrid"):
             self.nav2_twist = (0.0, 0.0)
         if self.house_done or r is None:
+            if self.tilt_now is not None:
+                self._tilt(None)        # 2026-12-15 WangZX: idle / ended at the base pitch
             return                      # idle: stand still, frames keep shipping
         if r.phase == RevisitState.TRAVEL:
             # *****
@@ -2661,6 +2731,7 @@ class TaskExecutor:
             scan.phase = RevisitState.SCAN
             scan.retrace = getattr(r, "retrace", False)
             scan.yaw = r.yaw
+            scan.look_up_left, scan.look_up_deg = r.look_up_left, r.look_up_deg    # 2026-12-15 WangZX
             scan.arrival_stamp = r.arrival_stamp
             scan.frames_travelled = self.leg["frames"]
             self.scan_left = r.scan_frames
@@ -2688,7 +2759,26 @@ class TaskExecutor:
                     return
                 r.turned = True
                 print(f"[feed] TASK goto #{r.seq}: heading {math.degrees(r.yaw):.0f} deg after "
-                      f"{r.turn_frames} turn frames; dwell {self.scan_left} frames", flush=True)
+                      f"{r.turn_frames} turn frames; dwell {self.scan_left} frames"
+                      + (f", then {r.look_up_left} look-up frames at {r.look_up_deg:+.0f} deg"
+                         if r.look_up_left > 0 else ""), flush=True)
+            # *****
+            # Date: 2026-12-15
+            # Editor: WangZX
+            # Remark: Look-up frames after the dwell (look_up_step); the goto ends back at the base pitch.
+            # *****
+            if r.look_up_left > 0 or self.tilt_now is not None:
+                act, self.scan_left, r.look_up_left = look_up_step(self.scan_left, r.look_up_left,
+                                                                   self.tilt_now is not None)
+                r.scan_left = self.scan_left
+                if act == "tilt" and not self._tilt(r.look_up_deg):
+                    r.look_up_left = 0
+                elif act == "restore":
+                    self._tilt(None)
+                if act in ("dwell", "tilt", "hold"):
+                    return
+                self._finish(r)
+                return
         else:
             agent.act("turn_left")
         self.scan_left -= 1
@@ -2700,6 +2790,7 @@ class TaskExecutor:
                                        r.partial_scan_count)
                 resumed.frames_travelled = r.frames_travelled
                 resumed.yaw = r.yaw
+                resumed.look_up_left, resumed.look_up_deg = r.look_up_left, r.look_up_deg   # 2026-12-15 WangZX
                 self.leg = {"frames": 0}
                 self.path_ros = []
                 self.path_partial = False
@@ -3163,6 +3254,20 @@ def main(sim=None, session_context=None, runtime=None):
                 revisit.yaw = yaw if math.isfinite(yaw) else None
             except (TypeError, ValueError):
                 revisit.yaw = None
+        # *****
+        # Date: 2026-12-15
+        # Editor: WangZX
+        # Remark: Look-up frames after a heading dwell: `look_up` frames at `look_up_deg` (default +10, bounded to
+        #         [-60, 45], the head-tilt range of a TIAGo-like robot), then back to the base pitch.
+        # *****
+        if revisit is not None and revisit.yaw is not None and p.get("look_up"):
+            try:
+                frames = max(0, min(30, int(float(p.get("look_up")))))
+                deg = float(p.get("look_up_deg", 10.0))
+                if frames and math.isfinite(deg):
+                    revisit.look_up_left, revisit.look_up_deg = frames, max(-60.0, min(45.0, deg))
+            except (TypeError, ValueError):
+                pass
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -3475,7 +3580,7 @@ def main(sim=None, session_context=None, runtime=None):
         # Some Habitat builds expose the rendered sensor orientation in the image but
         # report only the agent orientation in sensor_states. Carry the configured
         # sensor pitch explicitly so the relay publishes the same pose that was rendered.
-        pitch = math.radians(CAMERA_PITCH_DEG)
+        pitch = math.radians(live_pitch_deg(tour))   # 2026-12-15 WangZX: the pitch this frame was rendered at
         sensor_pitch_hab = np.array([
             math.sin(pitch / 2.0), 0.0, 0.0, math.cos(pitch / 2.0),
         ], dtype=np.float64)
@@ -3667,6 +3772,7 @@ def main(sim=None, session_context=None, runtime=None):
                     "stop_index": getattr(tour, "i", None),
                     "lap": getattr(tour, "lap", None),
                     "scan_left": getattr(tour, "scan_left", None),
+                    "pitch_deg": round(live_pitch_deg(tour), 2),     # 2026-12-15 WangZX
                 }) + "\n")
         except (BrokenPipeError, ConnectionResetError, socket.error, OSError) as exc:
             frames_send_failed += 1

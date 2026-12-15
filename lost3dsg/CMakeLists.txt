@@ -103,6 +103,17 @@ install(PROGRAMS
   src/perception_module/llm_utils.py
   src/perception_module/found_anchor_aligner.py
   # *****
+  # Date: 2026-12-10
+  # Editor: WangZX
+  # Remark: HyLR hypothesis lifecycle, P0/P1: memory management skeleton (memory dir, write gate, episode
+  #         record) and the in-episode posterior (Where / What belief, reject set).
+  # *****
+  src/perception_module/hylr_memory.py
+  src/perception_module/hylr_belief.py
+  src/perception_module/hylr_route.py
+  src/perception_module/hylr_rectify.py   # 2026-12-14 WangZX: P3 Monitor / Rectify + experience memory M_E
+  src/perception_module/hylr_verify.py    # 2026-12-14 WangZX: P3 L2/verify (re-view of a target candidate)
+  # *****
   # Date: 2026-11-22
   # Editor: WangZX
   # Remark: Grid path planner, path follower (imported by the feed) and the exploration controller node.
@@ -225,6 +236,13 @@ if(BUILD_TESTING)
   ament_add_pytest_test(scan_merge_test test/test_scan_merge.py)
   ament_add_pytest_test(detection_index_test test/test_detection_index.py)
   ament_add_pytest_test(bounding_box_path_test test/test_bounding_box_path.py)
+  # 2026-12-10 WangZX: HyLR lifecycle P0/P1 (belief, reject set, memory dir, episode record), no ROS needed
+  ament_add_pytest_test(hylr_lifecycle_test test/test_hylr_lifecycle.py)
+  ament_add_pytest_test(hylr_route_test test/test_hylr_route.py)
+  # 2026-12-14 WangZX: HyLR lifecycle P3 (detectors, ladder, M_E retrieval / write-back / merge / prune)
+  ament_add_pytest_test(hylr_rectify_test test/test_hylr_rectify.py)
+  ament_add_pytest_test(hylr_verify_test test/test_hylr_verify.py)   # 2026-12-14 WangZX
+  ament_add_pytest_test(look_up_test test/test_look_up.py)   # 2026-12-15 WangZX: look-up frames
 endif()
 
 ament_package()

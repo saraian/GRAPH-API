@@ -28,14 +28,25 @@
 # *****
 llm:
   base_url: null          # null -> vlm.base_url
-  model: null             # null -> vlm.model
+  # *****
+  # Date: 2026-12-14
+  # Editor: WangZX
+  # Remark: Text LLM separated from the VLM (gpt-6-astra stays the VLM). Prompt B benchmark on the vlm endpoint
+  #         (same prompt, replies validated): gpt-6-astra 46-145 s (~950 reasoning tokens); gpt-6.1-terra
+  #         19-42 s with the minified reply (Prompt B-1.1), ~60-110 reasoning tokens. Used by the online
+  #         Prompt B, the offline Prompt A build and the P3 L3/L4 recovery calls. Old: null (= vlm.model).
+  #         stream: the reply is streamed and `timeout` is a wall-clock budget per attempt.
+  # *****
+  model: gpt-6.3-astra
+  stream: true
   api_key_env: null       # name of the env var holding the key; null -> the vlm key lookup
   timeout: 60
   retries: 2
+  server_retries: 1       # (12-14) one more attempt after a fast server-side error (5xx / dropped connection)
 vlm:
   # CLoud Deployed VLM
   base_url: https://api.aijws.com/v1
-  model: gpt-6-astra
+  model: gpt-6.3-astra
   api_key: ''            # 2026-12-02 WangZX: the key lives in config/local.yaml overrides.vlm.api_key (gitignored)
 
   # Local Deployed VLM qwen3-vl:2b-instruct
@@ -238,7 +249,15 @@ habitat:
   floor_tolerance_m: 0.5
   fps: 3.0
   hfov: 90.0
-  camera_pitch_deg: -30.0
+  # *****
+  # Date: 2026-12-15
+  # Editor: WangZX
+  # Remark: Camera pitch -30 -> -20 deg. At 1.5 m and a 73.7 deg vertical FOV the top of the view was only 6.9 deg
+  #         above the horizon (1.74 m visible at 2 m), and 11-28 % of the detections were cut by the top border
+  #         (pictures, curtains, mirrors, TVs, wardrobes). At -20 the top is +16.9 deg (2.11 m at 2 m) and the
+  #         floor is in view from ~1 m. Old value: -30.0 (the numbered configs 01-08 keep it).
+  # *****
+  camera_pitch_deg: -20.0
   floor_confinement: teleport
   tour_end_settle_s: 90.0
   min_floor_share: 0.1
@@ -372,6 +391,20 @@ task:
     direct_pursuit: true
     direct_min_progress_m: 0.5
     # *****
+    # Date: 2026-12-14
+    # Editor: WangZX
+    # Remark: A found target with no reachable frontier *now* is deferred instead of given up: retried after
+    #         unreachable_retry_s once the mapped area grew unreachable_map_growth_m2 (at once when nothing else is
+    #         left, at the latest after unreachable_max_wait_s), at most unreachable_max_retries times. With
+    #         recovery on, the P3 L2 ladder target_unreachable (defer_retry -> approach_other_side [reachable
+    #         frontier within unreachable_other_side_m of the target, any side] -> known_reachable) drives it.
+    # *****
+    unreachable_retry_s: 45.0
+    unreachable_map_growth_m2: 2.0
+    unreachable_max_retries: 3
+    unreachable_max_wait_s: 180.0
+    unreachable_other_side_m: 4.0
+    # *****
     # Date: 2026-12-01
     # Editor: WangZX
     # Remark: Give up early when the exploration has nothing left to visit. After the initial scan the ranking
@@ -400,12 +433,26 @@ task:
     #         scan360: the previous behaviour. Exploration always scans 360 deg.
     # *****
     heading_mode: fov
-    heading_dwell_frames: 6
+    heading_dwell_frames: 3       # 2026-12-14 WangZX: 6 -> 3 (~1 s at 3 fps; shorter stop on arrival)
     # 2026-12-03 WangZX: heading choice prefers small turns (utility x (1 - cost x turn/180 deg)); the next goto is
     # chosen from a ranking received during the dwell (>= heading_settle_s after arrival), not after it
     heading_turn_cost: 0.3
     heading_preselect: true
     heading_settle_s: 0.5
+    # *****
+    # Date: 2026-12-15
+    # Editor: WangZX
+    # Remark: Look-up frames: a heading goto ends with `frames` frames at `pitch_deg` (the feed raises the camera,
+    #         then puts it back). Asked for on every heading candidate when the target is a high category (a word
+    #         of the target in `labels`), and on the L2/verify viewpoint of a candidate cut by the top border.
+    #         enabled false = the old dwell.
+    # *****
+    look_up:
+      enabled: true
+      pitch_deg: 10.0
+      frames: 3
+      labels: [window, shutter, shade, curtain, picture, painting, photo, poster, frame, mirror, clock, tv,
+               television, wardrobe, closet, refrigerator, fridge, cabinet, shelf, lamp]
     # *****
     # Date: 2026-11-25
     # Editor: WangZX
@@ -425,10 +472,38 @@ task:
       scan_wait_s: 60            # mode L waits this long for the initial 360-degree scan
       # 2026-11-25 WangZX: the robot holds after the initial scan until the anchor is ready (0 = no hold);
       # the online Prompt B gets llm_timeout_s x (llm_retries + 1) at most, then the fallback template
-      hold_s: 60
-      llm_timeout_s: 30
-      llm_retries: 1
-      vlm_confirm: true          # VLM multiple choice against confusable classes before "found"
+      # *****
+      # Date: 2026-12-14
+      # Editor: WangZX
+      # Remark: Mode L in the background. llm_async true: a cache miss starts on the fallback prior (nearest
+      #         template / generic) and Prompt B runs in a thread; when it answers, its hypotheses are swapped
+      #         into the anchor score and the Where belief (coverage kept) and written back as before.
+      #         llm_wait_s: how long the episode still waits once Prompt B is out (0 = start at once; ~30 =
+      #         mode L from the start when the LLM is quick). false = the old blocking mode L (hold_s applies).
+      #         One streamed attempt of llm_timeout_s (old: 30 s x 2 retries, timed out on every call).
+      #         Old values: hold_s 60, llm_timeout_s 30, llm_retries 1.
+      # *****
+      llm_async: true
+      llm_wait_s: 0
+      hold_s: 90
+      llm_timeout_s: 90
+      llm_retries: 0
+      # *****
+      # Date: 2026-12-14
+      # Editor: WangZX
+      # Remark: Target confirmation. vlm_confirm: all = every candidate needs a VLM yes on its crop (target /
+      #         confusable classes / none); a VLM timeout or error keeps it pending and it is asked again after
+      #         vlm_retry_s. confusable = only when the template lists confusable classes (old: true), VLM
+      #         failure -> thresholds decide; off = no VLM check (old: false).
+      #         size_gate: found = FOUND measured-envelope check at confirmation only (not a global filter):
+      #         longest axis > size_severe_factor x its 99th-pct bound -> not accepted in this ranking (checked
+      #         again next ranking); any axis above its bound otherwise -> VLM yes required; undersize is not
+      #         checked; off = no check. Old: vlm_confirm true, no size check.
+      # *****
+      vlm_confirm: all
+      vlm_retry_s: 20
+      size_gate: found
+      size_severe_factor: 2.0
       # 2026-11-27 WangZX: experience write-back on task success (room type, carrier, size of the reached
       # target) into the template; prior strength n0 = pseudo-count of the template before any experience
       learn: true
@@ -457,6 +532,182 @@ task:
     # 2026-12-02 WangZX: false = task_done on arrival at the stand-off of an accepted match (pre-merge rule);
     # true = Sara's rule, wait for a detection captured after the approach started (needs fast perception)
     arrival_reobserve: false
+    # *****************************************************************************************************
+    # *****************************************************************************************************
+    # Date: 2026-12-10
+    # Editor: WangZX
+    # Remark: HyLR HYPOTHESIS LIFECYCLE -- ALL ABLATION SWITCHES IN ONE PLACE (design doc 2026-12-10).
+    #         Memory management + in-episode posterior. Needs anchor.enabled true (the hypotheses come from the
+    #         anchor template); without it only reject_memory and episode_record act.
+    #         Code: hylr_belief.py (P1), hylr_memory.py (P0), wired in info_gain_node.py / info_gain.py.
+    #         Pre-2026-12-10 behaviour, exactly: belief hard, confirm oneshot, reject_memory false.
+    #         Later phases add their switches here: P2 route (greedy | rpt), P3 recovery, P4 memory stores.
+    # *****************************************************************************************************
+    lifecycle:
+      # ---------------- switches (ablation) -------------------------------------------------------------
+      belief: bayes            # P1 Where belief. bayes = soft coverage + room-type posterior (renormalised) |
+                               #   hard = checked carriers / rooms zeroed, b0 fixed (before 2026-12-10)
+      confirm: evidence        # P1 What belief. evidence = log-odds from label prior, re-detections, VLM
+                               #   verdicts; accept >= p_accept, reject <= p_reject | oneshot = first match
+                               #   that passes the thresholds (+ VLM where asked) is the target
+      reject_memory: true      # P1 rejected / given-up objects kept by 3D position: no S = 1, no re-ask
+      s_score: decoupled       # semantic gain S. decoupled = s_w_target * T + s_w_room * R, no geometry inside S:
+                               #   T target semantics of visible objects (LOST similarity, What belief, carrier
+                               #   posterior), R room semantics (room-type posterior) | anchor = pre-decoupling
+                               #   anchor score (unexplored + room residual + anchors; saturates at 1.00)
+      s_w_target: 0.6          # weight of T in S
+      s_w_room: 0.4            # weight of R in S
+      # *****
+      # Date: 2026-12-15
+      # Editor: WangZX
+      # Remark: T of a related non-target object = s_related_max * ramp(label similarity, lo -> hi) (was 0 below
+      #         the 0.75 label gate); R of a viewpoint outside every room = the classified room within
+      #         s_room_adjacent_m, else the expected relevance of an undiscovered room (was the best one: R = 1).
+      # *****
+      s_related_lo: 0.4        # label similarity giving T = 0
+      s_related_hi: 0.75       # label similarity giving T = s_related_max
+      s_related_max: 0.5       # T of the most related non-target object (a target match stays 1)
+      s_room_adjacent_m: 1.0   # a frontier viewpoint this close to a classified room takes that room's R
+      memory_write: true       # P0 false = no long-term write-back (ablation w/o cross-episode memory);
+                               #   the OVON runner's --memory-freeze sets env GRAPH_API_MEMORY_WRITE=0
+      episode_record: true     # P0 <run>/memory/episode_record.json
+      memory_dir: ''           # P0 '' = /ws/anchor_cache (where online.json was before); env
+                               #   GRAPH_API_MEMORY_DIR (runner --memory SNAPSHOT) wins over this
+      # ---------------- P1 Where belief parameters ------------------------------------------------------
+      alpha_detect: 0.85       # P(target detected | on a carrier in full view)
+      detect_full_m: 1.8       # detection probability 1 up to here, linear to 0 at detect_zero_m
+      detect_zero_m: 3.5
+      view_cell_m: 0.5         # independent looks: one per (pose cell, heading bin) per carrier
+      view_heading_deg: 30
+      carrier_match_m: 0.6     # same carrier instance across scene-graph merges
+      room_coverage_region: 0.9     # region (large) target: having stood in a room covers it
+      room_coverage_residual: 0.5   # surface target: the room's non-carrier residual
+      undiscovered_floor: 0.1  # share of a room type kept for a not-yet-discovered room of that type
+      expected_rooms: {kitchen: 1, living_room: 1, dining_room: 1, bathroom: 1.5, bedroom: 2, office: 1,
+                       hallway: 1, entryway: 1, laundry_room: 1, closet: 1, garage: 1, balcony: 1, default: 1}
+      z_alarm: 0.05            # evidence Z_t below this = the prior is contradicted (logged; P3 acts on it)
+      # ---------------- P1 What belief parameters -------------------------------------------------------
+      p_accept: 0.9
+      p_reject: 0.1
+      exact_label: 0.9         # label similarity treated as an exact label match
+      prior_exact: 0.9        # exact label, the target class has confusable classes (one more evidence)
+      prior_exact_clear: 0.92  # exact label, no confusable class (accepted at once, as before)
+      prior_pass: 0.6          # passes found_threshold / found_label_threshold, not exact
+      prior_group: 0.3         # FOUND same-group candidate (group_candidates)
+      lr_redetect: [0.8, 0.3]  # P(re-detected | target), P(re-detected | not target)
+      max_redetections: 2      # re-detections are correlated: at most this many count
+      lr_vlm_yes: [0.9, 0.2]   # P(VLM yes | target), P(VLM yes | not target)
+      lr_vlm_no: [0.1, 0.8]
+      reject_radius_m: 0.5
+      learn_min_belief: 0.95   # P0 write-back only for a target believed at least this much (evidence)
+    # *****************************************************************************************************
+    # *****
+    # Date: 2026-12-10
+    # Editor: WangZX
+    # Remark: HyLR lifecycle P2 -- ROUTE-AWARE HYBRID SWITCHES (design doc 2026-12-10, section 4).
+    #         The router decides WHICH candidate comes first; the hybrid executor still decides HOW to get
+    #         there (choose_driver: Nav2 on mapped space, grid planner through unknown). Both use one coarse
+    #         cost grid: known free 1, unknown unknown_cost, obstacles blocked. Every candidate carries
+    #         route_rank / xi_first / unknown_frac, and the controller switches course only for a material
+    #         improvement in xi. Code: hylr_route.py, wired in info_gain_node.py / exploration_controller_node.py.
+    #         Pre-P2 behaviour, exactly: mode greedy.
+    # *****
+    route:
+      mode: rpt                 # rpt | greedy (greedy = plain utility ranking, no anchor viewpoints)
+      coarse_res_m: 0.3         # cost grid resolution; K+2 Dijkstra runs stay at tens of ms
+      unknown_cost: 1.75        # cost multiplier of a never-observed cell (1.5-2.0 per the design)
+      free_thresh: 25           # occupancy at or below this is free (same scale as exploration.frontier)
+      occ_thresh: 65            # occupancy at or above this is an obstacle; a coarse block holding one is blocked
+      max_vertices: 8           # subset DP is 2^K * K^2: 8 costs ~1 ms, 10 ~6 ms, 12 ~34 ms
+      hysteresis: 0.9           # switch course only if the new route is at least 10% cheaper
+      anchor_viewpoints: 3      # viewpoints around the best uncovered carriers, added while frontiers remain
+      anchor_view_m: 1.2        # stand-off distance of such a viewpoint
+      anchor_cover_max: 0.8     # a carrier counts as uncovered below this coverage
+      anchor_min_p: 0.02        # skip carriers whose posterior is below this
+      p_model: elements         # 2026-12-14 WangZX: remaining probability of the route. elements = q on the belief
+                                #   elements (carriers, room residuals, unexplored space per frontier) with
+                                #   identical views counted once (no double counting, q never < 0) |
+                                #   fused = 12-10 heuristic below with independent vertices (ablation)
+      geo_weight: 0.5           # fused only: p(v) = 1 - (1 - S)(1 - geo_weight * G/maxG)
+                                #   route vertices = the K best by utility (both models)
+    # *****************************************************************************************************
+    # Date: 2026-12-14
+    # Editor: WangZX
+    # Remark: HyLR lifecycle P3 -- closed-loop Monitor / Rectify with the experience memory M_E
+    #         (hylr_rectify.py; L1 in exploration_controller_node.py, L2-L4 in info_gain_node.py).
+    #         Anomaly levels, lowest sufficient level first (an exhausted ladder escalates one level):
+    #           L1 motion     stuck / oscillation / repeated failure -> backtrack, rotate_scan, switch_driver,
+    #                         blacklist
+    #           L2 viewpoint  expectation miss (a look added < expect_min_ratio of the predicted coverage)
+    #                         -> alt_viewpoint, blacklist_viewpoint, known_reachable
+    #           L3 semantic   mapped room contradicts the template -> drop_carrier, add_carrier,
+    #                         split_room_type, llm_reground
+    #           L4 hypothesis Z_t < z_alarm / stagnating arrivals -> discount_coverage, boost_other_region,
+    #                         llm_reinstantiate
+    #         M_E (HIE-Plan): top_n retrieval by cosine on [geometry features ++ MiniLM text]; direct reuse
+    #         when sim >= sim_reuse, rho >= rho_plus, n >= n_min; else R+ first, H^R skipped, R- (rho <= rho_minus
+    #         with n >= n_min and sim >= sim_reuse) moved last (2026-12-15 WangZX: demoted, no longer skipped);
+    #         write-back s / n, merge above sim_reuse, prune to capacity by 0.6 rho + 0.4 log(1 + n).
+    #         Only L3 / L4 may call the LLM. <memory dir>/experience.json; --memory-freeze also freezes it.
+    #         Pre-P3 behaviour, exactly: mode off.
+    # *****
+    recovery:
+      mode: hylr                # hylr | off
+      stuck_window_s: 20.0      # L1: driving this long ...
+      stuck_min_move_m: 0.5     #     ... with less net motion = stuck
+      oscillation_targets: 4    # L1: last N goto targets alternate A-B-A-B
+      oscillation_radius_m: 0.5
+      repeat_fail_radius_m: 1.0 # L1: this many failed gotos within this radius
+      repeat_fail_count: 2
+      l1_success_s: 30.0        # L1 action succeeds: moved l1_success_move_m (or a goto reached) in this time
+      l1_success_move_m: 1.0
+      expect_min_ratio: 0.5     # L2: realised / predicted coverage gain below this = expectation miss
+      expect_min_pred: 0.05     #     ... judged only when the predicted gain is at least this
+      expect_settle_s: 3.0      #     ... this long after arrival
+      l2_window_s: 120.0        # L2 action succeeds: carrier coverage >= l2_success_cover in this time
+      l2_success_cover: 0.8
+      l2_skip_radius_m: 0.5
+      l3_room_explored: 0.7     # L3: a room is judged once this share of its polygon is mapped
+      l3_min_p: 0.15            #     template carriers with p(k|h) >= this are expected in such a room
+      l3_quiet_s: 60.0          #     action succeeds if the anomaly does not recur in this time
+      l3_unclassified_wait_s: 45.0  #   (12-14) a mapped room must stay unclassified this long (classifier lag)
+      l3_confirm_s: 120.0       #     (12-14) split_room_type waits this long for the classifier to confirm
+      z_alarm: 0.05             # L4: evidence Z_t below this
+      stagnation_visits: 3      # L4: arrivals within stagnation_radius_m with |dZ| < stagnation_dz
+      stagnation_radius_m: 1.0
+      stagnation_dz: 0.01
+      l4_window_s: 90.0
+      top_n: 5                  # M_E retrieval N_r
+      sim_reuse: 0.85           # theta
+      rho_plus: 0.7
+      rho_minus: 0.3
+      n_min: 2
+      alpha_rho: 0.6
+      alpha_n: 0.4
+      capacity: 500
+      llm_max_calls: 2          # L3 / L4 LLM calls per episode
+      llm_timeout_s: 60.0       # (12-14) recovery LLM call; a timeout is "unavailable", not a failed action
+      experience_write: true    # false = M_E read-only
+      # *****
+      # Date: 2026-12-14
+      # Editor: WangZX
+      # Remark: L2/verify (hylr_verify.py): a target candidate whose VLM "no" came from a view cut by the image
+      #         border or too small is re-viewed (recrop -> approach_view -> alt_side_view) instead of rejected;
+      #         verify_negatives "no" answers on qualified views, or the exhausted ladder, reject it for good.
+      # *****
+      verify_border_px: 4       # a 2D box this close to the image border is cut by it
+      verify_min_side_px: 40    # ... or shorter than this on a side
+      verify_min_area: 0.004    # ... or under this share of the image = not a qualified view
+      verify_match_m: 0.6       # a detection is a view of the object when its 3D centre is this close
+      verify_view_m: 1.2        # stand-off of the approach / other-side viewpoint
+      verify_window_s: 75.0     # an approach without a qualified view in this time has failed
+      verify_negatives: 2       # VLM "no" on this many qualified views = final rejection
+      verify_pad: 0.6           # context around the box in the crop (share of its size per side)
+      verify_crop_px: 448       # longest side of the crop sent to the VLM
+      # 2026-12-15 WangZX: look_up_view rung and large objects cut on one side
+      verify_large_area: 0.12   # a box this large (share of the image) cut by ONE border still counts as ok
+      verify_look_max_m: 3.0    # look_up_view stands at the admission distance, clamped to [verify_view_m, this]
+    # *****************************************************************************************************
 # *****
 # Date: 2026-11-19
 # Editor: WangZX
@@ -577,6 +828,19 @@ exploration:
     progress_radius_m: 0.2     # primitive displacement required to count progress across replans
     progress_timeout_s: 12.0   # primitive travel budget without progress, excluding waypoint scans
     path_wait_s: 5.0            # a goto with no planned path after this long is unreachable
+    # *****
+    # Date: 2026-12-10
+    # Editor: WangZX
+    # Remark: Nav2 cool-down (executor hybrid). Run 20261210_130547 had 33 Nav2 goals aborting within 0.08 s
+    #         ("Failed to get result ... in node halt!") and the robot stood still 3-6 s between retries for
+    #         about half a minute. nav2_fail_count such instant failures (each within nav2_fail_fast_s of being
+    #         sent) inside nav2_fail_window_s put Nav2 on hold for nav2_cooldown_s: every segment then drives
+    #         with the grid planner. 0 cooldown = off (the behaviour before 2026-12-10).
+    # *****
+    nav2_fail_fast_s: 0.5
+    nav2_fail_window_s: 60.0
+    nav2_fail_count: 3
+    nav2_cooldown_s: 60.0
   # *****
   # Date: 2026-11-23
   # Editor: WangZX

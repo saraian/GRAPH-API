@@ -1357,6 +1357,128 @@ def test_bridge_port_discovery_is_cached_instead_of_scanned_per_request():
     assert rs.discovered_bridge_port() == 18000 and len(calls) == 2
 
 
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: OVON multi-episode sweep on the start page: request parsing (bounds, fixed seed, memory name, path),
+#         the run_episodes arguments and the detached controller argv, progress parsing, loopback-only routes,
+#         and the form elements the page script reads.
+# *****
+def test_sweep_request_parsing_and_arguments():
+    rs = _replay_server()
+    params, why = rs.parse_sweep_request({"sample": "3", "repeats": 2, "episodes": "/data/ovon/hm3d/"})
+    assert why is None and params == {"sample": 3, "repeats": 2, "seed": None, "memory": "default",
+                                      "freeze": False, "episodes": "/data/ovon/hm3d", "dry_run": False}
+    args = rs.sweep_arguments(params, "/r/out")
+    assert args[:2] == ["run", "--episodes"] and "--seed" not in args and "--memory-freeze" not in args
+    assert args[args.index("--sample") + 1] == "3" and args[args.index("--repeats") + 1] == "2"
+    fixed, _ = rs.parse_sweep_request({"seed": "417617", "memory": "p3v4",
+                                       "memory_freeze": True, "episodes": "/x"})
+    args = rs.sweep_arguments(fixed, "/r/out")
+    assert args[args.index("--seed") + 1] == "417617" and "--memory-freeze" in args
+    assert args[args.index("--memory") + 1] == "p3v4"
+    for bad in ({"sample": 0}, {"sample": 51}, {"repeats": "x"}, {"seed": "abc"},
+                {"seed": -1}, {"memory": "a b"}, {"episodes": "rel/path"},
+                {"episodes": "/a:/b"}):
+        params, why = rs.parse_sweep_request(dict({"episodes": "/x"}, **bad))
+        assert params is None and why, bad
+    # 2026-12-14 WangZX: the seed box is used whenever it is filled; empty = a new random draw
+    assert rs.parse_sweep_request({"seed": "12", "episodes": "/x"})[0]["seed"] == 12
+    assert rs.parse_sweep_request({"seed": " ", "fixed_seed": True, "episodes": "/x"})[0]["seed"] is None
+
+
+def test_sweep_command_is_a_detached_controller_with_the_episodes_mounted(monkeypatch):
+    rs = _replay_server()
+    from graphapi_cli import bootstrap
+    seen = {}
+
+    def fake(root, env, arguments, *, name, operation, executable="python3"):
+        seen.update(arguments=arguments, name=name, operation=operation, executable=executable)
+        return ["docker", "run", "--rm", "--init", "--name", name, "graphapi-cli:latest", *arguments]
+
+    monkeypatch.setattr(bootstrap, "controller_command", fake)
+    params, _ = rs.parse_sweep_request({"sample": 5, "repeats": 1, "episodes": "/data/ovon/hm3d"})
+    cmd = rs.sweep_command(Path("/repo"), {}, params, "graphapi-ovon-sweep-1", "/repo/results/ovon/dash_1")
+    assert cmd[:5] == ["docker", "run", "-d", "-v", "/data/ovon/hm3d:/data/ovon/hm3d:ro"]
+    assert seen["executable"] == "bash" and seen["name"] == seen["operation"] == "graphapi-ovon-sweep-1"
+    script = seen["arguments"][1]
+    assert "tools.ovon.run_episodes" in script and "sweep.log" in script
+    assert seen["arguments"][3] == "/repo/results/ovon/dash_1" and seen["arguments"][4] == "run"
+
+
+def test_sweep_progress_reads_the_run_episodes_log():
+    rs = _replay_server()
+    lines = ["memory: shared", "sample: seed 417617 -> hm3d_00861:12, hm3d_00800:3  (repeat this draw with "
+             "--seed 417617)", "[1/4] 12 run 1/2 ...", "      success=1 spl=0.5", "[2/4] 12 run 2/2 ..."]
+    p = rs.sweep_progress(lines)
+    assert p["seed"] == 417617 and p["done"] == 2 and p["total"] == 4 and p["repeat"] == "2/2"
+    assert p["episodes"].startswith("hm3d_00861:12")
+
+
+def test_sweep_routes_are_loopback_only_and_the_form_is_served(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    rs = _replay_server()
+    monkeypatch.setattr(rs.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("a remote request must not reach Docker")))
+    remote = SimpleNamespace(client=SimpleNamespace(host="192.0.2.1"))
+    with tempfile.TemporaryDirectory() as td:
+        app = rs.build_live_app(Path(td))
+        routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+        assert {"/start_sweep", "/sweep_status", "/stop_sweep"} <= set(routes)
+        assert asyncio.run(routes["/start_sweep"](remote)).status_code == 403
+        assert routes["/stop_sweep"](remote).status_code == 403
+    html = rs._start_page_html([], None, "live", "")
+    for element in ("f_onmode", "sweepBox", "sw_sample", "sw_repeats", "sw_seed", "sw_memory",
+                    "sw_freeze", "sw_episodes", "stopSweepBtn", "sweepLog", "sceneBox", "targetOne",
+                    "sweepCharts", "chScore", "chTime"):                  # 2026-12-14 WangZX: charts
+        assert f'id="{element}"' in html, element
+    # 2026-12-14 WangZX: a '\\n' written as '\n' in the Python string broke a JS string literal and with it
+    # the whole start page script (no node in the image, so: no line may leave a quote open)
+    open_quotes = [line for line in rs.START_PAGE_JS.splitlines()
+                   if not line.strip().startswith("//") and line.count("'") % 2]
+    assert not open_quotes, open_quotes
+    for path in re.findall(r"fetch\('(/[a-z_]+)'", rs.START_PAGE_JS):
+        assert path in routes or path in ("/load_bundle", "/delete_bundle"), path
+    assert "renderSweepCharts(s.runs" in rs.START_PAGE_JS
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: The sweep charts' data: one point per finished run with the cumulative SR / SPL, and the run's wall
+#         time split into startup / travel / scan / settle / teardown from its bundle (sums to duration_s).
+# *****
+def test_sweep_series_scores_and_splits_each_run(tmp_path):
+    rs = _replay_server()
+    bundle = tmp_path / "bundle"
+    (bundle / "anchor").mkdir(parents=True)
+    frames = [(1000.0, "travel"), (1010.0, "scan"), (1016.0, "travel"), (1030.0, "done"), (1100.0, "done")]
+    (bundle / "frame_poses.jsonl").write_text("".join(
+        json.dumps({"frame_id": k, "stamp": t, "activity": a}) + "\n" for k, (t, a) in enumerate(frames, 1)))
+    (bundle / "feed_ended.json").write_text(json.dumps({"reason": "task_complete", "t": 1120.0}))
+    (bundle / "run_metadata.json").write_text(json.dumps({"start_time": "1970-01-01T00:16:15+00:00"}))   # 975
+    (bundle / "anchor" / "init.json").write_text(json.dumps({"mode": "fallback"}))
+    (bundle / "anchor" / "init_L.json").write_text("{}")
+    rows = [{"episode_id": "1", "scene": "a", "target": "chair", "repeat": 1, "bundle": str(bundle),
+             "duration_s": 150.0, "success": 1.0, "spl": 0.5},
+            {"episode_id": "2", "scene": "b", "target": "bed", "repeat": 1, "bundle": None,
+             "duration_s": 9.0, "success": None, "spl": None, "reason": "run did not start"},
+            {"episode_id": "3", "scene": "c", "target": "sofa", "repeat": 1, "bundle": str(tmp_path / "gone"),
+             "duration_s": 300.0, "success": 0.0, "spl": 0.0}]
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"rows": rows}))
+    runs = rs.sweep_series(results)
+    assert [r["i"] for r in runs] == [1, 2, 3]
+    assert runs[0]["phases"] == {"startup": 25.0, "travel": 24.0, "scan": 6.0, "settle": 90.0, "teardown": 5.0}
+    assert sum(runs[0]["phases"].values()) == 150.0
+    assert runs[0]["prior"] == "fallback->L"
+    assert (runs[0]["sr_cum"], runs[0]["spl_cum"]) == (1.0, 0.5)
+    assert runs[1]["phases"] is None and (runs[1]["sr_cum"], runs[1]["spl_cum"]) == (1.0, 0.5)   # not scored
+    assert runs[2]["phases"] is None and (runs[2]["sr_cum"], runs[2]["spl_cum"]) == (0.5, 0.25)
+    assert rs.sweep_series(tmp_path / "missing.json") == []
+
 if __name__ == "__main__":
     # REBUILT 2026-09-10 after a bad slice removed it. A suite whose runner is gone still EXITS 0
     # and prints nothing, which is the most dangerous green there is -- so the names are derived
@@ -1390,3 +1512,28 @@ if __name__ == "__main__":
     _ran = 23
     print(f"all {_ran} checks passed (viewer fetches {len(fetched)} endpoints: "
           f"{', '.join(fetched)})")
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: The live page reloads once when a different run becomes active: discovered_run() names the
+#         active operation, /mode_info reports it, and /dash stamps the run the page was built for.
+# *****
+def test_live_page_reloads_when_a_new_run_becomes_active(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    rs = _replay_server()
+    active = {"row": None}
+    monkeypatch.setattr(rs, "_managed_active_run", lambda: active["row"])
+    monkeypatch.setattr(rs, "bridge_identified", lambda *a, **k: (False, "test"))
+    rs.invalidate_bridge_discovery()
+    assert rs.discovered_run() is None
+    active["row"] = {"operation_id": "20261214T160446Z_c3947f825c", "ports": {"BRIDGE_PORT": 18042}}
+    rs.invalidate_bridge_discovery()
+    assert rs.discovered_run() == "20261214T160446Z_c3947f825c"
+    with TestClient(rs.build_live_app(tmp_path)) as client:
+        assert client.get("/mode_info").json()["run"] == "20261214T160446Z_c3947f825c"
+        page = client.get("/dash").text
+        assert 'var built="20261214T160446Z_c3947f825c"' in page and "location.reload()" in page
+        assert "m.run&&m.run!==built" in page          # a run ending (null) does not reload
+    rs.invalidate_bridge_discovery()

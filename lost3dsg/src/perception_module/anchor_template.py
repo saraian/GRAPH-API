@@ -34,7 +34,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 VOCAB_PATH = HERE / "data" / "anchor_vocab.json"
 PROMPT_DIR = HERE / "prompts"
-PROMPT_VERSIONS = {"A": "A-1.0", "B": "B-1.0"}
+PROMPT_VERSIONS = {"A": "A-1.0", "B": "B-1.1"}   # 2026-12-14 WangZX: B-1.1 = minified JSON reply
 
 REGION_FLOOR = 0.05          # other_region >= this
 OTHER_FLOOR = 0.10           # per-room "other" >= this

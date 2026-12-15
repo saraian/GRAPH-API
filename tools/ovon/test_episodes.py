@@ -7,10 +7,12 @@ soft_spl = max(0, 1 - dt/d0) * d0 / max(d0, travelled).
 import gzip
 import json
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
 from tools.ovon import episodes as ep
+from tools.ovon import run_episodes  # noqa: E402
 
 
 def _episode(**over):
@@ -301,7 +303,7 @@ def test_runner_waits_for_the_gpu_and_retries_a_refused_launch(tmp_path, monkeyp
                "start_rotation": [0, 0, 0, 1], "goal_objects": []}
     calls = []
 
-    def fake_run(command, env=None, cwd=None, stdout=None, stderr=None, timeout=None):
+    def fake_launch(command, env, cwd, stdout, timeout, scene=None, started=None):   # 2026-12-14 WangZX: launch
         calls.append(1)
         if len(calls) == 1:
             stdout.write("graphapi: requested GPU/robot/resource is owned by another GRAPH-API operation\n")
@@ -309,10 +311,181 @@ def test_runner_waits_for_the_gpu_and_retries_a_refused_launch(tmp_path, monkeyp
             return type("P", (), {"returncode": 2})()
         return type("P", (), {"returncode": 0})()
     monkeypatch.setattr(run_mod, "running_sims", lambda: [])
-    monkeypatch.setattr(run_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(run_mod, "launch", fake_launch)
     run = run_mod._run_once(episode, "objectnav", tmp_path, 1, "", 30, busy_wait_s=0)
     assert len(calls) == 2 and run["exit_code"] == 0 and run["note"] is None
 
     monkeypatch.setattr(run_mod, "running_sims", lambda: ["op9 hm3d_00337 RUNNING"])
     run = run_mod._run_once(episode, "objectnav", tmp_path, 2, "", 30, busy_wait_s=0)
     assert run["exit_code"] is None and run["note"].startswith("not started: GPU busy")
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: Orphaned sims (a FAILED operation whose containers still hold the GPU) count as busy; one left by a
+#         dashboard sweep that is gone is stopped. An interrupted sweep forwards one SIGINT to its launcher.
+# *****
+def _fake_docker(rows, live, running_actors=(), stops=None):
+    def fake_run(cmd, **kw):
+        out = ""
+        if cmd[1:3] == ["status", "--all"]:
+            out = json.dumps(rows)
+        elif cmd[:2] == ["docker", "ps"]:
+            out = "\n".join(live)
+        elif cmd[:2] == ["docker", "inspect"]:
+            out = "true" if cmd[-1] in running_actors else "false"
+        elif cmd[1:2] == ["stop"] and stops is not None:
+            stops.append(cmd[2])
+        return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+    return fake_run
+
+
+def test_orphaned_sims_count_as_busy_and_sweep_orphans_are_stopped(monkeypatch):
+    from tools.ovon import run_episodes as run_mod
+    rows = [{"operation_id": "opA", "mode": "sim", "state": "FAILED", "scene": "hm3d_00820",
+             "actor": "graphapi-ovon-sweep-old"},
+            {"operation_id": "opB", "mode": "sim", "state": "FAILED", "scene": "hm3d_00821",
+             "actor": "graphapi-cli-1000-7"},
+            {"operation_id": "opC", "mode": "sim", "state": "COMPLETED", "scene": "hm3d_00822", "actor": ""},
+            {"operation_id": "opD", "mode": "sim", "state": "RUNNING", "scene": "hm3d_00823", "actor": ""},
+            {"operation_id": "opE", "mode": "dashboard", "state": "FAILED", "scene": None, "actor": ""}]
+    live = ["opA", "opB", "opD", "opE"]
+    monkeypatch.setattr(run_mod.subprocess, "run", _fake_docker(rows, live))
+    ops = {op["id"]: op for op in run_mod.sim_operations()}
+    assert set(ops) == {"opA", "opB", "opD"}                    # opC has no containers, opE is no sim
+    assert ops["opA"]["orphan"] and ops["opB"]["orphan"] and not ops["opD"]["orphan"]
+
+    stops = []
+    monkeypatch.setattr(run_mod.subprocess, "run", _fake_docker(rows, live, stops=stops))
+    busy = run_mod.running_sims()
+    assert stops == ["opA"]                       # its sweep is gone; opB's owner is not a sweep: reported only
+    assert any(b.startswith("opB hm3d_00821 ORPHANED(FAILED): ./graphapi stop opB") for b in busy)
+    assert any(b == "opD hm3d_00823 RUNNING" for b in busy)
+
+    stops.clear()                                 # a sweep that still runs keeps its orphan (it will stop it)
+    monkeypatch.setattr(run_mod.subprocess, "run",
+                        _fake_docker(rows, live, running_actors=("graphapi-ovon-sweep-old",), stops=stops))
+    run_mod.running_sims()
+    assert stops == []
+    stops.clear()
+    assert run_mod.stop_scene_operations("hm3d_00821") == 1 and stops == ["opB"]
+
+
+def test_an_interrupted_sweep_lets_the_launcher_stop_its_sim(monkeypatch, tmp_path):
+    import io
+    import signal as sig
+    from tools.ovon import run_episodes as run_mod
+    seen = {}
+
+    class FakeProc:
+        returncode = None
+
+        def __init__(self, *a, **kw):
+            seen["session"] = kw.get("start_new_session")
+            self.waits = 0
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.waits == 1:
+                raise KeyboardInterrupt
+            self.returncode = 130
+            seen["grace"] = timeout
+            return 130
+
+        def send_signal(self, s):
+            seen["signal"] = s
+
+        def kill(self):
+            seen["killed"] = True
+    monkeypatch.setattr(run_mod.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(run_mod, "stop_scene_operations", lambda scene, before=None: seen.setdefault("stop", scene) and 1)
+    out = io.StringIO()
+    try:
+        run_mod.launch(["graphapi", "run", "sim"], {}, str(tmp_path), out, 60, scene="hm3d_00820", started=0.0)
+    except KeyboardInterrupt:
+        seen["raised"] = True
+    assert seen == {"session": True, "signal": sig.SIGINT, "grace": run_mod.STOP_GRACE_S,
+                    "stop": "hm3d_00820", "raised": True}
+    assert "sweep interrupted" in out.getvalue()
+
+
+# *****
+# Date: 2026-12-10
+# Editor: WangZX
+# Remark: HyLR lifecycle P0 -- the runner's named memory snapshot: seeded once from the shared online layer,
+#         continued afterwards, startable empty, and frozen on request.
+# *****
+class MemorySnapshotTest(unittest.TestCase):
+    def _workspace(self, tmp):
+        ws = Path(tmp)
+        (ws / "ws" / "anchor_cache").mkdir(parents=True)
+        (ws / "ws" / "anchor_cache" / "online.json").write_text('{"templates": {"bed": {}}}')
+        return ws
+
+    def _args(self, **over):
+        base = {"memory": "sweepA", "memory_fresh": False, "memory_freeze": False}
+        base.update(over)
+        return types.SimpleNamespace(**base)
+
+    def test_default_uses_the_shared_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._workspace(tmp)
+            memory, env = run_episodes._prepare_memory(self._args(memory="default"), ws)
+            self.assertEqual(env, {})
+            self.assertIsNone(memory["name"])
+            self.assertEqual(memory["container_dir"], "/ws/anchor_cache")
+            self.assertNotEqual(memory["fingerprint"], "empty")
+
+    def test_named_snapshot_is_seeded_once_and_then_continued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._workspace(tmp)
+            memory, env = run_episodes._prepare_memory(self._args(), ws)
+            self.assertEqual(env["GRAPH_API_MEMORY_DIR"], "/ws/memory/sweepA")
+            seeded = ws / "ws" / "memory" / "sweepA" / "online.json"
+            self.assertTrue(seeded.exists())
+            self.assertEqual(json.loads(seeded.read_text()), {"templates": {"bed": {}}})
+            seeded.write_text('{"templates": {"bed": {}, "chair": {}}}')     # the sweep writes
+            memory2, _ = run_episodes._prepare_memory(self._args(), ws)
+            self.assertEqual(json.loads(seeded.read_text()), {"templates": {"bed": {}, "chair": {}}})
+            self.assertNotEqual(memory["fingerprint"], memory2["fingerprint"])
+
+    def test_fresh_snapshot_starts_empty_and_freeze_disables_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._workspace(tmp)
+            run_episodes._prepare_memory(self._args(), ws)
+            memory, env = run_episodes._prepare_memory(self._args(memory_fresh=True, memory_freeze=True), ws)
+            self.assertFalse((ws / "ws" / "memory" / "sweepA" / "online.json").exists())
+            self.assertEqual(memory["fingerprint"], "empty")
+            self.assertEqual(env["GRAPH_API_MEMORY_WRITE"], "0")
+            self.assertTrue(memory["frozen"])
+
+    def test_unsafe_names_are_sanitised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._workspace(tmp)
+            _, env = run_episodes._prepare_memory(self._args(memory="../etc/passwd"), ws)
+            self.assertEqual(env["GRAPH_API_MEMORY_DIR"], "/ws/memory/.._etc_passwd")
+
+
+# 2026-12-14 WangZX: --sample draws distinct scenes at random, reproducibly per seed
+class SampleTest(unittest.TestCase):
+    EPISODES = [{"scene": f"hm3d_{i:05d}", "episode_id": str(j)} for i in range(12) for j in range(3)]
+
+    def test_distinct_scenes(self):
+        got = run_episodes.sample_episodes(self.EPISODES, 5, 7)
+        self.assertEqual(len(got), 5)
+        self.assertEqual(len({e["scene"] for e in got}), 5)
+
+    def test_same_seed_same_draw(self):
+        a = run_episodes.sample_episodes(self.EPISODES, 5, 42)
+        b = run_episodes.sample_episodes(self.EPISODES, 5, 42)
+        self.assertEqual(a, b)
+
+    def test_other_seeds_differ(self):
+        draws = {tuple(e["scene"] for e in run_episodes.sample_episodes(self.EPISODES, 5, seed))
+                 for seed in range(10)}
+        self.assertGreater(len(draws), 1)
+
+    def test_more_than_available(self):
+        got = run_episodes.sample_episodes(self.EPISODES, 50, 1)
+        self.assertEqual(len(got), 12)

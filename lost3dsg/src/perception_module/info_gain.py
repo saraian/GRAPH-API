@@ -479,6 +479,36 @@ class AnchorGain:
         self.region_mode = anchor_mode == "region"
         self.checked_rooms = set()
         self.polygons = {}                     # room_id -> [(x, y), ...] in the map frame
+        # *****
+        # Date: 2026-12-10
+        # Editor: WangZX
+        # Remark: HyLR lifecycle P1 (hylr_belief.py), attached by info_gain_node after construction:
+        #         where    WhereBelief (lifecycle.belief bayes): anchor / room / unexplored scores are posteriors
+        #                  (soft coverage + renormalisation) instead of b0 * p with checked carriers zeroed.
+        #         what     callable obj -> P(obj is the target) or None (lifecycle.confirm evidence): a target
+        #                  match counts S = 1 only once believed (>= p_accept), else S = its probability.
+        #         rejects  RejectSet (lifecycle.reject_memory): a rejected / given-up object is no target match.
+        #         All None = the behaviour before 2026-12-10.
+        # *****
+        self.where = None
+        self.what = None
+        self.rejects = None
+        self.p_accept = 0.9
+        self.s_mode = "decoupled"               # 2026-12-10 WangZX: lifecycle.s_score (decoupled | anchor)
+        self.s_w_target, self.s_w_room = 0.6, 0.4
+        # *****
+        # Date: 2026-12-10
+        # Editor: WangZX
+        # Remark: A template with no anchors at all (chair, table in the shipped cache: surface mode, anchors {},
+        #         other 1.0) only says "the target is somewhere in a room of these types". Scoring it by anchors
+        #         gave S = 0 on every candidate (run 20261210_113018, target chair: 38 of 38 rankings S = 0.00),
+        #         so such a template is scored like a region target: the posterior unexplored mass plus the room
+        #         residual. A target that sits on no carrier (chair, table) has no carrier prior to begin with:
+        #         the anchor set, not the template's anchor_mode label, says which model applies. Unchanged for
+        #         templates that do carry anchors.
+        # *****
+        self.anchor_free = not any(h.get("anchors") for h in self.hypotheses)
+        self.region_mode = self.region_mode or self.anchor_free
 
     def set_rooms(self, room_labels, polygons=None):
         """room_labels: {room_id: room_manager semantic_label}; polygons: {room_id: [[x, y], ...]}."""
@@ -502,6 +532,23 @@ class AnchorGain:
             if inside:
                 return rid
         return None
+
+    # 2026-12-15 WangZX: the classified room whose polygon edge is nearest to (x, y), within max_m; else None
+    def room_near(self, x, y, max_m):
+        best, best_d = None, float(max_m)
+        for rid, poly in self.polygons.items():
+            if not self.rooms.get(rid):
+                continue
+            n = len(poly)
+            for i in range(n):
+                (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
+                dx, dy = x2 - x1, y2 - y1
+                L2 = dx * dx + dy * dy
+                t = 0.0 if L2 <= 0.0 else max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / L2))
+                d = math.hypot(x - (x1 + t * dx), y - (y1 + t * dy))
+                if d <= best_d:
+                    best, best_d = rid, d
+        return best
 
     def object_room(self, obj):
         """Room the object stands in: its box centre in a room polygon; room_id only without polygons."""
@@ -556,21 +603,117 @@ class AnchorGain:
 
     def score_viewpoint(self, viewpoint, visible, context=None):
         """Score of one frontier viewpoint (called by evaluate_candidates when present)."""
+        if self.where is not None and self.s_mode == "decoupled":
+            return self._score_decoupled(viewpoint, visible, context or {})
         base, rooms_scored = 0.0, set()
-        if self.region_mode and viewpoint is not None and len(viewpoint) >= 2:
+        if (self.region_mode or self.anchor_free) and viewpoint is not None and len(viewpoint) >= 2:
             # A frontier borders unknown space by definition, so every frontier reveals some unexplored space:
             # the unexplored prior, plus its own room when that room has not been checked yet.
-            base = self.unexplored_probability()
+            # 2026-12-10 WangZX: belief bayes -> the posterior unexplored mass and room residual instead
+            base = self.where.unexplored if self.where is not None else self.unexplored_probability()
             rooms_scored.add(None)
             vp_room = self.room_at(float(viewpoint[0]), float(viewpoint[1])) if self.polygons else None
             if vp_room is not None:
-                base += self.room_probability(vp_room)
+                base += (self.where.room_score(vp_room) if self.where is not None
+                         else self.room_probability(vp_room))
                 rooms_scored.add(vp_room)
         s, rows = self._score(visible, context or {}, rooms_scored)
         return min(1.0, base + s), rows
 
     def score_visible_objects(self, visible, context=None):
+        if self.where is not None and self.s_mode == "decoupled":
+            return self._score_decoupled(None, visible, context or {})
         return self._score(visible, context or {}, set())
+
+    # *****
+    # Date: 2026-12-10
+    # Editor: WangZX
+    # Remark: Decoupled semantic gain (lifecycle.s_score decoupled): S = w_target * T + w_room * R, both in [0, 1],
+    #         and NOTHING geometric inside -- information about unknown space is the geometric term's job only.
+    #         T = target semantics, max over the visible objects of
+    #               1               a match believed to be the target (What >= p_accept)
+    #               0               a rejected / given-up match
+    #               P(target)       a match still being confirmed
+    #               LOST similarity of the object to the target (what the anchor score had dropped since 11-25)
+    #               carrier term    posterior of the object as a carrier, relative to the strongest carrier
+    #         R = room semantics: room_relevance of the room the viewpoint stands in, and of every room it looks
+    #               into (max), from the room-type posterior b_t(h). A viewpoint outside every room gets the best
+    #               room type that may still be undiscovered.
+    # *****
+    def _score_decoupled(self, viewpoint, visible, context):
+        _, lost_rows = self.lost.score_visible_objects(visible, context)
+        by_id = {r.get("object_id"): r for r in lost_rows}
+        top_inst = max(self.where.post_instance.values()) if self.where.post_instance else 0.0
+        # *****
+        # Date: 2026-12-15
+        # Editor: WangZX
+        # Remark: R from the viewpoint's room, or the classified room within s_room_adjacent_m of it (a frontier
+        #         sits on a room polygon's edge, not inside it), and from the rooms of the visible objects that
+        #         have one; nothing known -> the expected relevance of an undiscovered room (room_relevance(None)).
+        #         Before, an unknown room counted as the best undiscovered type and R was 1 everywhere.
+        #         T of a non-target object: max(gated LOST similarity, related_score(label similarity)).
+        # *****
+        room_ids = set()
+        if viewpoint is not None and len(viewpoint) >= 2 and self.polygons:
+            vx, vy = float(viewpoint[0]), float(viewpoint[1])
+            vp_room = self.room_at(vx, vy)
+            if vp_room is None:
+                vp_room = self.room_near(vx, vy, float(getattr(self, "s_room_adjacent_m", 1.0)))
+            if vp_room is not None:
+                room_ids.add(vp_room)
+        t_best, rows = 0.0, []
+        for row in visible or []:
+            obj = row.get("_node") if isinstance(row, dict) else None
+            if not isinstance(obj, dict):
+                continue
+            oid = obj.get("object_id")
+            label = str(obj.get("label") or "").split("#", 1)[0].strip()
+            carrier = self.at.bind_carrier(label, self.vocab)
+            rid = self.object_room(obj)
+            if rid is not None:
+                room_ids.add(rid)
+            lost = by_id.get(oid) or {}
+            target = self.is_target(lost, context)
+            rejected = target and self.rejects is not None and self.rejects.contains(obj)
+            if rejected:
+                t = 0.0
+            elif target:
+                p_what = self.what(obj) if self.what is not None else None
+                t = 1.0 if p_what is None or float(p_what) >= self.p_accept else float(p_what)
+            else:
+                t = max(float(lost.get("lost_similarity") or 0.0),
+                        self.related_score(lost.get("label_similarity")))
+                if carrier and not self.anchor_free and top_inst > 0.0:
+                    t = max(t, self.where.anchor_score(obj, carrier) / top_inst)
+            t = max(0.0, min(1.0, t))
+            t_best = max(t_best, t)
+            rows.append({"object_id": oid, "label": label, "carrier": carrier, "room_id": rid,
+                         "room_type": self.rooms.get(rid), "anchor_score": round(t, 4),
+                         "checked": bool(carrier) and self.where.coverage(obj, carrier) >= 0.8,
+                         "target_match": bool(target and not rejected), "distance_m": row.get("distance_m"),
+                         "lost_similarity": lost.get("lost_similarity"),
+                         "label_similarity": lost.get("label_similarity"), "bbox": obj.get("bbox")})
+        r_best = (max(self.where.room_relevance(rid) for rid in room_ids) if room_ids
+                  else self.where.room_relevance(None))
+        # 2026-12-14 WangZX: the two terms of the last call, for the candidate fields sem_t / sem_r
+        self.last_terms = (round(t_best, 4), round(r_best, 4))
+        if t_best >= 1.0:
+            return 1.0, rows                     # the target itself is in view
+        s = self.s_w_target * t_best + self.s_w_room * r_best
+        return max(0.0, min(1.0, s)), rows
+
+    def related_score(self, label_similarity):
+        """2026-12-15 WangZX: T of a related, non-target object -- 0 at s_related_lo, s_related_max at
+        s_related_hi and above (ungated label similarity to the target)."""
+        try:
+            ls = float(label_similarity)
+        except (TypeError, ValueError):
+            return 0.0
+        lo, hi = float(getattr(self, "s_related_lo", 0.4)), float(getattr(self, "s_related_hi", 0.75))
+        top = float(getattr(self, "s_related_max", 0.5))
+        if hi <= lo or top <= 0.0:
+            return 0.0
+        return round(top * max(0.0, min(1.0, (ls - lo) / (hi - lo))), 4)
 
     def _score(self, visible, context, rooms_scored):
         _, lost_rows = self.lost.score_visible_objects(visible, context)
@@ -587,15 +730,38 @@ class AnchorGain:
             rtype = self.rooms.get(rid)
             target = self.is_target(by_id.get(oid), context)
             checked = oid in self.checked
-            if target:
+            # *****
+            # Date: 2026-12-10
+            # Editor: WangZX
+            # Remark: Lifecycle P1. A match in the reject set is no target (it used to keep S = 1 after the VLM
+            #         rejected it, pulling viewpoints back to it). With the What belief a match scores S = 1 only
+            #         once believed (>= p_accept), else its probability; an unseen match keeps the old S = 1.
+            #         With the Where belief carriers / rooms score their posterior; "checked" = coverage >= 0.8.
+            # *****
+            if target and self.rejects is not None and self.rejects.contains(obj):
+                target = False
+            target_p = 1.0
+            if target and self.what is not None:
+                p_what = self.what(obj)
+                target_p = 1.0 if p_what is None else float(p_what)
+            if self.where is not None and carrier:
+                checked = self.where.coverage(obj, carrier) >= 0.8
+            if target and target_p >= self.p_accept:
                 score, target_seen = 1.0, True
-            elif self.region_mode:
-                score = 0.0 if rid in rooms_scored else self.room_probability(rid)
+            elif self.region_mode or self.anchor_free:
+                if self.where is not None:
+                    score = 0.0 if rid in rooms_scored else self.where.room_score(rid)
+                else:
+                    score = 0.0 if rid in rooms_scored else self.room_probability(rid)
                 rooms_scored.add(rid)
+            elif self.where is not None:
+                score = self.where.anchor_score(obj, carrier)
             elif checked:
                 score = 0.0
             else:
                 score = self.at.anchor_probability(carrier, rtype, self.hypotheses, self.rooms_of_type)
+            if target and target_p < self.p_accept:
+                score = max(score, target_p)                 # 2026-12-10 WangZX: a candidate not believed yet
             total += score
             lost = by_id.get(oid) or {}
             rows.append({"object_id": oid, "label": label, "carrier": carrier, "room_id": rid,
@@ -1079,6 +1245,7 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
             g = geo.evaluate(fr["viewpoint"])
         s = 0.0
         s_heading = None
+        view_heads = {}                  # 2026-12-14 WangZX: object_id -> heading indices it is visible from
         d = candidate_distance(fr, robot)
         room_gain, room_evidence = 0.0, None
         room_prior = semantic_context.get("room_prior")
@@ -1116,6 +1283,10 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
             if use_sem and hasattr(semantic, "score_viewpoint"):
                 s, candidate["visible_objects"] = semantic.score_viewpoint(fr["viewpoint"], visible,
                                                                            semantic_context)
+                terms = getattr(semantic, "last_terms", None)
+                if terms is not None and getattr(semantic, "s_mode", None) == "decoupled" \
+                        and getattr(semantic, "where", None) is not None:
+                    candidate["sem_t"], candidate["sem_r"] = terms
             elif use_sem:
                 s, candidate["visible_objects"] = semantic.score_visible_objects(visible, semantic_context)
             else:
@@ -1135,6 +1306,8 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
                         s_heading.append(semantic.score_viewpoint(fr["viewpoint"], seen, semantic_context)[0])
                     else:
                         s_heading.append(semantic.score_visible_objects(seen, semantic_context)[0])
+                view_heads = {(r.get("_node") or {}).get("object_id") or r.get("object_id"):
+                              tuple(r.get("headings") or ()) for r in visible}
                 for row in candidate.get("visible_objects") or []:
                     row.pop("headings", None)
             for row in visible:
@@ -1164,9 +1337,28 @@ def evaluate_candidates(grid, info, frontier_payload, params=None, semantic=None
                              geo_gain_bits=round(g_heading[k], 3), heading_turn_deg=round(math.degrees(turn[k])),
                              heading_utilities=[round(u, 4) for u in u_heading])
             s = s_heading[k]
+            # 2026-12-14 WangZX: lifecycle P3 L2 -- which visible objects the chosen heading actually sees
+            if view_heads:
+                for row in candidate.get("visible_objects") or []:
+                    row["in_view"] = k in view_heads.get(row.get("object_id"), ())
         semantic_gain = s + room_gain
         candidate["sem_gain"] = round(semantic_gain, 4)
-        candidate["lost_sem_gain"] = round(s, 4)
+        # *****
+        # Date: 2026-12-14
+        # Editor: WangZX
+        # Remark: Renamed from lost_sem_gain: with the anchor scorer this value is not a LOST score, which the old
+        #         name suggested. scorer_sem_gain = the scorer's own S (before the SUN room term); sem_scorer says
+        #         which scorer produced it (lost | anchor | decoupled).
+        # *****
+        candidate["scorer_sem_gain"] = round(s, 4)
+        if not use_sem:
+            candidate["sem_scorer"] = "none"
+        elif not hasattr(semantic, "score_viewpoint"):
+            candidate["sem_scorer"] = "lost"
+        elif getattr(semantic, "where", None) is not None and getattr(semantic, "s_mode", None) == "decoupled":
+            candidate["sem_scorer"] = "decoupled"
+        else:
+            candidate["sem_scorer"] = "anchor"
         g_used = g_heading[k] if fov_mode else g
         candidate["utility"] = round(utility(g_used, semantic_gain, d, reachable, p), 4)
         out.append(candidate)

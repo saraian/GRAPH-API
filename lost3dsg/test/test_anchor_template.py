@@ -673,3 +673,45 @@ def test_found_anchor_aligner_same_group(tmp_path, monkeypatch):
     assert a.same_group("bed", "wardrobe")[0] is False                       # both grouped, no shared group
     assert a.same_group("lamp", "wardrobe")[0] is None                       # lamp in no group
     assert a.same_group("couch", "wardrobe")[0] is None                      # not aligned
+
+
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: Deferred mode L (init_target defer_l): the fallback is returned at once without an LLM call;
+#         resume_l runs mode L later with the same post-processing and write-back, or raises.
+# *****
+def test_init_deferred_mode_l_resumes_later(tmp_path):
+    cache = ac.AnchorCache(tmp_path / "none.json", tmp_path / "ws" / "online.json")
+    calls = []
+
+    def llm(system, user, temp):
+        calls.append(1)
+        return json.dumps(copy.deepcopy(SCHEMA_B)), {"model": "fake", "latency_s": 0.1}
+
+    snap = {"rooms": [{"id": "room_1", "type": "living_room"}], "carriers": ["sofa"], "openings": []}
+    res = ac.init_target("humidifier", cache, llm_fn=llm, snapshot_fn=lambda: snap, out_dir=tmp_path,
+                         log=lambda m: None, defer_l=True)
+    assert res["mode"] == "fallback" and "pending" in res["reason"] and not calls
+    assert callable(res["resume_l"]) and (tmp_path / "anchor" / "init.json").exists()
+    late = res["resume_l"]()
+    assert late["mode"] == "L" and late["llm_calls"] == 1 and calls == [1] and late["deferred_l"]
+    assert sum(h["b0"] for h in late["hypotheses"]) == pytest.approx(1.0, abs=1e-3)
+    assert "llm_s" in late["timing"] and (tmp_path / "anchor" / "init_L.json").exists()
+    assert ac.init_target("humidifier", cache, llm_fn=None, log=lambda m: None)["mode"] == "T"
+
+
+def test_init_deferred_mode_l_failure_raises_and_hit_is_not_deferred(tmp_path):
+    cache = ac.AnchorCache(tmp_path / "none.json", tmp_path / "online.json")
+
+    def broken(*a):
+        raise TimeoutError("slow")
+
+    res = ac.init_target("humidifier", cache, llm_fn=broken, log=lambda m: None, defer_l=True)
+    with pytest.raises(TimeoutError):
+        res["resume_l"]()
+    off = tmp_path / "templates.json"
+    off.write_text(json.dumps({"templates": {"vase": _vase_template()}}))
+    hit = ac.init_target("vase", ac.AnchorCache(off, tmp_path / "online.json"), llm_fn=broken,
+                         log=lambda m: None, defer_l=True)
+    assert hit["mode"] == "T" and "resume_l" not in hit

@@ -42,6 +42,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -159,6 +160,25 @@ def _scene_arg(text):
     return text if text.startswith("hm3d_") else "hm3d_" + text
 
 
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: --sample N: N distinct scenes drawn at random, one random episode in each, so successive sweeps do not
+#         keep testing the same five scenes. The seed is printed and stored in results.json (meta.sample); the
+#         same --seed reproduces the draw. Applied after the same-floor filter.
+# *****
+def sample_episodes(episodes, n, seed):
+    """Pick n distinct scenes at random (seeded) and one random episode per scene."""
+    import random
+    rng = random.Random(int(seed))
+    by_scene = {}
+    for episode in episodes:
+        by_scene.setdefault(episode["scene"], []).append(episode)
+    scenes = sorted(by_scene)
+    picked = rng.sample(scenes, min(int(n), len(scenes)))
+    return [rng.choice(by_scene[name]) for name in picked]
+
+
 def _select_episodes(episodes, wanted):
     """--episode accepts "499" or "hm3d_00861:499".
 
@@ -222,8 +242,20 @@ def command_for(episode, mode, schedule_path, config, executor=""):
     return cmd
 
 
-def spawn_env(episode):
+def spawn_env(episode, extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("FEED_SPAWN_")}
+    # *****
+    # Date: 2026-12-10
+    # Editor: WangZX
+    # Remark: HyLR lifecycle P0 -- the long-term memory of the sweep: GRAPH_API_MEMORY_DIR (the named snapshot,
+    #         see cmd_run --memory) and GRAPH_API_MEMORY_WRITE=0 (--memory-freeze, ablation w/o cross-episode
+    #         memory). Both are read by hylr_memory.py inside the container.
+    # *****
+    for key, value in (extra or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = str(value)
     env["FEED_SPAWN_XYZ"] = ",".join(f"{v:.6f}" for v in episode["start"])
     rotation = episode.get("start_rotation") or []
     if len(rotation) == 4:
@@ -244,6 +276,46 @@ def spawn_env(episode):
             # view point per object (habitat frame) the hover image is rendered from; null = feed picks one
             "views": [[round(v, 3) for v in o["view"]] if o.get("view") else None for o in kept]})
     return env
+
+
+def _fingerprint(path):
+    """Short content hash of the memory layer, so two sweeps of the same name are comparable."""
+    import hashlib
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "empty"
+
+
+def _prepare_memory(args, workspace):
+    """Lifecycle P0: the sweep's named long-term memory and the env its runs get.
+
+    The snapshot lives in the workspace (/ws inside the container, mounted from the host), not under the
+    results directory, because the container mounts the workspace and the run config points there. The first
+    sweep under a name starts from a copy of the shared memory (<ws>/anchor_cache/online.json, the location
+    used before 2026-12-10); later sweeps of that name continue it. --memory-fresh starts it empty.
+    Returns (record for results.json, env extra).
+    """
+    name = str(getattr(args, "memory", "") or "").strip()
+    frozen = bool(getattr(args, "memory_freeze", False))
+    env = {"GRAPH_API_MEMORY_WRITE": "0"} if frozen else {}
+    shared = workspace / "ws" / "anchor_cache" / "online.json"
+    if not name or name == "default":
+        return ({"name": None, "dir": str(shared.parent), "container_dir": "/ws/anchor_cache",
+                 "where": "shared /ws/anchor_cache (no snapshot)", "frozen": frozen,
+                 "fingerprint": _fingerprint(shared)}, env)
+    host = workspace / "ws" / "memory" / _safe(name)
+    host.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "memory_fresh", False):
+        for old in host.glob("*.json"):
+            old.unlink()
+    elif not (host / "online.json").exists() and shared.exists():
+        shutil.copy2(shared, host / "online.json")
+    env["GRAPH_API_MEMORY_DIR"] = "/ws/memory/" + _safe(name)
+    return ({"name": name, "dir": str(host), "container_dir": env["GRAPH_API_MEMORY_DIR"],
+             "where": "named snapshot " + _safe(name), "frozen": frozen, "seeded_from": str(shared)
+             if (host / "online.json").exists() else None,
+             "fingerprint": _fingerprint(host / "online.json")}, env)
 
 
 def aggregate(rows):
@@ -332,25 +404,18 @@ def end_reason(bundle):
 
 
 def stop_scene_operations(scene, before=None):
-    """-> stop every RUNNING sim operation for `scene` and return how many were stopped.
+    """-> stop every sim operation for `scene` that is active or orphaned and return how many were stopped.
 
-    `graphapi status` prints OPERATION / MODE / STATE / INPUT, one row per operation. Only rows
-    that are a sim of this scene are touched; a dashboard or another scene is left alone.
+    Only sim operations of this scene are touched; a dashboard or another scene is left alone.
+    2026-12-14 WangZX: orphans too (see sim_operations) -- a supervisor killed with the sweep leaves a FAILED
+    operation whose containers keep the GPU, and `graphapi stop` is what removes them.
     """
-    try:
-        status = subprocess.run([str(ROOT / "graphapi"), "status"], cwd=str(ROOT),
-                                capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return 0
     stopped = 0
-    for line in (status.stdout or "").splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 4 or parts[1] != "sim" or parts[3] != scene:
-            continue
-        if parts[2] not in ("RUNNING", "DRAINING"):
+    for op in sim_operations():
+        if op["scene"] != scene or not (op["state"] in ("RUNNING", "DRAINING") or op["orphan"]):
             continue
         try:
-            subprocess.run([str(ROOT / "graphapi"), "stop", parts[0]], cwd=str(ROOT),
+            subprocess.run([str(ROOT / "graphapi"), "stop", op["id"]], cwd=str(ROOT),
                            capture_output=True, timeout=120)
             stopped += 1
         except (OSError, subprocess.SubprocessError):
@@ -372,19 +437,122 @@ BUSY_MARK = "owned by another GRAPH-API operation"
 LAUNCH_RETRIES = 3
 
 
-def running_sims():
-    """-> ["<operation> <scene> <state>", ...] for every sim operation `graphapi status` lists as active."""
+# *****
+# Date: 2026-12-14
+# Editor: WangZX
+# Remark: Orphaned sims. Stopping a sweep (SIGINT to its container) made subprocess.run SIGKILL the child
+#         `graphapi run sim` 0.25 s later: the supervisor died before it stopped its sim, the operation turned
+#         FAILED, and its containers kept the GPU lease. `graphapi status` lists active operations only, so the
+#         next sweep saw a free GPU and had all five launches refused within seconds. Now the child runs in its
+#         own session and gets ONE SIGINT with STOP_GRACE_S to stop its sim (graphapi stop after that), and an
+#         orphan -- a sim operation that is not active but still has containers -- counts as busy. An orphan
+#         left by a dashboard sweep that is no longer running is stopped; any other is reported with the
+#         command that stops it.
+# *****
+ACTIVE_STATES = ("PREPARING", "RUNNING", "DRAINING")
+SWEEP_ACTOR_PREFIX = "graphapi-ovon-sweep-"
+STOP_GRACE_S = 180.0
+
+
+def live_operations():
+    """-> ids of the GRAPH-API operations that still have a running container (docker label)."""
     try:
-        status = subprocess.run([str(ROOT / "graphapi"), "status"], cwd=str(ROOT),
-                                capture_output=True, text=True, timeout=60)
+        out = subprocess.run(["docker", "ps", "--filter", "label=graphapi.operation",
+                              "--format", '{{.Label "graphapi.operation"}}'],
+                             capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
+        return set()
+    return {line.strip() for line in (out.stdout or "").splitlines() if line.strip()}
+
+
+def sim_operations():
+    """-> [{id, scene, state, actor, orphan}] for every sim operation that is active or orphaned."""
+    try:
+        status = subprocess.run([str(ROOT / "graphapi"), "status", "--all", "--json"], cwd=str(ROOT),
+                                capture_output=True, text=True, timeout=60)
+        rows = json.loads(status.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
         return []
+    live = None
     out = []
-    for line in (status.stdout or "").splitlines()[1:]:
-        parts = line.split()
-        if len(parts) >= 4 and parts[1] == "sim" and parts[2] in ("PREPARING", "RUNNING", "DRAINING"):
-            out.append(f"{parts[0]} {parts[3]} {parts[2]}")
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get("mode") != "sim":
+            continue
+        state = str(row.get("state") or "")
+        orphan = False
+        if state not in ACTIVE_STATES:
+            live = live_operations() if live is None else live
+            orphan = row.get("operation_id") in live
+            if not orphan:
+                continue
+        out.append({"id": row.get("operation_id"), "scene": row.get("scene"), "state": state,
+                    "actor": row.get("actor") or "", "orphan": orphan})
     return out
+
+
+def _container_running(name):
+    try:
+        out = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == "true"
+
+
+def clear_sweep_orphans(ops, log=print):
+    """Stop the orphans whose supervisor was a dashboard sweep that no longer runs; -> the ids stopped."""
+    stopped = []
+    for op in ops:
+        if not op["orphan"] or not op["actor"].startswith(SWEEP_ACTOR_PREFIX) or _container_running(op["actor"]):
+            continue
+        try:
+            subprocess.run([str(ROOT / "graphapi"), "stop", op["id"]], cwd=str(ROOT),
+                           capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        stopped.append(op["id"])
+        log(f"stopped orphaned sim {op['id']} ({op['scene']}, {op['state']}): its sweep {op['actor']} "
+            "is gone and its containers still held the GPU", flush=True)
+    return stopped
+
+
+def running_sims():
+    """-> ["<operation> <scene> <state>", ...] for every sim operation that holds the GPU: the active ones and
+    the orphans (state shown as ORPHANED(<state>), with the command that stops one). 2026-12-14 WangZX."""
+    ops = sim_operations()
+    if clear_sweep_orphans(ops):
+        ops = sim_operations()
+    return [f"{op['id']} {op['scene']} " + (f"ORPHANED({op['state']}): ./graphapi stop {op['id']}"
+                                            if op["orphan"] else op["state"]) for op in ops]
+
+
+def launch(command, env, cwd, out, timeout, scene=None, started=None):
+    """subprocess.run for one sim launch, except when the sweep is interrupted (Ctrl-C, or SIGINT from the
+    dashboard's STOP SWEEP): the child gets one SIGINT and STOP_GRACE_S to stop its own sim, then the scene's
+    sim operations are stopped, and KeyboardInterrupt is raised again. 2026-12-14 WangZX."""
+    proc = subprocess.Popen(command, env=env, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    except KeyboardInterrupt:
+        out.write(f"\n>>> sweep interrupted: SIGINT to the launcher, up to {STOP_GRACE_S:.0f} s to stop its sim\n")
+        out.flush()
+        try:
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=STOP_GRACE_S)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait()
+        if scene:
+            stopped = stop_scene_operations(scene, before=started)
+            out.write(f">>> launcher exit {proc.returncode}; {stopped} {scene} operation(s) stopped after it\n")
+            out.flush()
+        raise
+    return proc
 
 
 def wait_for_free_gpu(limit_s, poll_s=5.0, sleep=time.sleep):
@@ -397,7 +565,7 @@ def wait_for_free_gpu(limit_s, poll_s=5.0, sleep=time.sleep):
         sleep(poll_s)
 
 
-def _run_once(episode, mode, out, repeat, config, timeout, executor="", busy_wait_s=180.0):
+def _run_once(episode, mode, out, repeat, config, timeout, executor="", busy_wait_s=180.0, env_extra=None):
     schedule = write_schedule(episode, out) if mode == "schedule" else None
     command = command_for(episode, mode, schedule, config, executor)
     log_dir = out / "runs" / _safe(episode["episode_id"])
@@ -416,8 +584,8 @@ def _run_once(episode, mode, out, repeat, config, timeout, executor="", busy_wai
             for attempt in range(1, LAUNCH_RETRIES + 1):
                 started = time.time()
                 mark = fh.tell()
-                proc = subprocess.run(command, env=spawn_env(episode), cwd=str(ROOT),
-                                      stdout=fh, stderr=subprocess.STDOUT, timeout=timeout)
+                proc = launch(command, spawn_env(episode, env_extra), str(ROOT), fh, timeout,
+                              scene=episode["scene"], started=started)     # 2026-12-14 WangZX: see launch
                 exit_code = proc.returncode
                 fh.flush()
                 with log.open() as tail:
@@ -467,6 +635,18 @@ def cmd_run(args):
         if before != len(episodes):
             print(f"same-floor episodes only: {before - len(episodes)} of {before} skipped "
                   f"(every goal object on another storey; --all-floors keeps them)")
+    sample = None
+    if args.sample:
+        if args.scenes or args.episode or args.limit or args.one_per_scene:
+            print("!! --sample cannot be combined with --scenes / --episode / --limit / --one-per-scene",
+                  file=sys.stderr)
+            return 2
+        seed = args.seed if args.seed is not None else int(time.time() * 1000) % 1000003
+        episodes = sample_episodes(episodes, args.sample, seed)
+        sample = {"n": args.sample, "seed": seed, "scenes": [e["scene"] for e in episodes],
+                  "episodes": [f"{e['scene']}:{e['episode_id']}" for e in episodes]}
+        print(f"sample: seed {seed} -> " + ", ".join(sample["episodes"])
+              + f"  (repeat this draw with --seed {seed})")
     if args.one_per_scene:
         first = {}
         for episode in episodes:
@@ -479,7 +659,12 @@ def cmd_run(args):
         return 2
     out = Path(args.out or (ROOT / "results" / "ovon" / _stamp()))
     out.mkdir(parents=True, exist_ok=True)
+    # 2026-12-10 WangZX: lifecycle P0 -- resolve this sweep's long-term memory (see the argparse remark)
     workspace = _workspace(ROOT, args.local)
+    memory, env_extra = _prepare_memory(args, workspace)
+    print(f"memory: {memory['where']}"
+          + (f" (snapshot {memory['name']}, fingerprint {memory['fingerprint']})" if memory["name"] else "")
+          + (" [frozen: no write-back]" if memory["frozen"] else ""))
     roots = _bundle_roots(ROOT, workspace)
     meta = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
             "episodes_file": str(Path(args.episodes).resolve()),
@@ -487,7 +672,9 @@ def cmd_run(args):
             "executor": args.executor or "config default",
             "floors": "all" if args.all_floors else "same floor as the start only",   # 2026-12-03 WangZX
             "distance": "euclidean", "d0": "episode geodesic_distance when present",
-            "bundle_roots": [str(r) for r in roots]}
+            "bundle_roots": [str(r) for r in roots],
+            "memory": memory,
+            "sample": sample}                                     # 2026-12-14 WangZX: --sample draw
     rows = []
     total = len(episodes) * args.repeats
     done = 0
@@ -507,7 +694,7 @@ def cmd_run(args):
             print(f"[{done}/{total}] {episode['episode_id']} run {repeat}/{args.repeats} ...",
                   flush=True)
             run = _run_once(episode, args.mode, out, repeat, args.config, args.timeout, args.executor,
-                            args.busy_wait)
+                            args.busy_wait, env_extra)
             # A run that was stopped or timed out still walked a path and is scored from it; only a
             # launch that left no bundle of this scene (stale lease, missing scene, no key) is
             # "did not start". Scoring that one would report a failed START as a failed SEARCH.
@@ -565,6 +752,11 @@ def main(argv=None):
     run.add_argument("--one-per-scene", action="store_true",
                      help="take the first episode of every selected scene (one object per scene)")
     run.add_argument("--limit", type=int, default=0)
+    # 2026-12-14 WangZX: random scene draw (see sample_episodes)
+    run.add_argument("--sample", type=int, default=0,
+                     help="run N randomly drawn distinct scenes, one random same-floor episode each")
+    run.add_argument("--seed", type=int, default=None,
+                     help="seed of the --sample draw (default: time based, printed and stored in results.json)")
     run.add_argument("--busy-wait", type=float, default=180.0,
                      help="seconds to wait for a running sim (any scene) to release the GPU before a launch")
     run.add_argument("--timeout", type=int, default=1200,
@@ -575,6 +767,23 @@ def main(argv=None):
     run.add_argument("--local", default="", help="alternate config/local.yaml")
     run.add_argument("--all-floors", action="store_true",
                      help="also run episodes whose goal objects are all on another storey (default: skipped)")
+    # *****
+    # Date: 2026-12-10
+    # Editor: WangZX
+    # Remark: HyLR lifecycle P0 -- the sweep's long-term memory (semantic prior + instance / recovery memories
+    #         once P3/P4 land). --memory NAME: the sweep reads and writes <out>/memory/NAME; created on the
+    #         first use from the container's default memory dir (/ws/anchor_cache) so a sweep starts from a
+    #         known, named snapshot and every later sweep is reproducible. --memory-fresh starts it empty.
+    #         --memory-freeze writes nothing (ablation "w/o cross-episode memory"). The previous behaviour
+    #         (every run sharing /ws/anchor_cache) is --memory default.
+    # *****
+    run.add_argument("--memory", default="default",
+                     help="named long-term memory snapshot of this sweep, under <out>/memory/NAME "
+                          "(default: the shared /ws/anchor_cache, i.e. no snapshot)")
+    run.add_argument("--memory-fresh", action="store_true",
+                     help="start the named snapshot empty instead of copying the default memory into it")
+    run.add_argument("--memory-freeze", action="store_true",
+                     help="no long-term write-back during this sweep (ablation w/o cross-episode memory)")
     run.add_argument("--dry-run", action="store_true")
     run.set_defaults(func=cmd_run)
 
