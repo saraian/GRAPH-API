@@ -70,6 +70,13 @@ import hm3d_ground_truth_manifest as _gt_manifest  # noqa: E402
 #         where it is used, so test_ctrl_server's habitat_sim stub keeps working.
 # *****
 from path_follower import blocked_motion_contact, follow_step, heading_action, progress_timed_out  # noqa: E402
+
+OVON_EPISODE_PATH = os.environ.get("FEED_OVON_EPISODE")
+OVON_EPISODE = None
+if OVON_EPISODE_PATH:
+    from graphapi_cli.ovon import FORWARD_STEP_M, MAX_ACTIONS, TURN_STEP_DEG as OVON_TURN_STEP_DEG, score_episode
+
+    OVON_EPISODE = json.loads(Path(OVON_EPISODE_PATH).read_text(encoding="utf-8"))
 # FullTurnDetector (scan_hook.py) counted a full turn for the SAMPLING tour, which turned in
 # 10-degree steps and had no idea when a circle closed. A schedule states its scan angle per
 # stop, so ScheduledTour fires the same hook from its own scan counter at :1597 and the
@@ -389,7 +396,7 @@ def make_sim():
         sensor_specifications=specs,
         action_space={
             "move_forward": habitat_sim.agent.ActionSpec(
-                "move_forward", habitat_sim.agent.ActuationSpec(amount=0.15)),
+                "move_forward", habitat_sim.agent.ActuationSpec(amount=FORWARD_STEP_M if OVON_EPISODE else 0.15)),
             "turn_left": habitat_sim.agent.ActionSpec(
                 "turn_left", habitat_sim.agent.ActuationSpec(amount=TURN_STEP_DEG)),
             "turn_right": habitat_sim.agent.ActionSpec(
@@ -402,6 +409,14 @@ def make_sim():
 
 
 def ensure_navmesh(sim):
+    if OVON_EPISODE:
+        settings = habitat_sim.NavMeshSettings()
+        settings.set_defaults()
+        settings.agent_height = 1.41
+        settings.agent_radius = 0.17
+        settings.agent_max_climb = 0.1
+        settings.cell_height = 0.05
+        return sim.recompute_navmesh(sim.pathfinder, settings)
     if sim.pathfinder.is_loaded:
         return True
     if os.environ.get("FEED_NAVMESH", "0") != "1":
@@ -415,6 +430,24 @@ def ensure_navmesh(sim):
     ok = sim.recompute_navmesh(sim.pathfinder, settings)
     print(f"[feed] navmesh recomputed: {ok}")
     return ok
+
+
+def ovon_goal_path(pathfinder, position):
+    path = habitat_sim.MultiGoalShortestPath()
+    path.requested_start = np.asarray(position, dtype=np.float32)
+    path.requested_ends = np.asarray(OVON_EPISODE["viewpoints"], dtype=np.float32)
+    return path if pathfinder.find_path(path) else None
+
+
+def save_ovon_reference_path(path):
+    payload = {
+        "episode_id": OVON_EPISODE["episode_id"],
+        "distance_m": float(path.geodesic_distance),
+        "points": [habitat_pose_to_ros(point)[0].tolist() for point in path.points],
+    }
+    temporary = STATS_DIR / ".ovon_reference_path.json.tmp"
+    temporary.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+    temporary.replace(STATS_DIR / "ovon_reference_path.json")
 
 
 def habitat_pose_to_ros(position, quat_xyzw=(0.0, 0.0, 0.0, 1.0)):
@@ -733,6 +766,7 @@ class Ctrl:
         self.scan_events = collections.deque()
         # Published by the sim thread each frame, read by /revisit_status. Swapped whole.
         self.revisit = None
+        self.task_termination = None
         # *****
         # Date: 2026-11-22
         # Editor: WangZX
@@ -912,6 +946,9 @@ class CtrlHandler(BaseHTTPRequestHandler):
             CTRL.auto_mode = q.get("enabled", "true").lower() in ("1", "true", "yes", "on")
             self._json({"success": True, "auto_mode": CTRL.auto_mode})
         elif path == "/action":
+            if CTRL.task_termination is not None:
+                self._json({"success": False, "termination": CTRL.task_termination})
+                return
             act = q.get("act") or q.get("action") or ""
             # 2026-12-03 WangZX: + yaw (ObjectNav heading mode); it was dropped here, so a heading goto fell back
             # to an in-place scan of `amount` frames, always counter-clockwise
@@ -958,6 +995,7 @@ class CtrlHandler(BaseHTTPRequestHandler):
             # Remark: Also report auto_mode, read by exploration_controller_node and shown by the BEV button.
             # *****
             self._json({"success": True, "auto_mode": CTRL.auto_mode,
+                        "task_termination": CTRL.task_termination,
                         **(CTRL.revisit or {"active": None, "last": None})})
         elif path == "/get_config":
             self._json({"success": True, "config": CTRL.config})
@@ -1452,12 +1490,14 @@ POST_SCAN_HOOK = os.environ.get("FEED_POST_SCAN_HOOK",
 # commits only after merge_min_consecutive cycles of about 3.2 s each have seen the same pair. At
 # 10 that is 36 frames = 3.75 cycles; at 20 it is 18 = 1.87, and NO stop clears a threshold of 2.
 # 20 was tried on 2026-09-11 for the 36% of run time scans cost, and reverted the same day.
-TURN_STEP_DEG = float(os.environ.get("FEED_TURN_STEP_DEG", hab_cfg.get("turn_step_deg", 10.0)))
+TURN_STEP_DEG = (OVON_TURN_STEP_DEG if OVON_EPISODE else
+                 float(os.environ.get("FEED_TURN_STEP_DEG", hab_cfg.get("turn_step_deg", 10.0))))
 if TURN_STEP_DEG <= 0 or TURN_STEP_DEG > 180:
     raise SystemExit(f"[feed] turn_step_deg={TURN_STEP_DEG}; expected a positive angle under 180")
 
 # A full turn at the step above.
-REVISIT_SCAN_FRAMES = int(os.environ.get("FEED_REVISIT_SCAN", hab_cfg.get("revisit_scan_frames", int(round(360.0 / TURN_STEP_DEG)))))
+REVISIT_SCAN_FRAMES = (360 // OVON_TURN_STEP_DEG if OVON_EPISODE else
+                       int(os.environ.get("FEED_REVISIT_SCAN", hab_cfg.get("revisit_scan_frames", int(round(360.0 / TURN_STEP_DEG))))))
 # Arrival tolerance, against the follower's own goal_radius of 0.4 m plus a margin: the follower
 # stops "close enough", and a target it never approached must not be read as a reach.
 REVISIT_ARRIVAL_TOL_M = float(os.environ.get("FEED_REVISIT_ARRIVAL_TOL",
@@ -2355,6 +2395,7 @@ class TaskExecutor:
         self.end_reason = None         # task_complete | task_timeout
         self.done_requested = False    # set by /action?act=task_done
         self.aborted = False           # 2026-12-01 WangZX: set by /action?act=abort (nothing left to explore)
+        self.actions_taken = 0
         # *****
         # Date: 2026-11-22
         # Editor: WangZX
@@ -2473,6 +2514,7 @@ class TaskExecutor:
             return "unreachable"
         before = np.asarray(agent.get_state().position, dtype=np.float64)
         self.sim.step(action)
+        self.actions_taken += 1
         state["frames"] += 1
         if action == "move_forward":
             moved = float(np.linalg.norm(np.asarray(agent.get_state().position, dtype=np.float64) - before))
@@ -2684,6 +2726,7 @@ class TaskExecutor:
                           f"{action or 'no turn'}", flush=True)
                 if action is not None and r.turn_frames < int(round(360.0 / TURN_STEP_DEG)):
                     agent.act(action)
+                    self.actions_taken += 1
                     r.turn_frames += 1
                     return
                 r.turned = True
@@ -2691,6 +2734,7 @@ class TaskExecutor:
                       f"{r.turn_frames} turn frames; dwell {self.scan_left} frames", flush=True)
         else:
             agent.act("turn_left")
+            self.actions_taken += 1
         self.scan_left -= 1
         r.scan_left = self.scan_left
         if self.scan_left <= 0:
@@ -2773,7 +2817,19 @@ def main(sim=None, session_context=None, runtime=None):
 
     have_nav = ensure_navmesh(sim)
     state = habitat_sim.AgentState()
-    if have_nav:
+    if OVON_EPISODE:
+        from habitat_sim.utils.common import quat_from_coeffs
+
+        if TASK_MODE != "ObjectNav" or TASK_EXECUTOR != "primitive" or TASK_TARGET != OVON_EPISODE["target"]:
+            raise ValueError("OVON requires primitive ObjectNav with the episode target")
+        if Path(SCENE).parent.name != Path(OVON_EPISODE["scene_id"]).parent.name:
+            raise ValueError("the configured Habitat scene does not match the OVON episode")
+        if not have_nav:
+            raise ValueError("could not build the OVON navigation mesh")
+        sim.pathfinder.seed(SEED)
+        state.position = np.asarray(OVON_EPISODE["start_position"], dtype=np.float32)
+        state.rotation = quat_from_coeffs(OVON_EPISODE["start_rotation"])
+    elif have_nav:
         sim.pathfinder.seed(SEED)
         # *****
         # Date: 2026-12-01
@@ -2840,6 +2896,15 @@ def main(sim=None, session_context=None, runtime=None):
         c = (np.array(bb.min) + np.array(bb.max)) / 2
         state.position = np.array([c[0], float(bb.min[1]) + 0.1, c[2]], dtype=np.float32)
     agent.set_state(state)
+    if OVON_EPISODE:
+        start_path = ovon_goal_path(sim.pathfinder, agent.get_state().position)
+        if start_path is None or not math.isfinite(start_path.geodesic_distance):
+            raise ValueError("OVON episode has no reachable goal viewpoints from the start pose")
+        start_distance = float(start_path.geodesic_distance)
+        try:
+            save_ovon_reference_path(start_path)
+        except (OSError, ValueError) as exc:
+            print(f"[feed] OVON reference path could not be saved: {exc}")
     object_controller = DynamicObjectController(sim, agent)
 
     # No handler here (owner ruling 2026-09-08 12:15, rule 14): a sampling failure stops the launch.
@@ -3075,6 +3140,8 @@ def main(sim=None, session_context=None, runtime=None):
         # *****
         elif act == "task_done":
             if UNKNOWN_SCENE_TASK:
+                if OVON_EPISODE:
+                    tour.actions_taken += 1
                 tour.done_requested = True
                 print(f"[feed] TASK {TASK_MODE}: task_done received", flush=True)
             else:
@@ -3221,11 +3288,26 @@ def main(sim=None, session_context=None, runtime=None):
         # *****
         if UNKNOWN_SCENE_TASK and not tour.house_done:
             timed_out = TASK_MAX_DURATION_S > 0 and (t0 - t_start) >= TASK_MAX_DURATION_S
-            if tour.done_requested or timed_out:
+            exhausted = bool(OVON_EPISODE and tour.actions_taken >= MAX_ACTIONS)
+            if tour.done_requested or timed_out or exhausted:
                 tour.end_reason = ("task_failed" if getattr(tour, "aborted", False)
-                                   else "task_complete" if tour.done_requested else "task_timeout")
+                                   else "task_complete" if tour.done_requested
+                                   else "action_budget" if exhausted else "task_timeout")
                 tour.house_done = True
+                CTRL.task_termination = tour.end_reason
                 tour.revisit = None
+                if OVON_EPISODE:
+                    termination = {"task_failed": "abort", "task_complete": "stop",
+                                   "action_budget": "action_budget", "task_timeout": "wall_timeout"}[tour.end_reason]
+                    final_position = agent.get_state().position
+                    goal_path = ovon_goal_path(sim.pathfinder, final_position)
+                    final_distance = float(goal_path.geodesic_distance) if goal_path is not None else math.inf
+                    metrics = score_episode(OVON_EPISODE, start_distance, final_distance,
+                                            total_distance_m, tour.actions_taken, termination)
+                    metrics["final_position"] = final_position.tolist()
+                    pending = STATS_DIR / ".ovon_metrics.json.tmp"
+                    pending.write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                    pending.replace(STATS_DIR / "ovon_metrics.json")
                 print(f"[feed] TASK {TASK_MODE} ended: {tour.end_reason} after {t0 - t_start:.0f}s",
                       flush=True)
         if tour is not None and getattr(tour, "house_done", False):
@@ -3252,6 +3334,8 @@ def main(sim=None, session_context=None, runtime=None):
                 break
         while CTRL.actions:
             queued_act, queued_params = CTRL.actions.popleft()
+            if OVON_EPISODE and (tour.house_done or tour.done_requested or queued_act not in ("goto", "task_done", "abort")):
+                continue
             exec_manual(queued_act, queued_params)
 
         # Scene-graph mutations are queued by the HTTP threads and executed
@@ -3263,7 +3347,9 @@ def main(sim=None, session_context=None, runtime=None):
             item["result"] = object_controller.execute(item["command"])
             item["done"].set()
 
-        if tour is not None and tour.revisit is not None:
+        if OVON_EPISODE and (tour.done_requested or tour.house_done):
+            label = "STOPPED"
+        elif tour is not None and tour.revisit is not None:
             # AHEAD OF THE MANUAL BRANCH TOO. A goto is an explicit instruction; having it
             # silently ignored because the viewer happened to leave auto_mode off is the
             # failure this command exists to remove.
@@ -3321,7 +3407,7 @@ def main(sim=None, session_context=None, runtime=None):
         ag_state = agent.get_state()
         curr_pos = np.asarray(ag_state.position, dtype=np.float64)
         step_dist = float(np.linalg.norm(curr_pos - last_pos))
-        if step_dist > 0.001:
+        if OVON_EPISODE or step_dist > 0.001:
             total_distance_m += step_dist
         total_steps += 1
         last_pos = curr_pos

@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Any, Dict, Tuple
 
@@ -175,7 +176,7 @@ class VlmClient:
             excluded_labels=excluded,
         )
 
-    def call_boxer_proposals_semantics(self, prompt_path, rgb, proposals):
+    def call_boxer_proposals_semantics(self, prompt_path, rgb, proposals, *, target=None, deadline=None):
         """Classify indexed proposals from pixels, preserving IDs but hiding OWL labels."""
         # OWLv2's category prediction must not bias the VLM's semantic decision.
         # Keep only geometry, confidence and the stable index in the prompt payload.
@@ -184,7 +185,7 @@ class VlmClient:
             for proposal in proposals
         ]
         batch_size = int((CFG.get("vlm") or {}).get("proposals_per_request", 0) or 0)
-        if batch_size > 0 and len(proposals) > batch_size:
+        if not target and batch_size > 0 and len(proposals) > batch_size:
             batches = [proposals[i:i + batch_size]
                        for i in range(0, len(proposals), batch_size)]
             combined = {}
@@ -193,13 +194,25 @@ class VlmClient:
                     "info", f"[VLM] Boxer proposal batch {batch_index}/{len(batches)} "
                     f"({len(batch)} proposals)")
                 combined.update(self.call_boxer_proposals_semantics(
-                    prompt_path, rgb, batch))
+                    prompt_path, rgb, batch, deadline=deadline))
             return combined
         if not proposals:
             return {}
         height, width = rgb.shape[:2]
-        with open(prompt_path, encoding="utf-8") as prompt_file:
-            prompt = prompt_file.read()
+        if target:
+            prompt = (
+                "Inspect the RGB frame for the requested target " + json.dumps(target, ensure_ascii=False) +
+                ". Each proposal has a stable index and a box [x_min, y_min, x_max, y_max] in pixels "
+                "in the {IMAGE_WIDTH} by {IMAGE_HEIGHT} image. Return only proposals whose pixels show "
+                "the requested object. A part or accessory alone does not count as the whole object. "
+                "Use the actual visible category as label and provide concise visible description, "
+                "color and material, using unknown where needed. Keep the original proposal indices. "
+                "Return only JSON with an objects array of proposal_index, label, description, color "
+                "and material entries. If no proposal matches, return an empty objects array. "
+                "Proposals: {BOXER_PROPOSALS}")
+        else:
+            with open(prompt_path, encoding="utf-8") as prompt_file:
+                prompt = prompt_file.read()
         prompt = prompt.replace("{IMAGE_WIDTH}", str(width)).replace(
             "{IMAGE_HEIGHT}", str(height))
         prompt = prompt.replace(
@@ -211,7 +224,7 @@ class VlmClient:
         # multimodal request needlessly large in cluttered scenes. Keep every proposal in
         # the prompt, and crop only the smallest boxes up to the configured budget.
         vlm_config = CFG.get("vlm") or {}
-        crop_limit = max(0, int(vlm_config.get("boxer_max_proposal_crops", 6)))
+        crop_limit = 0 if target else max(0, int(vlm_config.get("boxer_max_proposal_crops", 6)))
         def proposal_area(proposal):
             try:
                 x0, y0, x1, y1 = (float(value) for value in proposal.get("bbox"))
@@ -239,14 +252,25 @@ class VlmClient:
             })
         payload = None
         last_parse_error = None
+        encoded_frame = self._encode(rgb)
         for parse_attempt in range(2):
+            request_options = {}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Boxer frame VLM budget exhausted")
+                request_options.update(timeout=remaining, retries=0,
+                                       request_kind="boxer_confirmation" if target else "boxer_exploration")
             raw = self._vlm_call(
                 prompt,
-                self._encode(rgb),
+                encoded_frame,
                 response_format=BOXER_SEMANTICS_RESPONSE_FORMAT,
                 image_detail="high",
                 additional_images=zoom_images,
+                **request_options,
             )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Boxer frame VLM budget exhausted")
             cleaned = re.sub(r"```(?:json)?|```", "", raw, flags=re.IGNORECASE).strip()
             try:
                 candidate = json.loads(cleaned)
