@@ -590,6 +590,15 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             self.create_subscription(
                 String, os.environ.get("SCAN_COMPLETE_TOPIC", "/habitat/scan_complete"),
                 self._on_confirmation_view, 10, callback_group=self.capture_cb_group)
+            # *****
+            # Date: 2026-12-16
+            # Editor: WangZX
+            # Remark: The hybrid exploration controller publishes confirmation_view_stamp on its own topic
+            #         (verify view reached and dwelling); the scan_complete subscription above is kept.
+            # *****
+            self.create_subscription(
+                String, os.environ.get("CONFIRMATION_VIEW_TOPIC", "/objectnav/confirmation_view"),
+                self._on_confirmation_view, 10, callback_group=self.capture_cb_group)
         self._queue_captured = 0
         self._queue_redundant = 0
         self._queue_dropped = 0

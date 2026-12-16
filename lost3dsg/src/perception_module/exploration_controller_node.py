@@ -269,6 +269,18 @@ def _node_class():
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
             self.pub_status = self.create_publisher(String, STATUS_TOPIC, latched)
+            # *****
+            # Date: 2026-12-16
+            # Editor: WangZX
+            # Remark: Focus confirmation trigger. When a verify view (info_gain_node candidate V0, rectify
+            #         "verify") reaches its heading dwell, the robot faces the object: publish
+            #         {"confirmation_view_stamp": now} so perception_2 moves the next frame to the head of its
+            #         queue and (Boxer) asks a target-focused VLM in parallel. Own topic, not
+            #         /habitat/scan_complete, because object_manager_6 starts a merge pass on every message there.
+            # *****
+            self.pub_confirm_view = self.create_publisher(
+                String, os.environ.get("CONFIRMATION_VIEW_TOPIC", "/objectnav/confirmation_view"), 10)
+            self.confirm_view_xy = None       # viewpoint of the verify goto in flight, until its dwell is seen
             self.buffer = Buffer()
             self.listener = TransformListener(self.buffer, self)
             self.map = None
@@ -752,6 +764,14 @@ def _node_class():
                 return
             auto = bool(st.get("auto_mode"))
             active = st.get("active")
+            # *****
+            # Date: 2026-12-16
+            # Editor: WangZX
+            # Remark: How the feed ended the task (task_complete | task_failed | task_timeout | action_budget) and
+            #         the OVON score, for the viewer's TASK FAIL banner. Set before the target_found return.
+            # *****
+            self.state["task_end"] = st.get("task_termination")
+            self.state["ovon_result"] = st.get("ovon_result")
             if self.nav2_follower is not None:
                 self.nav2_follower.sync(None if active and active.get("retrace") else active)
             self.state["auto"] = auto
@@ -845,6 +865,7 @@ def _node_class():
                                                    f"{self.auto_target[1]:.2f}) refused again; blacklisted")
                     self.auto_target = None
 
+            self.confirm_view_check(active)                      # 2026-12-16 WangZX: before rectify_step returns
             if self.rect_on and self.rectify_step(robot, active, rect_reached, rect_failed):
                 return
             if (active and active.get("phase") == "scan" and self.dwell_goto
@@ -1662,9 +1683,36 @@ def _node_class():
                 look, extra = cand.get("look_up_frames"), {}
                 if isinstance(look, (int, float)) and look > 0:
                     extra = {"look_up": int(look), "look_up_deg": cand.get("look_up_deg")}
-                return self.send_goto(robot, cand["viewpoint"], cand.get("id"), yaw=float(yaw),
+                sent = self.send_goto(robot, cand["viewpoint"], cand.get("id"), yaw=float(yaw),
                                       dwell=self.heading_dwell_frames, **extra)
+                if sent and cand.get("rectify") == "verify":     # 2026-12-16 WangZX: focus confirmation
+                    self.confirm_view_xy = [float(cand["viewpoint"][0]), float(cand["viewpoint"][1])]
+                return sent
             return self.send_goto(robot, cand["viewpoint"], cand.get("id"))
+
+        # *****
+        # Date: 2026-12-16
+        # Editor: WangZX
+        # Remark: Publish the confirmation view stamp once the verify goto in flight is dwelling at its
+        #         viewpoint (feed phase "scan", same target). The stamp is this node's ROS clock, the clock the
+        #         feed stamps its frames with, so the first frame captured after it is a dwell frame.
+        # *****
+        def confirm_view_check(self, active):
+            xy = getattr(self, "confirm_view_xy", None)
+            if xy is None or not active or active.get("phase") != "scan":
+                return False
+            target = active.get("target_ros") or []
+            if len(target) < 2 or math.dist(target[:2], xy) > 0.05:
+                return False
+            stamp = self.get_clock().now().nanoseconds * 1e-9
+            msg = String()
+            msg.data = json.dumps({"confirmation_view_stamp": stamp, "source": "verify_view",
+                                   "viewpoint": [round(xy[0], 3), round(xy[1], 3)]})
+            self.pub_confirm_view.publish(msg)
+            self.confirm_view_xy = None
+            self.get_logger().info(f"[CONFIRM-VIEW] verify view reached at ({xy[0]:.2f}, {xy[1]:.2f}); "
+                                   f"confirmation frame requested after {stamp:.3f}")
+            return True
 
         def send_goto(self, robot, xy, cid, retrace=False, yaw=None, dwell=None, look_up=None, look_up_deg=None):
             params = {"act": "goto", "x": f"{xy[0]:.3f}", "y": f"{xy[1]:.3f}", "z": f"{robot[2]:.3f}"}
@@ -1689,6 +1737,7 @@ def _node_class():
             if cid is not None and getattr(self, "rect_on", False):          # 2026-12-14 WangZX: P3 L1
                 self.rect_targets = (self.rect_targets + [(float(xy[0]), float(xy[1]))])[-8:]
             self.dwell_goto, self.dwell_arrival = yaw is not None, None      # 2026-12-03 WangZX
+            self.confirm_view_xy = None       # 2026-12-16 WangZX: goto_candidate sets it again for a verify view
             self.nav2_replacement = None
             self.nav2_fallback_request = None
             # Wait for the feed to report the new goto (or to refuse it) before sending another.

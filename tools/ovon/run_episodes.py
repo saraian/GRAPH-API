@@ -764,9 +764,19 @@ def cmd_run(args):
               "`bash tools/download_boxer_checkpoints.sh` and `./graphapi setup sim --rebuild` first",
               file=sys.stderr)
         return 2
+    # *****
+    # Date: 2026-12-16
+    # Editor: WangZX
+    # Remark: The exploration controller now publishes confirmation_view_stamp at verify views. Focus
+    #         confirmation needs the perception frame queue, so it defaults --frame-queue-max to 2 (the OVON
+    #         launch's value); the target-focused parallel VLM call is Boxer-only, queue priority works for both.
+    # *****
     if args.focus_confirmation:
-        print("note: --focus-confirmation takes effect only with --detector boxer and a feed that publishes "
-              "confirmation_view_stamp (not in the repository yet)")
+        if not args.frame_queue_max:
+            args.frame_queue_max = 2
+        print("note: --focus-confirmation: frame queue " + str(args.frame_queue_max) + "; confirmation frames "
+              "jump the queue at verify views" + ("" if args.detector == "boxer" else
+              " (target-focused parallel VLM call needs --detector boxer)"))
     overrides = detection_overrides(args)
     config = str(derived_config(args.config, overrides, out)) if overrides else args.config
     if args.protocol == "ovon":
@@ -835,7 +845,9 @@ def cmd_run(args):
                 score = ovon_score(bundle) or {
                     "success": None, "spl": None, "soft_spl": None, "dtg_m": None, "d0_m": None,
                     "path_m": None, "poses": len(poses),
-                    "reason": "not scored: no ovon_metrics.json (the feed does not implement the OVON protocol yet)"}
+                    # 2026-12-16 WangZX: the feed scores OVON since 4f7524d; no file = the run ended before that
+                    "reason": "not scored: no ovon_metrics.json (the run ended before the feed scored it, "
+                              "e.g. stopped by hand or crashed)"}
             else:
                 score = ep_mod.score_episode(episode, poses)
             row_end = end_reason(bundle)

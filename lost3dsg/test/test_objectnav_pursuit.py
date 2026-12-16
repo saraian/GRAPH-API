@@ -578,3 +578,42 @@ def test_group_judge_prompt_asks_for_the_kind_and_states_the_size():
     assert "only resembles" in p and "only part of it" in p
     assert "about 2.46 x 1.13 x 0.74 m" in p and '"sofa"' in p
     assert "measured size" not in group_judge_prompt("sofa", "chair", [], None)
+
+
+# *****
+# Date: 2026-12-16
+# Editor: WangZX
+# Remark: Focus confirmation trigger: a verify-view goto publishes confirmation_view_stamp once, when the feed
+#         reports it dwelling (phase scan) at that viewpoint; other gotos and travel phases publish nothing.
+# *****
+def _confirm_view_controller():
+    import json as _json
+    c = _controller()
+    c.published = []
+    c.pub_confirm_view = types.SimpleNamespace(publish=lambda m: c.published.append(_json.loads(m.data)))
+    c.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=123_500_000_000))
+    c.heading_mode, c.heading_dwell_frames, c.confirm_view_xy = "fov", 3, None
+    return c
+
+
+def test_verify_view_publishes_confirmation_stamp_once_at_its_dwell():
+    c = _confirm_view_controller()
+    c.send_goto = lambda robot, xy, cid, **kw: True
+    assert c.goto_candidate((0.0, 0.0, 0.0), {"id": "V0", "viewpoint": [2.0, 1.0], "best_yaw": 0.5,
+                                               "rectify": "verify"})
+    assert c.confirm_view_check({"phase": "travel", "target_ros": [2.0, 1.0, 0.0]}) is False
+    assert c.confirm_view_check({"phase": "scan", "target_ros": [5.0, 1.0, 0.0]}) is False
+    assert c.confirm_view_check({"phase": "scan", "target_ros": [2.0, 1.0, 0.0]}) is True
+    assert len(c.published) == 1 and c.published[0]["source"] == "verify_view"
+    assert c.published[0]["confirmation_view_stamp"] == pytest.approx(123.5)
+    assert c.published[0]["viewpoint"] == [2.0, 1.0]
+    assert c.confirm_view_check({"phase": "scan", "target_ros": [2.0, 1.0, 0.0]}) is False
+    assert len(c.published) == 1
+
+
+def test_ordinary_heading_goto_requests_no_confirmation_view():
+    c = _confirm_view_controller()
+    c.send_goto = lambda robot, xy, cid, **kw: True
+    c.goto_candidate((0.0, 0.0, 0.0), {"id": 4, "viewpoint": [2.0, 1.0], "best_yaw": 0.5})
+    assert c.confirm_view_check({"phase": "scan", "target_ros": [2.0, 1.0, 0.0]}) is False
+    assert c.published == []

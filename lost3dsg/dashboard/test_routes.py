@@ -1369,7 +1369,9 @@ def test_sweep_request_parsing_and_arguments():
     rs = _replay_server()
     params, why = rs.parse_sweep_request({"sample": "3", "repeats": 2, "episodes": "/data/ovon/hm3d/"})
     assert why is None and params == {"sample": 3, "repeats": 2, "seed": None, "memory": "default",
-                                      "freeze": False, "episodes": "/data/ovon/hm3d", "dry_run": False}
+                                      "freeze": False, "episodes": "/data/ovon/hm3d", "dry_run": False,
+                                      "protocol": "hybrid", "detector": "vlm", "focus": False}
+    assert not {"--protocol", "--detector", "--focus-confirmation"} & set(rs.sweep_arguments(params, "/r/out"))
     args = rs.sweep_arguments(params, "/r/out")
     assert args[:2] == ["run", "--episodes"] and "--seed" not in args and "--memory-freeze" not in args
     assert args[args.index("--sample") + 1] == "3" and args[args.index("--repeats") + 1] == "2"
@@ -1386,6 +1388,34 @@ def test_sweep_request_parsing_and_arguments():
     # 2026-12-14 WangZX: the seed box is used whenever it is filled; empty = a new random draw
     assert rs.parse_sweep_request({"seed": "12", "episodes": "/x"})[0]["seed"] == 12
     assert rs.parse_sweep_request({"seed": " ", "fixed_seed": True, "episodes": "/x"})[0]["seed"] is None
+
+
+# *****
+# Date: 2026-12-16
+# Editor: WangZX
+# Remark: Evaluation protocol / detector / focus confirmation of the sweep reach run_episodes, bad values
+#         are refused, and the page has the three controls its script reads.
+# *****
+def test_sweep_protocol_detector_and_focus_options():
+    rs = _replay_server()
+    params, why = rs.parse_sweep_request({"episodes": "/x", "protocol": "ovon", "detector": "boxer",
+                                         "focus_confirmation": True})
+    assert why is None and (params["protocol"], params["detector"], params["focus"]) == ("ovon", "boxer", True)
+    args = rs.sweep_arguments(params, "/r/out")
+    assert args[args.index("--protocol") + 1] == "ovon" and args[args.index("--detector") + 1] == "boxer"
+    assert "--focus-confirmation" in args
+    # 2026-12-16 WangZX: boxer always runs with focus confirmation; the page hides the box for it
+    assert rs.parse_sweep_request({"episodes": "/x", "detector": "boxer"})[0]["focus"] is True
+    assert rs.parse_sweep_request({"episodes": "/x", "detector": "vlm"})[0]["focus"] is False
+    assert "function toggleFocus" in rs.START_PAGE_JS and 'onchange="toggleFocus()"' in \
+        rs._start_page_html([], None, "live", "")
+    for bad in ({"protocol": "habitat"}, {"detector": "owl"}):
+        params, why = rs.parse_sweep_request(dict({"episodes": "/x"}, **bad))
+        assert params is None and why, bad
+    page = rs._start_page_html([], None, "live", "")
+    for element in ('id="sw_protocol"', 'id="sw_detector"', 'id="sw_focus"'):
+        assert element in page, element
+    assert "protocol: val('sw_protocol')" in rs.START_PAGE_JS and "sw_focus" in rs.START_PAGE_JS
 
 
 def test_sweep_command_is_a_detached_controller_with_the_episodes_mounted(monkeypatch):

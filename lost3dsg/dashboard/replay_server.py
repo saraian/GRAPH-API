@@ -2621,9 +2621,23 @@ def parse_sweep_request(body):
     episodes = str(body.get("episodes") or ovon_default_episodes()).strip()
     if not episodes.startswith("/") or any(c in episodes for c in ":\n\0"):
         return None, "episodes must be an absolute directory path on this machine"
+    # *****
+    # Date: 2026-12-16
+    # Editor: WangZX
+    # Remark: Evaluation protocol (hybrid | ovon), detector (vlm | boxer) and focus confirmation, passed to
+    #         run_episodes as --protocol / --detector / --focus-confirmation. Defaults = the old sweep.
+    # *****
+    protocol = str(body.get("protocol") or "hybrid").strip()
+    if protocol not in ("hybrid", "ovon"):
+        return None, "protocol must be hybrid or ovon"
+    detector = str(body.get("detector") or "vlm").strip()
+    if detector not in ("vlm", "boxer"):
+        return None, "detector must be vlm or boxer"
     # dry_run (API only, not on the page): run_episodes --dry-run -- draws and prints, launches nothing
     return {"sample": sample, "repeats": repeats, "seed": seed, "memory": memory,
             "freeze": bool(body.get("memory_freeze")), "episodes": episodes.rstrip("/") or "/",
+            "protocol": protocol, "detector": detector,
+            "focus": detector == "boxer" or bool(body.get("focus_confirmation")),    # boxer: always on
             "dry_run": bool(body.get("dry_run"))}, None
 
 
@@ -2635,6 +2649,12 @@ def sweep_arguments(params, out):
         args += ["--seed", str(params["seed"])]
     if params["freeze"]:
         args.append("--memory-freeze")
+    if params.get("protocol", "hybrid") != "hybrid":        # 2026-12-16 WangZX: evaluation / detection options
+        args += ["--protocol", params["protocol"]]
+    if params.get("detector", "vlm") != "vlm":
+        args += ["--detector", params["detector"]]
+    if params.get("focus"):
+        args.append("--focus-confirmation")
     if params.get("dry_run"):
         args.append("--dry-run")
     return args
@@ -3097,6 +3117,25 @@ def _start_page_html(bundles, current, mode, why):
                '<input type="text" id="sw_memory" placeholder="default" autocomplete="off">'
                '<div class="hint">--memory NAME (/ws/memory/NAME); empty = shared /ws/anchor_cache</div>'
                '<label class="chk"><input type="checkbox" id="sw_freeze">freeze (no write-back)</label></div>'
+               # *****
+               # Date: 2026-12-16
+               # Editor: WangZX
+               # Remark: Evaluation protocol, detector and focus confirmation of the sweep (run_episodes
+               #         --protocol / --detector / --focus-confirmation).
+               # *****
+               '<div><label for="sw_protocol">evaluation</label><select id="sw_protocol">'
+               '<option value="hybrid" selected>hybrid (internal: last pose within 1 m, no STOP)</option>'
+               '<option value="ovon">OVON standard (STOP within 0.25 m, 500 actions)</option></select>'
+               '<div class="hint">OVON runs the primitive executor with discrete 0.25 m / 30 deg actions and '
+               'turns focus confirmation on by itself</div></div>'
+               # 2026-12-16 WangZX: the focus confirmation box is shown for vlm only (toggleFocus);
+               # boxer always runs with focus confirmation
+               '<div><label for="sw_detector">detector</label><select id="sw_detector" onchange="toggleFocus()">'
+               '<option value="vlm" selected>vlm</option><option value="boxer">boxer (OWLv2 + BoxerNet + VLM)'
+               '</option></select><div class="hint" id="sw_detector_hint">boxer needs models/boxer/ckpts</div>'
+               '<div id="sw_focus_box"><label class="chk"><input type="checkbox" id="sw_focus">focus confirmation'
+               '</label><div class="hint">at verify views the confirmation frame jumps the perception queue '
+               '(frame queue 2)</div></div></div>'
                '<div style="grid-column:1/-1"><label for="sw_episodes">OVON episodes</label>'
                f'<input type="text" id="sw_episodes" value="{_h.escape(ovon_default_episodes())}" '
                'autocomplete="off"><div class="hint">hm3d episode directory on this machine; the settings '
@@ -3194,11 +3233,26 @@ function sweepSelected() {
   var task = document.getElementById('f_task'), mode = document.getElementById('f_onmode');
   return !!(task && mode && task.value === 'ObjectNav' && mode.value === 'sweep');
 }
+// *****
+// Date: 2026-12-16
+// Editor: WangZX
+// Remark: The focus confirmation box is shown with the vlm detector only; boxer always runs with it.
+// *****
+function toggleFocus() {
+  var det = document.getElementById('sw_detector'), box = document.getElementById('sw_focus_box');
+  var hint = document.getElementById('sw_detector_hint');
+  var boxer = !!(det && det.value === 'boxer');
+  if (box) box.hidden = boxer;
+  if (hint) hint.textContent = boxer ? 'boxer needs models/boxer/ckpts; focus confirmation is always on '
+    + '(confirmation frames jump the queue and get a target-focused parallel VLM call)'
+    : 'boxer needs models/boxer/ckpts';
+}
 function toggleSweep() {
   var sweep = sweepSelected();
   var show = function (id, on) { var el = document.getElementById(id); if (el) el.hidden = !on; };
   show('sweepBox', sweep); show('targetOne', !sweep); show('sceneBox', !sweep);
   show('sweepCharts', sweep);                         // 2026-12-14 WangZX: right-column charts
+  toggleFocus();                                      // 2026-12-16 WangZX: a restored boxer choice hides the box
   if (sweep && typeof renderSweepCharts === 'function') renderSweepCharts(sweepRuns);
   var seed = document.getElementById('sw_seed');
   if (seed && !seed.value && !seed.dataset.touched) newSeed();
@@ -3223,11 +3277,17 @@ async function startSweep() {
       body: JSON.stringify({sample: val('sw_sample'), repeats: val('sw_repeats'),
                             seed: val('sw_seed'),
                             memory: val('sw_memory'), memory_freeze: document.getElementById('sw_freeze').checked,
-                            episodes: val('sw_episodes')})});
+                            episodes: val('sw_episodes'),
+                            // 2026-12-16 WangZX: evaluation protocol / detector / focus confirmation
+                            protocol: val('sw_protocol'), detector: val('sw_detector'),
+                            focus_confirmation: val('sw_detector') === 'boxer'
+                                                || document.getElementById('sw_focus').checked})});
     var d = await r.json();
     if (d.started) { msg.style.color = '#10b981';
       msg.textContent = 'sweep ' + d.name + ' started: ' + d.params.sample + ' scenes x ' + d.params.repeats
-                        + ' rounds' + (d.params.seed !== null ? ', seed ' + d.params.seed : ', new random draw');
+                        + ' rounds' + (d.params.seed !== null ? ', seed ' + d.params.seed : ', new random draw')
+                        + ', ' + d.params.protocol + ' evaluation, ' + d.params.detector
+                        + (d.params.focus ? ', focus confirmation' : '');    // 2026-12-16 WangZX
       pollSweep(); }
     else { msg.style.color = '#f87171'; msg.textContent = 'sweep not started: ' + (d.why || ('HTTP ' + r.status)); }
   } catch (e) { msg.style.color = '#f87171'; msg.textContent = 'failed: ' + e.message; }

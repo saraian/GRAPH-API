@@ -767,6 +767,7 @@ class Ctrl:
         # Published by the sim thread each frame, read by /revisit_status. Swapped whole.
         self.revisit = None
         self.task_termination = None
+        self.ovon_result = None       # 2026-12-16 WangZX: {success, distance_to_goal_m} once OVON is scored
         # *****
         # Date: 2026-11-22
         # Editor: WangZX
@@ -998,6 +999,7 @@ class CtrlHandler(BaseHTTPRequestHandler):
             # *****
             self._json({"success": True, "auto_mode": CTRL.auto_mode,
                         "task_termination": CTRL.task_termination,
+                        "ovon_result": CTRL.ovon_result,        # 2026-12-16 WangZX: for the TASK FAIL banner
                         **(CTRL.revisit or {"active": None, "last": None})})
         elif path == "/get_config":
             self._json({"success": True, "config": CTRL.config})
@@ -3413,6 +3415,10 @@ def main(sim=None, session_context=None, runtime=None):
                     pending = STATS_DIR / ".ovon_metrics.json.tmp"
                     pending.write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
                     pending.replace(STATS_DIR / "ovon_metrics.json")
+                    # 2026-12-16 WangZX: the outcome for the viewer's TASK FAIL banner (via the controller)
+                    CTRL.ovon_result = {"success": bool(metrics.get("success")),
+                                        "distance_to_goal_m": metrics.get("distance_to_goal_m"),
+                                        "termination": termination}
                 print(f"[feed] TASK {TASK_MODE} ended: {tour.end_reason} after {t0 - t_start:.0f}s",
                       flush=True)
         if tour is not None and getattr(tour, "house_done", False):

@@ -309,6 +309,13 @@
     .task-banner .tb-title { font-size: 1.6rem; font-weight: 800; letter-spacing: .06em; }
     .task-banner.tb-ok .tb-title { color: #4ade80; }
     .task-banner.tb-warn .tb-title { color: #fbbf24; }
+    /* 2026-12-16 WangZX: red TASK FAIL banner (updateTaskBanner kind 'fail') */
+    .task-banner.tb-fail { background: rgba(69, 10, 10, .95); border: 2px solid #ef4444; color: #fecaca;
+      animation: tbGlowRed 1.6s ease-in-out infinite; }
+    .task-banner.tb-fail.tb-pop { animation: tbPop .45s ease-out, tbGlowRed 1.6s ease-in-out .45s infinite; }
+    .task-banner.tb-fail .tb-title { color: #f87171; }
+    @keyframes tbGlowRed { 0%, 100% { box-shadow: 0 8px 32px rgba(0,0,0,.6), 0 0 0 rgba(239,68,68,0); }
+                           50% { box-shadow: 0 8px 32px rgba(0,0,0,.6), 0 0 28px rgba(239,68,68,.75); } }
     .task-banner .tb-detail { margin-top: 4px; font-size: .8rem; font-weight: 600; }
     .task-banner .tb-close { position: absolute; top: 6px; right: 8px; background: none; border: 0;
       color: inherit; font-size: 1.2rem; cursor: pointer; line-height: 1; }
@@ -3788,12 +3795,41 @@
       det.textContent = detail;
     }
 
+    // *****
+    // Date: 2026-12-16
+    // Editor: WangZX
+    // Remark: Red "TASK FAIL" banner for a failed ObjectNav task, from the controller status: the controller gave
+    //         up (phase failed), the feed ended the task by wall-clock timeout or the OVON 500-action budget
+    //         (task_end), no reachable frontier was left, or OVON scored a STOP as failed (ovon_result, e.g.
+    //         stopped farther than 0.25 m from every goal viewpoint). It replaces the amber SEARCH ENDED.
+    // *****
+    function taskFailure(xs, tm, ended) {
+      if (tm !== 'ObjectNav' || !xs) return null;
+      const r = (xs.ovon_result && typeof xs.ovon_result === 'object') ? xs.ovon_result : null;
+      const m = v => (typeof v === 'number' && isFinite(v)) ? v.toFixed(2) + ' m' : '?';
+      if (r && r.success === false) {
+        const why = r.termination === 'stop'
+          ? 'STOP ' + m(r.distance_to_goal_m) + ' from the nearest goal viewpoint (OVON needs \u2264 0.25 m)'
+          : r.termination === 'action_budget' ? 'OVON action budget (500) used up'
+          : r.termination === 'wall_timeout' ? 'time limit reached' : 'task aborted: nothing left to explore';
+        return why;
+      }
+      if (r && r.success === true) return null;
+      if (xs.task_end === 'task_timeout') return 'time limit reached before the target was found';
+      if (xs.task_end === 'action_budget') return 'OVON action budget (500) used up';
+      if (xs.task_end === 'task_failed' || xs.phase === 'failed') return 'gave up: nothing left to explore';
+      if (ended && xs.phase !== 'target_found') return 'no reachable frontier left; target not reached';
+      return null;
+    }
     let taskBannerKey = null, taskBannerClosed = null;
     function updateTaskBanner(xs, tm) {
       let kind = null, title = '', detail = '';
       const msg = String((xs && xs.message) || '');
       const ended = /exploration complete/i.test(msg);
-      if (tm === 'ObjectNav' && xs && xs.phase === 'target_found') {
+      const failure = taskFailure(xs, tm, ended);      // 2026-12-16 WangZX
+      if (failure) {
+        kind = 'fail'; title = 'TASK FAIL'; detail = failure;
+      } else if (tm === 'ObjectNav' && xs && xs.phase === 'target_found') {
         kind = 'ok'; title = 'TARGET FOUND';
         detail = msg.replace(/^ObjectNav:\s*/i, '') || 'target reached';
       } else if (tm === 'ObjectNav' && ended) {
@@ -3814,8 +3850,9 @@
         el.querySelector('.tb-close').onclick = () => { taskBannerClosed = taskBannerKey; el.hidden = true; };
         document.body.appendChild(el);
       }
-      el.className = 'task-banner ' + (kind === 'ok' ? 'tb-ok' : 'tb-warn') + (key !== taskBannerKey ? ' tb-pop' : '');
-      el.querySelector('.tb-title').textContent = (kind === 'ok' ? '✔ ' : '⚠ ') + title;
+      el.className = 'task-banner ' + (kind === 'ok' ? 'tb-ok' : kind === 'fail' ? 'tb-fail' : 'tb-warn')
+        + (key !== taskBannerKey ? ' tb-pop' : '');                 // 2026-12-16 WangZX: + tb-fail
+      el.querySelector('.tb-title').textContent = (kind === 'ok' ? '✔ ' : kind === 'fail' ? '✖ ' : '⚠ ') + title;
       el.querySelector('.tb-detail').textContent = detail;
       el.hidden = false;
       taskBannerKey = key;
