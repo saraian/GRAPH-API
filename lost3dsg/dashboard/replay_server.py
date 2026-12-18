@@ -2587,13 +2587,65 @@ def _clean_env(raw):
 # *****
 SWEEP_PREFIX = "graphapi-ovon-sweep-"
 SWEEP_LIMITS = {"sample": (1, 50), "repeats": (1, 20), "seed": (0, 2 ** 31 - 1)}
+# 2026-12-18 WangZX: perception frontends of the sweep (run_episodes --frontend), page order = this order
+# 2026-12-18 WangZX: labels describe the method only (no "ours" / author names)
+SWEEP_FRONTENDS = {"task": "task-driven OWLv2 + BoxerNet 3D boxes (VLM confirms the target only)",
+                   "boxer": "Boxer: generic OWLv2 + BoxerNet 3D boxes + per-frame VLM labels",
+                   "vlm": "full VLM (whole-scene VLM + VitSAM, every frame)"}
 _SWEEP_PROGRESS = re.compile(r"^\[(\d+)/(\d+)\] (\S+) run (\d+)/(\d+)")
 _SWEEP_SEED = re.compile(r"^sample: seed (\d+) -> (.*?)\s+\(repeat")
+_SWEEP_BENCH = re.compile(r"^benchmark: (\S+) \(\S+\) -> (.*?)(\s+\(\d+ of the set.*)?$")   # 2026-12-18 WangZX
 
 
 def ovon_default_episodes():
     """The OVON hm3d episode directory: $OVON_EPISODES, else <checkout>/../ovon/data/datasets/ovon/hm3d."""
     return os.environ.get("OVON_EPISODES") or str(GRAPH_API_ROOT.parent / "ovon/data/datasets/ovon/hm3d")
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: Observe wait (task.objectnav.observe_wait) of the sweep. It is a choice only with the full VLM frontend,
+#         where each stop can wait for a 20-110 s VLM cycle; the other frontends keep the run config value (read
+#         from config/graphapi.yaml for the page, None when unreadable).
+# *****
+def config_observe_wait(root=None):
+    """-> task.objectnav.observe_wait.enabled of config/graphapi.yaml, or None when it cannot be read."""
+    try:
+        import yaml
+        cfg = yaml.safe_load((Path(root or GRAPH_API_ROOT) / "config" / "graphapi.yaml").read_text()) or {}
+        return bool((((cfg.get("task") or {}).get("objectnav") or {}).get("observe_wait") or {}).get("enabled"))
+    except Exception:
+        return None
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: "Compare with benchmark" of an OVON sweep (run_episodes --benchmark): the episodes are those of a baseline
+#         comparison set results/ovon-comparison/<name>/manifest.json (DAgRL / VLFM / DAgRL+OD results beside it),
+#         taken in manifest order -- "scenes" = how many of the set, rounds as usual; no seed (the set is fixed).
+#         OVON protocol only; the hybrid protocol never shows it.
+# *****
+BENCHMARK_DIR = Path("results") / "ovon-comparison"
+BENCHMARK_METHODS = {"dagger": "DAgRL", "vlfm": "VLFM", "dagrl-od": "DAgRL+OD"}
+
+
+def benchmark_sets(root=None):
+    """-> [{name, split, episodes, methods}] of the comparison sets with a readable manifest.json, by name."""
+    base = Path(root or GRAPH_API_ROOT) / BENCHMARK_DIR
+    sets = []
+    for manifest in sorted(base.glob("*/manifest.json")) if base.is_dir() else []:
+        try:
+            data = json.loads(manifest.read_text())
+            count = len(data["episodes"])
+        except Exception:
+            continue
+        methods = [label for method, label in BENCHMARK_METHODS.items()
+                   if any((manifest.parent / method).glob("**/episodes.json"))]
+        sets.append({"name": manifest.parent.name, "split": str(data.get("split") or "?"),
+                     "episodes": count, "methods": methods})
+    return sets
 
 
 def parse_sweep_request(body):
@@ -2630,31 +2682,57 @@ def parse_sweep_request(body):
     protocol = str(body.get("protocol") or "hybrid").strip()
     if protocol not in ("hybrid", "ovon"):
         return None, "protocol must be hybrid or ovon"
-    detector = str(body.get("detector") or "vlm").strip()
-    if detector not in ("vlm", "boxer"):
-        return None, "detector must be vlm or boxer"
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: One perception frontend choice replaces detector + focus confirmation (run_episodes --frontend):
+    #         task = ours (task-driven OWLv2 + BoxerNet, default), boxer = Sara's Boxer, vlm = full VLM + VitSAM.
+    #         Focus confirmation follows the frontend (Boxer always, ours by its config, full VLM has none).
+    #         An old request with detector "boxer" still means the Boxer frontend.
+    # *****
+    frontend = str(body.get("frontend") or ("boxer" if str(body.get("detector") or "").strip() == "boxer"
+                                            else "task")).strip()
+    if frontend not in SWEEP_FRONTENDS:
+        return None, "frontend must be one of " + ", ".join(SWEEP_FRONTENDS)
+    # 2026-12-18 WangZX: compare with benchmark (OVON only): a known set, sample = how many of it, no seed
+    benchmark = str(body.get("benchmark") or "").strip()
+    if benchmark:
+        if protocol != "ovon":
+            return None, "compare with benchmark needs the OVON evaluation"
+        found = {b["name"]: b for b in benchmark_sets()}
+        if benchmark not in found:
+            return None, ("unknown benchmark set " + repr(benchmark) + "; available: "
+                          + (", ".join(found) or "none under " + str(BENCHMARK_DIR)))
+        if sample > found[benchmark]["episodes"]:
+            return None, (f"benchmark {benchmark} has {found[benchmark]['episodes']} episodes; "
+                          f"scenes must be at most that")
+        seed = None
     # dry_run (API only, not on the page): run_episodes --dry-run -- draws and prints, launches nothing
-    return {"sample": sample, "repeats": repeats, "seed": seed, "memory": memory,
+    return {"sample": sample, "benchmark": benchmark, "repeats": repeats, "seed": seed, "memory": memory,
             "freeze": bool(body.get("memory_freeze")), "episodes": episodes.rstrip("/") or "/",
-            "protocol": protocol, "detector": detector,
-            "focus": detector == "boxer" or bool(body.get("focus_confirmation")),    # boxer: always on
+            "protocol": protocol, "frontend": frontend,
+            # 2026-12-18 WangZX: on | off with the full VLM frontend only; "" = the run config value
+            "observe": ("on" if body.get("observe_wait") else "off") if frontend == "vlm" else "",
             "dry_run": bool(body.get("dry_run"))}, None
 
 
 def sweep_arguments(params, out):
     """run_episodes arguments for a parsed request (same flags as the command line)."""
-    args = ["run", "--episodes", params["episodes"], "--sample", str(params["sample"]),
+    # 2026-12-18 WangZX: a benchmark sweep takes the first N episodes of the set instead of a seeded draw
+    pick = (["--benchmark", str(BENCHMARK_DIR / params["benchmark"]), "--limit", str(params["sample"])]
+            if params.get("benchmark") else ["--sample", str(params["sample"])])
+    args = ["run", "--episodes", params["episodes"], *pick,
             "--repeats", str(params["repeats"]), "--memory", params["memory"], "--out", str(out)]
-    if params["seed"] is not None:
+    if params["seed"] is not None and not params.get("benchmark"):
         args += ["--seed", str(params["seed"])]
     if params["freeze"]:
         args.append("--memory-freeze")
     if params.get("protocol", "hybrid") != "hybrid":        # 2026-12-16 WangZX: evaluation / detection options
         args += ["--protocol", params["protocol"]]
-    if params.get("detector", "vlm") != "vlm":
-        args += ["--detector", params["detector"]]
-    if params.get("focus"):
-        args.append("--focus-confirmation")
+    if params.get("frontend"):                              # 2026-12-18 WangZX: always explicit
+        args += ["--frontend", params["frontend"]]
+    if params.get("observe"):                               # 2026-12-18 WangZX: full VLM only
+        args += ["--observe-wait", params["observe"]]
     if params.get("dry_run"):
         args.append("--dry-run")
     return args
@@ -2683,6 +2761,9 @@ def sweep_progress(lines):
         mo = _SWEEP_SEED.match(line)
         if mo:
             info.update(seed=int(mo.group(1)), episodes=mo.group(2))
+        mo = _SWEEP_BENCH.match(line)
+        if mo:
+            info.update(benchmark=mo.group(1), episodes=mo.group(2))
     return info
 
 
@@ -2766,18 +2847,98 @@ def _prior_mode(bundle):
     return mode
 
 
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: Baselines of a benchmark sweep (run_episodes --benchmark, meta.benchmark of results.json) for the charts.
+#         The set is found by name under GRAPH_API_ROOT/results/ovon-comparison (the sweep container may see the
+#         checkout at another path) and read with tools.baselines.ovon_compare, as benchmark_report.md is.
+#         Per run, a baseline's cumulative SR / SPL is taken over the same runs as ours (scored runs whose episode
+#         the baseline has), so at every x both curves cover the same episodes.
+# *****
+def benchmark_scores(name, root=None):
+    """-> ({("hm3d_00815", "4745"): {label: (success, spl)}}, [labels with results]) of a comparison set."""
+    directory = Path(root or GRAPH_API_ROOT) / BENCHMARK_DIR / str(name)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+        top = str(Path(__file__).resolve().parents[2])     # the checkout holding tools/baselines
+        if top not in sys.path:
+            sys.path.insert(0, top)
+        from tools.baselines import ovon_compare as oc
+        cohort = {oc.episode_key(row): row for row in manifest["episodes"]}
+    except Exception:
+        return {}, []
+    scores, labels = {}, []
+    for method, label in oc.METHODS.items():
+        try:
+            found = oc.baseline_scores(oc.baseline_results_path(directory, method), cohort)
+        except Exception:
+            found = {}
+        if found:
+            labels.append(label)
+        for key, value in found.items():
+            scores.setdefault(("hm3d_" + key[0].split("-", 1)[0], str(key[1])), {})[label] = value
+    return scores, labels
+
+
+# 2026-12-18 WangZX: baselines of a set before any run of ours (the charts preview it while the box is ticked)
+def benchmark_preview(name, root=None):
+    """-> {name, methods, missing, episodes [{scene, episode, target, bl {label: {success, spl, sr_cum, spl_cum}}}]}
+    in manifest order (cumulative over the episodes before it), or None for an unknown set."""
+    directory = Path(root or GRAPH_API_ROOT) / BENCHMARK_DIR / str(name)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+    scores, labels = benchmark_scores(name, root)
+    seen, episodes = {}, []
+    for row in manifest.get("episodes") or []:
+        scene = "hm3d_" + Path(str(row.get("scene_id"))).parent.name.split("-", 1)[0]
+        own = scores.get((scene, str(row.get("episode_id"))), {})
+        for label, value in own.items():
+            seen.setdefault(label, []).append(value)
+        episodes.append({"scene": scene, "episode": str(row.get("episode_id")), "target": row.get("target"),
+                         "bl": {label: {"success": own[label][0] if label in own else None,
+                                        "spl": own[label][1] if label in own else None,
+                                        "sr_cum": round(sum(v[0] for v in values) / len(values), 4),
+                                        "spl_cum": round(sum(v[1] for v in values) / len(values), 4)}
+                                for label, values in seen.items()}})
+    return {"name": str(name), "methods": labels, "episodes": episodes,
+            "missing": [label for label in BENCHMARK_METHODS.values() if label not in labels]}
+
+
+def sweep_benchmark(results_path):
+    """-> {name, methods, missing} of a benchmark sweep's results.json, or None for an ordinary sweep."""
+    try:
+        bench = json.loads(Path(results_path).read_text()).get("benchmark")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(bench, dict) or not bench.get("directory"):
+        return None
+    name = Path(bench["directory"]).name
+    _, labels = benchmark_scores(name)
+    return {"name": name, "methods": labels,
+            "missing": [label for label in BENCHMARK_METHODS.values() if label not in labels]}
+
+
 def sweep_series(results_path):
     """-> one point per finished run of results.json, in the order they finished."""
     try:
-        rows = json.loads(Path(results_path).read_text()).get("rows") or []
+        payload = json.loads(Path(results_path).read_text())
+        rows = payload.get("rows") or []
     except (OSError, ValueError, AttributeError):
         return []
+    bench = payload.get("benchmark") if isinstance(payload.get("benchmark"), dict) else None
+    baselines = benchmark_scores(Path(bench["directory"]).name)[0] if bench and bench.get("directory") else {}
+    bl_seen = {}                          # 2026-12-18 WangZX: label -> [(success, spl)] over the matched runs
     points, wins, spls = [], [], []
     for i, row in enumerate(rows, 1):
         success, spl = row.get("success"), row.get("spl")
         if success is not None:
             wins.append(float(success))
             spls.append(float(spl or 0.0))
+            for label, value in baselines.get((row.get("scene"), str(row.get("episode_id"))), {}).items():
+                bl_seen.setdefault(label, []).append(value)
         bundle = row.get("bundle")
         phases = run_phases(bundle, row.get("duration_s"))
         points.append({
@@ -2788,6 +2949,13 @@ def sweep_series(results_path):
             "duration_s": row.get("duration_s"), "phases": phases,
             "prior": _prior_mode(bundle) if bundle else None,
             "reason": row.get("end_reason") or row.get("reason") or row.get("note")})
+        if bench:                         # 2026-12-18 WangZX: baselines on this run's episode + cumulative
+            own = baselines.get((row.get("scene"), str(row.get("episode_id"))), {})
+            points[-1]["bl"] = {label: {"success": own[label][0] if label in own else None,
+                                        "spl": own[label][1] if label in own else None,
+                                        "sr_cum": round(sum(v[0] for v in seen) / len(seen), 4),
+                                        "spl_cum": round(sum(v[1] for v in seen) / len(seen), 4)}
+                                for label, seen in bl_seen.items()}
     return points
 
 
@@ -3055,6 +3223,8 @@ def _start_page_html(bundles, current, mode, why):
               if current else '<span class="sub">no bundle selected</span>')
 
     _brand = dash_ext.brand()
+    _observe_cfg = {True: "on", False: "off"}.get(config_observe_wait(), "")   # 2026-12-18 WangZX
+    _bench_sets = benchmark_sets()                                            # 2026-12-18 WangZX
     return (f"<title>{_h.escape(_brand)} &middot; start</title>{START_PAGE_CSS}"
             f'<header><h1>{_h.escape(_brand)}</h1>{badge}<span class="sub">{_h.escape(why or "")}</span>'
             f'<span style="flex:1"></span><a class="link" href="objectnav">ObjectNav</a>{resume}</header>'
@@ -3098,8 +3268,9 @@ def _start_page_html(bundles, current, mode, why):
                '<div class="hint">ObjectNav target category (optional)</div></div>'
                '<div id="sweepBox" hidden><div class="grid">'
                '<div><label for="sw_sample">scenes</label>'
-               f'<input type="number" id="sw_sample" value="5" min="{SWEEP_LIMITS["sample"][0]}" '
-               f'max="{SWEEP_LIMITS["sample"][1]}"><div class="hint">distinct scenes drawn at random, '
+               f'<input type="number" id="sw_sample" value="5" oninput="toggleBench()" min="{SWEEP_LIMITS["sample"][0]}" '
+               f'max="{SWEEP_LIMITS["sample"][1]}" data-max="{SWEEP_LIMITS["sample"][1]}">'
+               '<div class="hint" id="sw_sample_hint">distinct scenes drawn at random, '
                'one same-floor episode each (--sample)</div></div>'
                '<div><label for="sw_repeats">rounds per episode</label>'
                f'<input type="number" id="sw_repeats" value="1" min="{SWEEP_LIMITS["repeats"][0]}" '
@@ -3109,9 +3280,9 @@ def _start_page_html(bundles, current, mode, why):
                '<div><label for="sw_seed">seed</label><div style="display:flex;gap:6px">'
                f'<input type="number" id="sw_seed" min="{SWEEP_LIMITS["seed"][0]}" '
                f'max="{SWEEP_LIMITS["seed"][1]}" placeholder="random" oninput="this.dataset.touched=\'1\'">'
-               '<button type="button" class="plain" style="padding:4px 10px" onclick="newSeed()" title="draw a new random seed">new</button>'
-               '<button type="button" class="plain" style="padding:4px 10px" onclick="lastSeed()" title="the seed of the last sweep">last</button>'
-               '</div><div class="hint">kept as typed across sweeps; "new" draws another; same seed = same '
+               '<button type="button" class="plain" style="padding:4px 10px" id="sw_seed_new" onclick="newSeed()" title="draw a new random seed">new</button>'
+               '<button type="button" class="plain" style="padding:4px 10px" id="sw_seed_last" onclick="lastSeed()" title="the seed of the last sweep">last</button>'
+               '</div><div class="hint" id="sw_seed_hint">kept as typed across sweeps; "new" draws another; same seed = same '
                'scenes and episodes; empty = random</div></div>'
                '<div><label for="sw_memory">memory snapshot</label>'
                '<input type="text" id="sw_memory" placeholder="default" autocomplete="off">'
@@ -3120,22 +3291,39 @@ def _start_page_html(bundles, current, mode, why):
                # *****
                # Date: 2026-12-16
                # Editor: WangZX
-               # Remark: Evaluation protocol, detector and focus confirmation of the sweep (run_episodes
-               #         --protocol / --detector / --focus-confirmation).
+               # Remark: Evaluation protocol and perception frontend of the sweep (run_episodes
+               #         --protocol / --frontend; 2026-12-18 the frontend replaced detector + focus confirmation).
                # *****
-               '<div><label for="sw_protocol">evaluation</label><select id="sw_protocol">'
+               '<div><label for="sw_protocol">evaluation</label><select id="sw_protocol" onchange="toggleBench()">'
                '<option value="hybrid" selected>hybrid (internal: last pose within 1 m, no STOP)</option>'
                '<option value="ovon">OVON standard (STOP within 0.25 m, 500 actions)</option></select>'
                '<div class="hint">OVON runs the primitive executor with discrete 0.25 m / 30 deg actions and '
-               'turns focus confirmation on by itself</div></div>'
-               # 2026-12-16 WangZX: the focus confirmation box is shown for vlm only (toggleFocus);
-               # boxer always runs with focus confirmation
-               '<div><label for="sw_detector">detector</label><select id="sw_detector" onchange="toggleFocus()">'
-               '<option value="vlm" selected>vlm</option><option value="boxer">boxer (OWLv2 + BoxerNet + VLM)'
-               '</option></select><div class="hint" id="sw_detector_hint">boxer needs models/boxer/ckpts</div>'
-               '<div id="sw_focus_box"><label class="chk"><input type="checkbox" id="sw_focus">focus confirmation'
-               '</label><div class="hint">at verify views the confirmation frame jumps the perception queue '
-               '(frame queue 2)</div></div></div>'
+               'turns focus confirmation on by itself</div>'
+               # 2026-12-18 WangZX: compare with benchmark, OVON only (toggleBench); the set fixes the episodes
+               '<div id="sw_bench_box" hidden>'
+               f'<label class="chk"><input type="checkbox" id="sw_bench" onchange="toggleBench()"'
+               f'{"" if _bench_sets else " disabled"}>compare with benchmark</label>'
+               '<select id="sw_bench_set" onchange="toggleBench()" disabled>'
+               + "".join(f'<option value="{_h.escape(b["name"])}" data-n="{b["episodes"]}">'
+                         + _h.escape(f'{b["name"]} ({b["split"]}, {b["episodes"]} episodes: '
+                                     + (", ".join(b["methods"]) or "no baseline results yet") + ")")
+                         + '</option>' for b in _bench_sets)
+               + '</select><div class="hint" id="sw_bench_hint">'
+               + ("same episodes as the baselines of " + _h.escape(str(BENCHMARK_DIR)) + "/NAME; writes "
+                  "benchmark_report.md" if _bench_sets else "no comparison set under "
+                  + _h.escape(str(BENCHMARK_DIR)))
+               + '</div></div></div>'
+               # 2026-12-18 WangZX: one perception frontend choice (run_episodes --frontend); focus
+               # confirmation follows it (toggleFrontend explains what each one does)
+               '<div><label for="sw_frontend">perception frontend</label>'
+               '<select id="sw_frontend" onchange="toggleFrontend()">'
+               + "".join(f'<option value="{k}"{" selected" if k == "task" else ""}>{_h.escape(v)}</option>'
+                         for k, v in SWEEP_FRONTENDS.items())
+               + '</select><div class="hint" id="sw_frontend_hint"></div>'
+               # 2026-12-18 WangZX: observe wait, selectable with the full VLM frontend only (toggleFrontend)
+               f'<label class="chk"><input type="checkbox" id="sw_observe" data-config="{_observe_cfg}" '
+               f'{"checked " if _observe_cfg == "on" else ""}disabled>observe wait</label>'
+               '<div class="hint" id="sw_observe_hint"></div></div>'
                '<div style="grid-column:1/-1"><label for="sw_episodes">OVON episodes</label>'
                f'<input type="text" id="sw_episodes" value="{_h.escape(ovon_default_episodes())}" '
                'autocomplete="off"><div class="hint">hm3d episode directory on this machine; the settings '
@@ -3156,10 +3344,12 @@ def _start_page_html(bundles, current, mode, why):
                #         multi-episode only.
                # *****
                '<section id="sweepCharts" hidden><h2>Sweep results</h2>'
-               '<div class="chart" id="chScore"></div><div class="chart" id="chTime"></div>'
-               '<div class="hint">x = finished runs in order (room for 5, compressed past that). SR and SPL '
-               'are cumulative over the scored runs. Tour-end settle = the fixed wait after task_complete. '
-               'Hover a run for its scene, target, prior and numbers.</div>'
+               # 2026-12-18 WangZX: top = SR, bottom = SPL, one color per method (time chart removed)
+               '<div class="chart" id="chScore"></div><div class="chart" id="chSpl"></div>'
+               '<div class="hint">x = finished runs in order (room for 5, compressed past that). SR (top) and '
+               'SPL (bottom) are cumulative over the scored runs; on a benchmark sweep each baseline is '
+               'cumulative over the same episodes. Hover a run for its scene, target, prior, baselines and '
+               'wall time.</div>'
                '<pre class="log" id="sweepLog" hidden></pre></section>')  # 2026-12-14 WangZX: log under charts
             + '</main>'
             + START_PAGE_JS)
@@ -3234,26 +3424,79 @@ function sweepSelected() {
   return !!(task && mode && task.value === 'ObjectNav' && mode.value === 'sweep');
 }
 // *****
-// Date: 2026-12-16
+// Date: 2026-12-18
 // Editor: WangZX
-// Remark: The focus confirmation box is shown with the vlm detector only; boxer always runs with it.
+// Remark: Hint for the chosen perception frontend; focus confirmation is part of the frontend now.
 // *****
-function toggleFocus() {
-  var det = document.getElementById('sw_detector'), box = document.getElementById('sw_focus_box');
-  var hint = document.getElementById('sw_detector_hint');
-  var boxer = !!(det && det.value === 'boxer');
-  if (box) box.hidden = boxer;
-  if (hint) hint.textContent = boxer ? 'boxer needs models/boxer/ckpts; focus confirmation is always on '
-    + '(confirmation frames jump the queue and get a target-focused parallel VLM call)'
-    : 'boxer needs models/boxer/ckpts';
+var FRONTEND_HINTS = {
+  task: 'per frame: local OWLv2 with the target vocabulary + BoxerNet 3D boxes; the VLM (vlm.confirm) only '
+    + 'confirms the target (verify views, confirmation view before STOP). Needs models/boxer/ckpts',
+  boxer: 'Boxer: generic OWLv2 + BoxerNet, the VLM labels every frame; focus confirmation always on '
+    + '(frame queue 2). Needs models/boxer/ckpts',
+  vlm: 'original pipeline: the whole-scene VLM gives boxes and labels on every frame, VitSAM masks; '
+    + 'no confirmation view'};
+function toggleFrontend() {
+  var sel = document.getElementById('sw_frontend'), hint = document.getElementById('sw_frontend_hint');
+  if (hint) hint.textContent = FRONTEND_HINTS[sel ? sel.value : 'task'] || '';
+  // 2026-12-18 WangZX: observe wait is a choice with the full VLM frontend only; else the config value
+  var box = document.getElementById('sw_observe'), oh = document.getElementById('sw_observe_hint');
+  if (!box) return;
+  var full = !!(sel && sel.value === 'vlm'), cfg = box.dataset.config || '';
+  if (full && box.disabled) box.checked = false;          // entering full VLM: off unless ticked
+  if (!full) box.checked = cfg === 'on';
+  box.disabled = !full;
+  if (oh) oh.textContent = full
+    ? 'wait at each stop until perception has processed the frames (full VLM: up to 150 s per stop)'
+    : 'follows the run config (' + (cfg || 'unknown') + '); selectable with full VLM only';
+}
+// *****
+// Date: 2026-12-18
+// Editor: WangZX
+// Remark: Compare with benchmark: shown with the OVON evaluation only. Ticked, the episodes are those of the chosen
+//         comparison set (manifest order), so the seed box and its buttons are locked and scenes is capped at the
+//         size of the set; rounds stay free. Unticked (or hybrid), everything is as before.
+// *****
+var benchPicked = '';
+function benchSelected() {
+  var proto = document.getElementById('sw_protocol'), bench = document.getElementById('sw_bench');
+  return !!(proto && bench && proto.value === 'ovon' && bench.checked && !bench.disabled);
+}
+function toggleBench() {
+  var proto = document.getElementById('sw_protocol'), box = document.getElementById('sw_bench_box');
+  var bench = document.getElementById('sw_bench'), set = document.getElementById('sw_bench_set');
+  if (!proto || !box || !bench) return;
+  var ovon = proto.value === 'ovon';
+  box.hidden = !ovon;
+  if (!ovon) bench.checked = false;
+  var on = benchSelected();
+  if (set) set.disabled = !on;
+  ['sw_seed', 'sw_seed_new', 'sw_seed_last'].forEach(function (id) {
+    var el = document.getElementById(id); if (el) el.disabled = on; });
+  var sample = document.getElementById('sw_sample'), opt = set && set.selectedOptions ? set.selectedOptions[0] : null;
+  var n = on && opt ? parseInt(opt.dataset.n || '0', 10) : 0;
+  if (sample) {
+    sample.max = n > 0 ? n : (sample.dataset.max || 50);
+    // 2026-12-18 WangZX: picking a set (or ticking the box) runs the whole set; lower it by hand for fewer
+    var picked = on && set ? set.value : '';
+    if (n > 0 && picked !== benchPicked) sample.value = n;
+    else if (n > 0 && parseInt(sample.value || '0', 10) > n) sample.value = n;
+    benchPicked = picked;
+  }
+  var sh = document.getElementById('sw_sample_hint'), dh = document.getElementById('sw_seed_hint');
+  if (sh) sh.textContent = on ? 'the first N episodes of the benchmark set, in its order (at most ' + n + ')'
+                              : 'distinct scenes drawn at random, one same-floor episode each (--sample)';
+  if (dh) dh.textContent = on ? 'not used: the benchmark set fixes the scenes and episodes'
+                              : 'kept as typed across sweeps; "new" draws another; same seed = same scenes and episodes; empty = random';
+  if (typeof refreshCharts === 'function') refreshCharts();   // 2026-12-18 WangZX: baseline preview
 }
 function toggleSweep() {
   var sweep = sweepSelected();
   var show = function (id, on) { var el = document.getElementById(id); if (el) el.hidden = !on; };
   show('sweepBox', sweep); show('targetOne', !sweep); show('sceneBox', !sweep);
   show('sweepCharts', sweep);                         // 2026-12-14 WangZX: right-column charts
-  toggleFocus();                                      // 2026-12-16 WangZX: a restored boxer choice hides the box
-  if (sweep && typeof renderSweepCharts === 'function') renderSweepCharts(sweepRuns);
+  toggleFrontend();                                   // 2026-12-18 WangZX: hint of a restored frontend choice
+  toggleBench();                                      // 2026-12-18 WangZX: benchmark option (OVON only)
+  if (sweep && typeof refreshCharts === 'function') refreshCharts();   // 2026-12-18 WangZX: (preview aware)
   var seed = document.getElementById('sw_seed');
   if (seed && !seed.value && !seed.dataset.touched) newSeed();
 }
@@ -3278,16 +3521,18 @@ async function startSweep() {
                             seed: val('sw_seed'),
                             memory: val('sw_memory'), memory_freeze: document.getElementById('sw_freeze').checked,
                             episodes: val('sw_episodes'),
-                            // 2026-12-16 WangZX: evaluation protocol / detector / focus confirmation
-                            protocol: val('sw_protocol'), detector: val('sw_detector'),
-                            focus_confirmation: val('sw_detector') === 'boxer'
-                                                || document.getElementById('sw_focus').checked})});
+                            // 2026-12-16/18 WangZX: evaluation protocol / perception frontend
+                            protocol: val('sw_protocol'), frontend: val('sw_frontend'),
+                            observe_wait: document.getElementById('sw_observe').checked,
+                            benchmark: benchSelected() ? val('sw_bench_set') : ''})});
     var d = await r.json();
     if (d.started) { msg.style.color = '#10b981';
       msg.textContent = 'sweep ' + d.name + ' started: ' + d.params.sample + ' scenes x ' + d.params.repeats
-                        + ' rounds' + (d.params.seed !== null ? ', seed ' + d.params.seed : ', new random draw')
-                        + ', ' + d.params.protocol + ' evaluation, ' + d.params.detector
-                        + (d.params.focus ? ', focus confirmation' : '');    // 2026-12-16 WangZX
+                        + ' rounds' + (d.params.benchmark ? ', benchmark ' + d.params.benchmark   // 2026-12-18 WangZX
+                                       : d.params.seed !== null ? ', seed ' + d.params.seed : ', new random draw')
+                        + ', ' + d.params.protocol + ' evaluation, frontend '
+                        + d.params.frontend                                  // 2026-12-18 WangZX
+                        + (d.params.observe ? ', observe wait ' + d.params.observe : '');
       pollSweep(); }
     else { msg.style.color = '#f87171'; msg.textContent = 'sweep not started: ' + (d.why || ('HTTP ' + r.status)); }
   } catch (e) { msg.style.color = '#f87171'; msg.textContent = 'failed: ' + e.message; }
@@ -3297,6 +3542,7 @@ async function stopSweep() {
   var msg = document.getElementById('runMsg');
   msg.style.color = '#eab308'; msg.textContent = 'stopping the sweep and its current episode...';
   try { var d = await (await fetch('/stop_sweep', {method:'POST'})).json();
+    if (d.already) { msg.textContent = 'already stopping ' + d.name + ' -- it stops its current episode first (up to 3 min)'; return; }
     msg.textContent = d.stopped ? 'SIGINT sent to ' + d.name + (d.episode_stopped ? '; it stops episode '
                       + d.episode_stopped + ' before it exits (up to 3 min)' : '') : ('not stopped: ' + d.why);
   } catch (e) { msg.textContent = 'failed: ' + e.message; }
@@ -3312,15 +3558,19 @@ async function pollSweep() {
     if (s.name) {
       var p = s.progress || {};
       document.getElementById('stopSweepBtn').hidden = !s.alive;
+      document.getElementById('stopSweepBtn').disabled = !!s.stop_requested;   // 2026-12-18 WangZX: one stop
+      document.getElementById('stopSweepBtn').textContent = s.stop_requested ? 'STOPPING...' : 'STOP SWEEP';
       info.hidden = false;
       info.textContent = 'sweep ' + s.name + (s.alive ? ' running' : ' ended')
         + (p.total ? ': run ' + p.done + '/' + p.total + ' (' + p.episode + ', round ' + p.repeat + ')' : '')
-        + (p.seed !== undefined ? ' | seed ' + p.seed : '') + ' | results ' + s.results;
+        + (p.seed !== undefined ? ' | seed ' + p.seed : '')
+        + (p.benchmark ? ' | benchmark ' + p.benchmark : '') + ' | results ' + s.results;
       log.hidden = false; log.textContent = (s.lines || []).join('\\n'); log.scrollTop = log.scrollHeight;
       if (p.seed !== undefined) sweepLastSeed = p.seed;  // 2026-12-14 WangZX: for the 'last' button
       again = s.alive;
     }
-    renderSweepCharts(s.runs || []);                  // 2026-12-14 WangZX: right-column charts
+    sweepShown = {runs: s.runs || [], bench: s.benchmark || null};   // 2026-12-18 WangZX: kept for the preview
+    refreshCharts();                                  // 2026-12-14/18 WangZX: charts (+ baselines)
   } catch (e) {}
   if (again) sweepTimer = setTimeout(pollSweep, 5000);
 }
@@ -3330,15 +3580,14 @@ async function pollSweep() {
 // Remark: The two sweep charts in the right column (shown for ObjectNav multi-episode). Top: cumulative SR
 //         and SPL per finished run on one shared 0-100% axis. Bottom: each run's wall time stacked by phase
 //         (startup, travel, in-place scan, tour-end settle, teardown; see run_phases). The x axis holds at
-//         least 5 runs and compresses past that, so the chart keeps its width. Transparent background,
+//         least 5 runs and compresses past that, so the chart keeps its width. (2026-12-18: top = SR,
+//         bottom = SPL per method; the phases only in the tooltip, see swScoreSvg.) Transparent background,
 //         translucent marks, hover tooltip per run. Colors: validated categorical steps for the dark card.
 // *****
 var SW_W = 560, SW_H = 230, SW_M = {l: 46, r: 14, t: 12, b: 34};
-var SW_SERIES = [['sr_cum', 'SR', '#338ced'], ['spl_cum', 'SPL', '#e76624']];
 var SW_PHASES = [['startup', 'startup', '#00a888'], ['travel', 'travel', '#d28e05'],
                  ['scan', 'in-place scan', '#e24d8b'], ['settle', 'tour-end settle', '#0aac23'],
                  ['teardown', 'teardown', '#9887ef']];
-var SW_OTHER = '#5b6b85';
 var sweepRuns = [];
 function swEsc(t) { return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 function swFrame(n) {
@@ -3379,21 +3628,39 @@ function swLegend(items) {
     return '<span class="swkey"><i style="background:' + it[1] + '"></i>' + swEsc(it[0]) + '</span>';
   }).join('');
 }
-function swScoreSvg(runs) {
+// *****
+// Date: 2026-12-18
+// Editor: WangZX
+// Remark: Top chart = cumulative SR, bottom chart = cumulative SPL (the time-by-phase chart is gone; a run's wall
+//         time and its phases stay in the hover tooltip). One color per method: ours always, and on a benchmark
+//         sweep each baseline of the set (sweep_series bl, cumulative over the same scored episodes as ours).
+// *****
+var SW_METHODS = [['Ours', '#338ced'], ['DAgRL', '#e76624'], ['VLFM', '#00a888'], ['DAgRL+OD', '#e24d8b']];
+var sweepBench = null;
+function swMethodValue(r, label, key) {
+  if (label === 'Ours') return r[key];
+  var b = r.bl && r.bl[label];
+  return b ? b[key] : null;
+}
+function swShownMethods() {
+  var have = sweepBench ? (sweepBench.methods || []) : [];
+  return SW_METHODS.filter(function (m) { return m[0] === 'Ours' || have.indexOf(m[0]) >= 0; });
+}
+function swScoreSvg(runs, key) {
   var n = Math.max(5, runs.length), f = swFrame(n), out = '';
   out += swYAxis(f, [0, 0.25, 0.5, 0.75, 1], function (v) { return Math.round(v * 100) + '%'; });
   out += swXAxis(f, n);
   out += '<line id="swCross" x1="0" x2="0" y1="' + SW_M.t + '" y2="' + (SW_M.t + f.ph)
        + '" stroke="#8296b4" stroke-opacity=".5" stroke-dasharray="3 3" visibility="hidden"/>';
-  SW_SERIES.forEach(function (s) {
-    var pts = runs.filter(function (r) { return r[s[0]] !== null && r[s[0]] !== undefined; })
-                  .map(function (r) { return [f.x(r.i), SW_M.t + f.ph * (1 - r[s[0]])]; });
+  swShownMethods().forEach(function (m) {
+    var pts = runs.filter(function (r) { var v = swMethodValue(r, m[0], key); return v !== null && v !== undefined; })
+                  .map(function (r) { return [f.x(r.i), SW_M.t + f.ph * (1 - swMethodValue(r, m[0], key))]; });
     if (pts.length > 1)
       out += '<polyline points="' + pts.map(function (p) { return p.join(','); }).join(' ') + '" fill="none" '
-           + 'stroke="' + s[2] + '" stroke-opacity=".6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+           + 'stroke="' + m[1] + '" stroke-opacity=".6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
     pts.forEach(function (p) {
-      out += '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="4.5" fill="' + s[2] + '" fill-opacity=".45" '
-           + 'stroke="' + s[2] + '" stroke-opacity=".9" stroke-width="1.5"/>';
+      out += '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="4.5" fill="' + m[1] + '" fill-opacity=".45" '
+           + 'stroke="' + m[1] + '" stroke-opacity=".9" stroke-width="1.5"/>';
     });
   });
   if (!runs.length)
@@ -3401,63 +3668,30 @@ function swScoreSvg(runs) {
          + 'class="swt">no finished run yet</text>';
   return out + swHits(f, n, runs);
 }
-function swNice(max) {
-  var steps = [15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600], step = steps[steps.length - 1];
-  for (var k = 0; k < steps.length; k++) if (max / steps[k] <= 5) { step = steps[k]; break; }
-  var top = Math.max(step, Math.ceil(max / step) * step), ticks = [];
-  for (var v = 0; v <= top + 1e-9; v += step) ticks.push(v);
-  return ticks;
-}
-function swSec(v) { return v < 60 ? Math.round(v) + 's' : (Math.round(v / 6) / 10) + 'm'; }
-function swTopRounded(x, y, w, h, r) {
-  r = Math.min(r, w / 2, h);
-  return 'M' + x + ',' + (y + h) + 'V' + (y + r) + 'Q' + x + ',' + y + ' ' + (x + r) + ',' + y
-       + 'H' + (x + w - r) + 'Q' + (x + w) + ',' + y + ' ' + (x + w) + ',' + (y + r) + 'V' + (y + h) + 'Z';
-}
-function swTimeSvg(runs) {
-  var n = Math.max(5, runs.length), f = swFrame(n), out = '';
-  var total = function (r) { return r.phases ? SW_PHASES.reduce(function (a, p) { return a + (r.phases[p[0]] || 0); }, 0)
-                                             : (r.duration_s || 0); };
-  var ticks = swNice(Math.max.apply(null, [60].concat(runs.map(total)))), top = ticks[ticks.length - 1];
-  out += swYAxis(f, ticks, swSec) + swXAxis(f, n);
-  var w = Math.min(f.band * 0.62, 44), scale = f.ph / top, base = SW_M.t + f.ph;
-  runs.forEach(function (r) {
-    var parts = r.phases ? SW_PHASES.map(function (p) { return [r.phases[p[0]] || 0, p[2]]; })
-                         : [[r.duration_s || 0, SW_OTHER]];
-    parts = parts.filter(function (p) { return p[0] * scale >= 0.5; });
-    var y = base, x = f.x(r.i) - w / 2;
-    parts.forEach(function (p, k) {
-      // 2 px card-colored gap between segments; only the top segment gets the rounded end
-      var h = p[0] * scale, top_ = y - h, last = k === parts.length - 1;
-      out += last ? '<path d="' + swTopRounded(x, top_, w, h, 4) + '" fill="' + p[1] + '" fill-opacity=".78"/>'
-                  : '<rect x="' + x + '" y="' + (top_ + 2) + '" width="' + w + '" height="' + Math.max(0.5, h - 2)
-                    + '" fill="' + p[1] + '" fill-opacity=".78"/>';
-      y = top_;
-    });
-  });
-  if (!runs.length)
-    out += '<text x="' + (SW_M.l + f.pw / 2) + '" y="' + (SW_M.t + f.ph / 2) + '" text-anchor="middle" '
-         + 'class="swt">no finished run yet</text>';
-  return out + swHits(f, n, runs);
+function swPct(v, key) {
+  if (v === null || v === undefined) return '-';
+  return key === 'sr_cum' || key === 'success' ? (v * 100).toFixed(1) + '%' : v.toFixed(3);
 }
 function swTip(r, kind) {
+  var key = kind === 'spl' ? 'spl_cum' : 'sr_cum';
   var lines = ['run ' + r.i + ': ' + r.scene + ' ep ' + r.episode + ', round ' + r.repeat,
-               'target: ' + r.target + (r.prior ? ' | prior: ' + r.prior : '')];
-  if (kind === 'score') {
-    lines.push('result: ' + (r.success === null || r.success === undefined ? 'not scored ('
-               + (r.reason || 'no trajectory') + ')' : (r.success ? 'success' : 'failure')
-               + ', SPL ' + (r.spl === null ? '-' : r.spl.toFixed(3))));
-    lines.push('cumulative: SR ' + (r.sr_cum === null ? '-' : (r.sr_cum * 100).toFixed(1) + '%')
-               + ', SPL ' + (r.spl_cum === null ? '-' : r.spl_cum.toFixed(3)));
-  } else if (r.phases) {
+               'target: ' + r.target + (r.prior ? ' | prior: ' + r.prior : ''),
+               'ours: ' + (r.success === null || r.success === undefined ? 'not scored ('
+                 + (r.reason || 'no trajectory') + ')' : (r.success ? 'success' : 'failure')
+                 + ', SPL ' + (r.spl === null ? '-' : r.spl.toFixed(3)))];
+  lines.push('cumulative ' + (kind === 'spl' ? 'SPL' : 'SR') + ':');
+  swShownMethods().forEach(function (m) {
+    var b = m[0] === 'Ours' ? null : (r.bl && r.bl[m[0]]);
+    lines.push('  ' + m[0] + ' ' + swPct(swMethodValue(r, m[0], key), key)
+               + (b ? ' (this episode: ' + (b.success === null ? 'no result' : (b.success ? 'success' : 'failure')
+                      + ', SPL ' + b.spl.toFixed(3)) + ')' : ''));
+  });
+  if (r.phases) {
     var sum = SW_PHASES.reduce(function (a, p) { return a + (r.phases[p[0]] || 0); }, 0) || 1;
-    SW_PHASES.forEach(function (p) {
-      var v = r.phases[p[0]] || 0;
-      lines.push(p[1] + ': ' + v.toFixed(1) + ' s (' + Math.round(100 * v / sum) + '%)');
-    });
-    lines.push('total: ' + (r.duration_s || sum).toFixed(1) + ' s');
-  } else {
-    lines.push('no bundle frames: ' + (r.duration_s || 0) + ' s, not split');
+    lines.push('wall time ' + (r.duration_s || sum).toFixed(1) + ' s: ' + SW_PHASES.map(function (p) {
+      return p[1] + ' ' + Math.round(r.phases[p[0]] || 0) + ' s'; }).join(', '));
+  } else if (r.duration_s) {
+    lines.push('wall time ' + r.duration_s + ' s (no bundle frames, not split)');
   }
   return lines.join('\\n');
 }
@@ -3478,23 +3712,53 @@ function swBind(id, kind) {
   svg.onmouseleave = function () { tip.hidden = true; var c = svg.querySelector('#swCross');
                                    if (c) c.setAttribute('visibility', 'hidden'); };
 }
-function renderSweepCharts(runs) {
-  var score = document.getElementById('chScore'), time = document.getElementById('chTime');
-  if (!score || !time) return;
-  sweepRuns = runs || [];
+function swChart(key, title, label) {
   var last = sweepRuns.length ? sweepRuns[sweepRuns.length - 1] : null;
-  var view = '<svg viewBox="0 0 ' + SW_W + ' ' + SW_H + '" width="100%" role="img" ';
-  score.innerHTML = '<div class="swhead"><b>SR and SPL by run (cumulative)</b>'
-    + swLegend([['SR' + (last && last.sr_cum !== null ? ' ' + (last.sr_cum * 100).toFixed(1) + '%' : ''), SW_SERIES[0][2]],
-                ['SPL' + (last && last.spl_cum !== null ? ' ' + last.spl_cum.toFixed(3) : ''), SW_SERIES[1][2]]])
-    + '</div>' + view + 'aria-label="cumulative success rate and SPL per run">' + swScoreSvg(sweepRuns) + '</svg>'
-    + '<div class="swtip" hidden></div>';
-  time.innerHTML = '<div class="swhead"><b>Time per run, by phase</b>'
-    + swLegend(SW_PHASES.map(function (p) { return [p[1], p[2]]; }).concat(
-        sweepRuns.some(function (r) { return !r.phases; }) ? [['not split (no frames)', SW_OTHER]] : []))
-    + '</div>' + view + 'aria-label="wall time of each run split by phase">' + swTimeSvg(sweepRuns) + '</svg>'
-    + '<div class="swtip" hidden></div>';
-  swBind('chScore', 'score'); swBind('chTime', 'time');
+  var items = swShownMethods().map(function (m) {
+    return [m[0] + (last ? ' ' + swPct(swMethodValue(last, m[0], key), key) : ''), m[1]]; });
+  var missing = sweepBench && sweepBench.missing && sweepBench.missing.length
+    ? '<span class="swkey">no results: ' + swEsc(sweepBench.missing.join(', ')) + '</span>' : '';
+  return '<div class="swhead"><b>' + title + '</b>' + swLegend(items) + missing + '</div>'
+    + '<svg viewBox="0 0 ' + SW_W + ' ' + SW_H + '" width="100%" role="img" aria-label="' + label + '">'
+    + swScoreSvg(sweepRuns, key) + '</svg><div class="swtip" hidden></div>';
+}
+// *****
+// Date: 2026-12-18
+// Editor: WangZX
+// Remark: With "compare with benchmark" ticked, the charts preview the chosen set's baselines over its first N
+//         episodes (N = scenes, manifest order, x = episode) until the shown sweep is a benchmark sweep of that
+//         set; then they show the sweep with ours and the matched baselines. Unticked: the last sweep, as before.
+// *****
+var sweepShown = {runs: [], bench: null}, benchPreview = {};
+function previewRuns(data, n) {
+  return (data.episodes || []).slice(0, n).map(function (e, k) {
+    return {i: k + 1, scene: e.scene, episode: e.episode, target: e.target, repeat: '-', success: null, spl: null,
+            sr_cum: null, spl_cum: null, reason: 'preview: not run yet', bl: e.bl};
+  });
+}
+async function refreshCharts() {
+  var set = document.getElementById('sw_bench_set'), name = benchSelected() && set ? set.value : '';
+  if (!name || (sweepShown.bench && sweepShown.bench.name === name && sweepShown.runs.length))
+    return renderSweepCharts(sweepShown.runs, sweepShown.bench);
+  if (!benchPreview[name]) {
+    try { var r = await fetch('/benchmark_preview?name=' + encodeURIComponent(name));
+          if (r.ok) benchPreview[name] = await r.json(); } catch (e) {}
+  }
+  var data = benchPreview[name];
+  if (!data) return renderSweepCharts(sweepShown.runs, sweepShown.bench);
+  var n = parseInt((document.getElementById('sw_sample') || {}).value || '0', 10) || data.episodes.length;
+  renderSweepCharts(previewRuns(data, n), {name: name + ' (preview, first ' + Math.min(n, data.episodes.length)
+                    + ' episodes)', methods: data.methods, missing: data.missing});
+}
+function renderSweepCharts(runs, bench) {
+  var sr = document.getElementById('chScore'), spl = document.getElementById('chSpl');
+  if (!sr || !spl) return;
+  sweepRuns = runs || [];
+  if (bench !== undefined) sweepBench = bench;
+  var suffix = sweepBench ? ' vs benchmark ' + sweepBench.name : '';
+  sr.innerHTML = swChart('sr_cum', 'SR by run (cumulative)' + suffix, 'cumulative success rate per run');
+  spl.innerHTML = swChart('spl_cum', 'SPL by run (cumulative)' + suffix, 'cumulative SPL per run');
+  swBind('chScore', 'sr'); swBind('chSpl', 'spl');
 }
 async function startRun() {
   if (sweepSelected()) return startSweep();          // 2026-12-14 WangZX: multi-episode sweep
@@ -4052,7 +4316,15 @@ def _install_launcher(app, index_fn, bundles_fn, current_fn):
         return JSONResponse(dict(state, alive=_sweep_alive(state.get("name")), lines=tail,
                                  progress=sweep_progress(tail),
                                  results=str(Path(state["out"]) / "results.json"),
-                                 runs=sweep_series(Path(state["out"]) / "results.json")))   # 2026-12-14 WangZX: charts
+                                 runs=sweep_series(Path(state["out"]) / "results.json"),   # 2026-12-14 WangZX: charts
+                                 # 2026-12-18 WangZX: baselines drawn beside ours on a benchmark sweep
+                                 benchmark=sweep_benchmark(Path(state["out"]) / "results.json")))
+
+    @app.get("/benchmark_preview")            # 2026-12-18 WangZX: baselines of a set for the charts
+    def _benchmark_preview(name: str = ""):
+        if name not in {b["name"] for b in benchmark_sets()}:
+            return JSONResponse(status_code=404, content={"why": "unknown benchmark set"})
+        return JSONResponse(benchmark_preview(name))
 
     @app.post("/stop_sweep")
     def _stop_sweep(request: Request = None):
@@ -4061,6 +4333,13 @@ def _install_launcher(app, index_fn, bundles_fn, current_fn):
         state = _read_sweep_state()
         if not _sweep_alive(state.get("name")):
             return JSONResponse(status_code=409, content={"stopped": False, "why": "no sweep is running"})
+        # 2026-12-18 WangZX: one SIGINT per sweep -- a repeated STOP (the stop takes up to 3 min) is answered
+        # without signalling again; run_episodes also ignores further SIGINTs while it stops its sim
+        if state.get("stop_requested"):
+            return JSONResponse({"stopped": True, "name": state["name"], "already": True,
+                                 "episode_stopped": None})
+        state["stop_requested"] = time.time()
+        _sweep_state_path().write_text(json.dumps(state, indent=1))
         # 2026-12-14 WangZX: SIGINT to the sweep only. run_episodes.launch forwards ONE SIGINT to the current
         # episode's launcher and waits for it to stop its sim; a second SIGINT from here raced it, and the
         # sweep container exiting first is what left FAILED operations holding the GPU.

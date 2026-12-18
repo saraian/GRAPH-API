@@ -386,6 +386,21 @@ def _node_class():
                                  if self.task_mode == "ObjectNav" else "scan360")
             self.heading_dwell_frames = max(1, int(objectnav.get("heading_dwell_frames", 3)))   # 2026-12-14 WangZX
             # *****
+            # Date: 2026-12-16
+            # Editor: WangZX
+            # Remark: Observe wait (task.objectnav.observe_wait). After a goto ends the robot stays where it is until
+            #         perception has processed every frame captured up to the stop (/perception/status idle, a frame
+            #         examined after the stop) and, if that published detections, until the ranking includes that
+            #         batch with no target confirmation pending. A stop costs no OVON action, so the wait trades
+            #         wall-clock time for frames that were otherwise dropped unseen. Each stage has a timeout.
+            # *****
+            observe_cfg = objectnav.get("observe_wait") or {}
+            self.observe_on = self.task_mode == "ObjectNav" and bool(observe_cfg.get("enabled", False))
+            self.observe_timeout_s = float(observe_cfg.get("timeout_s", 150.0))
+            self.observe_graph_timeout_s = float(observe_cfg.get("graph_timeout_s", 30.0))
+            self.observe = None
+            self.perception_status = None
+            # *****
             # Date: 2026-12-03
             # Editor: WangZX
             # Remark: heading_preselect: after a heading goto, a ranking received heading_settle_s after the robot
@@ -410,6 +425,25 @@ def _node_class():
             #         goals beside a sofa it had reached (00813, 2026-12-02).
             # *****
             self.arrival_reobserve = bool(objectnav.get("arrival_reobserve", False))
+            td_cfg = objectnav.get("task_driven_3dsg") or {}
+            self.pre_stop_confirm = (
+                self.task_mode == "ObjectNav"
+                and bool(td_cfg.get("enabled", False))
+                and bool(td_cfg.get("pre_stop_confirm", True))
+            )
+            self.pre_stop_min_approach_m = float(td_cfg.get("pre_stop_min_approach_m", 2.0))
+            # *****
+            # Date: 2026-12-18
+            # Editor: WangZX
+            # Remark: The pre-STOP check uses Sara's confirmation view: request a view frame on
+            #         CONFIRMATION_VIEW_TOPIC (source pre_stop, request_id) and wait for perception's target-focused
+            #         verdict on CONFIRMATION_RESULT_TOPIC. No verdict within pre_stop_timeout_s, or a VLM error,
+            #         allows the STOP (fail-open, as the old live-frame check). A "yes" whose accepted boxes all lie
+            #         farther than pre_stop_match_margin_m from the approached object is another instance -> reject.
+            # *****
+            self.pre_stop_timeout_s = float(td_cfg.get("pre_stop_timeout_s", 60.0))
+            self.pre_stop_match_margin_m = float(td_cfg.get("pre_stop_match_margin_m", 1.0))
+            self.confirm_results = {}
             self.visited = []
             # Goto bookkeeping
             self.planned_key = None
@@ -469,6 +503,13 @@ def _node_class():
             else:
                 self.create_subscription(OccupancyGrid, self.map_topic, self.on_map, latched)
             self.create_subscription(String, CANDIDATES_TOPIC, self.on_candidates, latched)
+            if self.observe_on:                         # 2026-12-16 WangZX: observe wait
+                self.create_subscription(String, os.environ.get("PERCEPTION_STATUS_TOPIC", "/perception/status"),
+                                         self.on_perception_status, 10)
+            if self.pre_stop_confirm:                   # 2026-12-18 WangZX: confirmation-view verdicts
+                self.create_subscription(
+                    String, os.environ.get("CONFIRMATION_RESULT_TOPIC", "/objectnav/confirmation_result"),
+                    self.on_confirmation_result, 10)
             if self.topology_enabled:
                 self.create_subscription(MapGraph, self.topology_topic, self.on_rtabmap_graph, latched)
             self.create_timer(self.poll_period, self.tick)
@@ -491,6 +532,15 @@ def _node_class():
                 self.candidates = (time.monotonic(), json.loads(msg.data))
             except ValueError:
                 pass
+
+        def on_perception_status(self, msg):
+            try:
+                status = json.loads(msg.data)
+            except ValueError:
+                return
+            if isinstance(status, dict):
+                status["_rx"] = time.monotonic()
+                self.perception_status = status
 
         def on_rtabmap_graph(self, msg):
             try:
@@ -798,6 +848,8 @@ def _node_class():
             # A goto ended (or was replaced): remember when, and count failures of this node's own gotos.
             if self.prev_seq is not None and seq != self.prev_seq:
                 self.goto_end = time.monotonic()
+                if seq is None and auto:                 # 2026-12-16 WangZX: observe wait at the stop
+                    self.observe_arm(robot)
                 last = st.get("last") or {}
                 outcome = last.get("outcome")
                 self.state["last_outcome"] = (outcome + (f": {last.get('detail')}" if last.get("detail") else "")
@@ -1261,13 +1313,26 @@ def _node_class():
                 self.get_logger().info(f"ObjectNav: TARGET FOUND {found.get('label')} {oid}{where}; {how}")
 
         def start_approach(self, robot, found, goal):
-            if not self.send_goto(robot, goal, None):
+            b = found.get("bbox") or {}
+            initial_dist_m = 0.0
+            face_yaw = None
+            try:
+                cx = (float(b["x_min"]) + float(b["x_max"])) / 2.0
+                cy = (float(b["y_min"]) + float(b["y_max"])) / 2.0
+                initial_dist_m = math.dist(robot[:2], (cx, cy))
+                if self.pre_stop_confirm and initial_dist_m >= self.pre_stop_min_approach_m:
+                    face_yaw = math.atan2(cy - goal[1], cx - goal[0])
+            except (KeyError, TypeError, ValueError):
+                pass
+            if not self.send_goto(robot, goal, None, yaw=face_yaw):
                 return False
             self.mark_target(robot, found, f"approaching the stand-off ({goal[0]:.2f}, {goal[1]:.2f})")
             # 2026-12-02 WangZX: Sara's approach record; started_at / confirmation_deadline drive the arrival check
             self.object_approach = {"goal": goal, "object": found, "sent": time.monotonic(),
                                     "started_at": self.get_clock().now().nanoseconds * 1e-9, "seq": None,
-                                    "confirmation_deadline": None}
+                                    "confirmation_deadline": None,
+                                    "initial_dist_m": initial_dist_m,
+                                    "pre_stop": None}
             # This goto supersedes the frontier goto and owns its own acknowledgement and retries.
             self.auto_target = self.sent_at = self.prev_seq = None
             self.state.update(phase="approach", message=f"ObjectNav: approaching {found['label']}")
@@ -1369,10 +1434,20 @@ def _node_class():
             if matches:
                 approach["seq"] = active["seq"]
             # 2026-12-02 WangZX: pre-merge arrival rule (see arrival_reobserve)
+            need_closeup = (
+                self.pre_stop_confirm
+                and (approach.get("initial_dist_m") or 0.0) >= self.pre_stop_min_approach_m
+            )
             if (not self.arrival_reobserve and robot is not None and approach["seq"] is not None
-                    and math.dist(robot[:2], goal) <= self.goal_tol):
+                    and math.dist(robot[:2], goal) <= self.goal_tol
+                    and (not need_closeup or not active)):
                 box = next((o["bbox"] for o in objects if o["object_id"] == found["object_id"]), found["bbox"])
                 if self.at_observed_object(robot, box):
+                    gate = self._check_pre_stop_confirm(approach, found, active)
+                    if gate == "wait":
+                        return True
+                    if gate == "reject":
+                        return False
                     result = self._http("/action?act=task_done")
                     if result.get("success"):
                         self.target_found_sent = True
@@ -1420,6 +1495,91 @@ def _node_class():
             self.goto_end = time.monotonic()
             return False
 
+        def on_confirmation_result(self, msg):
+            try:
+                result = json.loads(msg.data)
+            except ValueError:
+                return
+            rid = result.get("request_id") if isinstance(result, dict) else None
+            if rid:
+                self.confirm_results[rid] = result
+
+        @staticmethod
+        def pre_stop_verdict(result, bbox, margin_m):
+            """yes / no / error from a confirmation-view verdict for the approached object (2026-12-18 WangZX)."""
+            verdict = result.get("verdict")
+            if verdict != "yes":
+                return verdict if verdict in ("no", "error") else "error"
+            centers = [a["center"] for a in result.get("accepted") or [] if len(a.get("center") or []) >= 2]
+            if not centers:
+                return "yes"                 # accepted, but no 3D box to compare (VitSAM geometry / center view)
+            try:
+                lo = (float(bbox["x_min"]) - margin_m, float(bbox["y_min"]) - margin_m)
+                hi = (float(bbox["x_max"]) + margin_m, float(bbox["y_max"]) + margin_m)
+            except (KeyError, TypeError, ValueError):
+                return "yes"
+            inside = any(lo[0] <= c[0] <= hi[0] and lo[1] <= c[1] <= hi[1] for c in centers)
+            return "yes" if inside else "no"
+
+        def _check_pre_stop_confirm(self, approach, found, active):
+            """Confirmation view before STOP for far-away (>= pre_stop_min_approach_m) detections.
+
+            Returns 'allow' to proceed to task_done, 'wait' while turning or awaiting the verdict, or 'reject' to
+            give up this false positive and resume exploration. 2026-12-18 WangZX: Sara's confirmation view
+            (target-focused VLM in perception) replaces the controller's own live-frame VLM call.
+            """
+            if not self.pre_stop_confirm:
+                return "allow"
+            if (approach.get("initial_dist_m") or 0.0) < self.pre_stop_min_approach_m:
+                return "allow"
+            # Wait until the approach goto finishes rotating to face_yaw before requesting the view frame.
+            if active:
+                self.state.update(phase="confirming_target",
+                                  message=f"ObjectNav: turning to inspect {found['label']} before STOP")
+                return "wait"
+            oid = found.get("object_id")
+            label = str(found.get("label") or "").strip() or "target"
+            pre = approach.get("pre_stop")
+            if pre is None:
+                rid = f"pre_stop-{oid}-{time.monotonic_ns()}"
+                stamp = self.get_clock().now().nanoseconds * 1e-9
+                pre = {"state": "pending", "request_id": rid, "t0": time.monotonic()}
+                approach["pre_stop"] = pre
+                msg = String()
+                msg.data = json.dumps({"confirmation_view_stamp": stamp, "source": "pre_stop", "request_id": rid,
+                                       "object_id": oid, "label": label})
+                self.pub_confirm_view.publish(msg)
+                self.get_logger().info(f"[PRE-STOP-CONFIRM] confirmation view requested for {label} {oid} "
+                                       f"(from {float(approach.get('initial_dist_m') or 0.0):.1f} m)")
+            if pre["state"] == "pending":
+                waited = time.monotonic() - pre["t0"]
+                result = self.confirm_results.pop(pre["request_id"], None)
+                if result is None and waited < self.pre_stop_timeout_s:
+                    self.state.update(phase="confirming_target",
+                                      message=f"ObjectNav: confirmation view of {label} before STOP ({waited:.0f} s)")
+                    return "wait"
+                if result is None:
+                    verdict, why = "error", f"no verdict within {self.pre_stop_timeout_s:.0f} s"
+                else:
+                    verdict = self.pre_stop_verdict(result, found.get("bbox") or {}, self.pre_stop_match_margin_m)
+                    why = (f"VLM {result.get('vlm_s')} s, returned {result.get('returned')}, "
+                           f"accepted {len(result.get('accepted') or [])}"
+                           + (f", {result.get('error')}" if result.get("error") else "")
+                           + (", accepted box is another instance" if result.get("verdict") == "yes"
+                              and verdict == "no" else ""))
+                pre["state"] = "no" if verdict == "no" else "yes"
+                log = self.get_logger().warn if verdict == "error" else self.get_logger().info
+                log(f"[PRE-STOP-CONFIRM] {'REJECTED' if verdict == 'no' else 'ACCEPTED'} {label} {oid} "
+                    f"after {waited:.1f} s ({verdict}{'; allowing STOP' if verdict == 'error' else ''}): {why}")
+            if pre["state"] == "no":
+                if oid:
+                    self.object_given_up.add(oid)
+                self.object_approach = None
+                self.goto_end = time.monotonic()
+                self.state["target_object"] = None
+                return "reject"
+            return "allow"
+
         def switch_to_same_label(self, robot, objects, current):
             """2026-12-15 WangZX: approach the nearest same-label match with a reachable stand-off instead of
             the group match `current`; False (keep going) when there is none."""
@@ -1455,6 +1615,68 @@ def _node_class():
                 np.asarray(self.map.data).reshape(cost.shape), info,
                 robot[:2], box, self.fparams.get("occ_thresh", 65))
 
+        # *****
+        # Date: 2026-12-16
+        # Editor: WangZX
+        # Remark: Observe wait (see __init__). observe_arm: a goto ended with the robot standing; observe_step: True
+        #         while the robot must stay; observe_done: log the wait and release the robot.
+        # *****
+        def observe_arm(self, robot):
+            if not getattr(self, "observe_on", False):
+                return
+            status = self.perception_status or {}
+            self.observe = {"t0": time.monotonic(), "t_ros": self.get_clock().now().nanoseconds * 1e-9,
+                            "pub0": status.get("published_stamp"), "stage": "perception", "need": None,
+                            "t_idle": None, "xy": None if robot is None else [round(robot[0], 2), round(robot[1], 2)]}
+
+        def observe_done(self, why):
+            o, now = self.observe, time.monotonic()
+            idle = o.get("t_idle")
+            split = (f"perception {(idle or now) - o['t0']:.1f} s" + (f", graph {now - idle:.1f} s" if idle else ""))
+            self.get_logger().info(f"[OBSERVE] waited {now - o['t0']:.1f} s at {o.get('xy')} ({split}): {why}")
+            self.observe = None
+            return False
+
+        def observe_step(self):
+            o, now = self.observe, time.monotonic()
+            waited = now - o["t0"]
+            status = self.perception_status
+            if status is None:
+                if waited < 5.0:
+                    self.state.update(phase="observing", message="AUTO: waiting for the perception status")
+                    return True
+                self.get_logger().warn("[OBSERVE] no /perception/status (frame queue off?); observe wait disabled")
+                self.observe_on, self.observe = False, None
+                return False
+            if o["stage"] == "perception":
+                if waited > self.observe_timeout_s:
+                    return self.observe_done(f"perception still busy after {self.observe_timeout_s:.0f} s (timeout)")
+                checked = status.get("checked_stamp")
+                if not (status.get("idle") and status["_rx"] > o["t0"]
+                        and isinstance(checked, (int, float)) and checked >= o["t_ros"]):
+                    self.state.update(phase="observing",
+                                      message=f"AUTO: perception at this stop ({waited:.0f} s, queue "
+                                              f"{status.get('queue_depth')}, {'busy' if status.get('busy') else 'idle'})")
+                    return True
+                o["t_idle"] = now
+                pub = status.get("published_stamp")
+                if not isinstance(pub, (int, float)) or (isinstance(o["pub0"], (int, float)) and pub <= o["pub0"]):
+                    return self.observe_done("perception idle, no new detections")
+                o.update(stage="graph", need=float(pub))
+            if now - o["t_idle"] > self.observe_graph_timeout_s:
+                return self.observe_done(f"ranking did not include the detections within "
+                                         f"{self.observe_graph_timeout_s:.0f} s (timeout)")
+            got = self.candidates
+            if got is not None and got[0] > o["t_idle"]:
+                ranking = got[1]
+                graph = ranking.get("graph_processed_stamp")
+                pending = int(ranking.get("target_confirm_pending") or 0)
+                if isinstance(graph, (int, float)) and graph >= o["need"] - 1e-6 and pending == 0:
+                    return self.observe_done("ranking includes the detections")
+            self.state.update(phase="observing",
+                              message=f"AUTO: ranking the detections of this stop ({now - o['t_idle']:.0f} s)")
+            return True
+
         def auto_step(self, robot):
             if robot is None:
                 self.state["message"] = "AUTO: waiting for the robot pose"
@@ -1471,6 +1693,8 @@ def _node_class():
                 if self.sent_at is not None:          # sent: the feed scans on arrival; else retry next tick
                     self.bootstrapped = True
                     self.state["message"] = "AUTO: initial 360-degree scan in place"
+                return
+            if getattr(self, "observe", None) is not None and self.observe_step():   # 2026-12-16 WangZX: observe
                 return
             since_end = time.monotonic() - self.goto_end
             got = self.candidates

@@ -52,6 +52,7 @@ install(PROGRAMS
   src/perception_module/perception_2.py
   src/perception_module/boxer_runtime.py
   src/perception_module/boxer_worker.py
+  src/perception_module/task_driven_owlv2.py
   src/perception_module/cv_utils.py
   src/perception_module/utils.py
   src/perception_module/detection_pipeline.py

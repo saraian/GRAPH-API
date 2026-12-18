@@ -93,6 +93,15 @@ def _initialize(config):
     if not labels:
         raise ValueError("Boxer requires at least one OWLv2 text prompt")
     precision = config.get("precision", "auto")
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: lift_only: the host already runs the ObjectNav task-driven OWLv2 (task_driven_owlv2.py) and sends
+    #         its 2D boxes in a "lift" request, so this worker loads BoxerNet only (no second OWLv2 on the GPU).
+    # *****
+    if config.get("lift_only"):
+        model = BoxerNet.load_from_checkpoint(str(checkpoints / required[0]), device=device)
+        return torch, [], None, model, device
     # Upstream OWLv2 uses a module-level checkpoint path and writes its text
     # embedding cache beside that checkpoint. Point it at writable temporary
     # storage with links to the mounted weights and any existing caches.
@@ -254,6 +263,91 @@ def _infer(request, state, config, on_boxes_2d=None):
         "owl": round(owl_ms, 1), "boxernet": round(boxer_ms, 1)}}
 
 
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: BoxerNet on host-supplied 2D boxes (ObjectNav task-driven 3DSG). The same camera, depth-point and
+#         box conventions as _infer: boxes arrive as [x1, y1, x2, y2] in original pixels and are scaled into the
+#         model image in Boxer's (x1, x2, y1, y2) order. Every box gets its 3D prediction and probability; the host
+#         applies the per-box 3D threshold.
+# *****
+def lift_boxes_for_model(bboxes_xyxy, s_x, s_y):
+    """Original-pixel [x1, y1, x2, y2] boxes -> Boxer's model-image (x1, x2, y1, y2) rows."""
+    rows = []
+    for box in bboxes_xyxy:
+        x1, y1, x2, y2 = (float(v) for v in box)
+        rows.append([x1 * s_x, x2 * s_x, y1 * s_y, y2 * s_y])
+    return np.asarray(rows, dtype=np.float32).reshape(-1, 4)
+
+
+def _lift(request, state, config):
+    import cv2
+    from utils.tw.camera import CameraTW
+    from utils.tw.pose import PoseTW, IdentityPose
+
+    torch, _labels, _owl, model, device = state
+    t0 = time.perf_counter()
+    bboxes = list(request.get("bboxes") or [])
+    if not bboxes:
+        return {"detections": [], "timing_ms": {"owl": 0.0, "boxernet": 0.0}}
+    bgr = np.asarray(request["rgb_bgr"])
+    rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+    depth = np.asarray(request["depth_m"], dtype=np.float32)
+    info = request["intrinsics"]
+    height, width = rgb.shape[:2]
+    model_hw = model.hw
+    if isinstance(model_hw, (int, np.integer)):
+        out_h = out_w = int(model_hw)
+    else:
+        out_h, out_w = (int(x) for x in model_hw)
+    resized = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+    image = torch.from_numpy(resized.copy()).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+    s_x, s_y = out_w / width, out_h / height
+    camera = CameraTW.from_surreal(
+        width=out_w, height=out_h, type_str="Pinhole",
+        params=torch.tensor([float(info["fx"]) * s_x, float(info["fy"]) * s_y,
+                             float(info["cx"]) * s_x, float(info["cy"]) * s_y]),
+        T_camera_rig=PoseTW(IdentityPose.clone()),
+    )
+    pose = request["T_world_camera"]
+    rotation = _rotation_from_quaternion_xyzw(pose["rotation_xyzw"])
+    translation = np.asarray(pose["translation"], dtype=np.float32)
+    stride = max(1, int(config.get("depth_stride", 8)))
+    sampled = depth[::stride, ::stride]
+    rows, cols = np.indices(sampled.shape, dtype=np.float32)
+    rows, cols, z = rows * stride, cols * stride, sampled
+    valid = np.isfinite(z) & (z > 0.05) & (z < float(config.get("max_depth_m", 10.0)))
+    if np.any(valid):
+        x = (cols[valid] - float(info["cx"])) * z[valid] / float(info["fx"])
+        y = (rows[valid] - float(info["cy"])) * z[valid] / float(info["fy"])
+        points_world = np.stack([x, y, z[valid]], axis=-1) @ rotation.T + translation
+        cap = int(config.get("max_depth_points", 12000))
+        if len(points_world) > cap:
+            points_world = points_world[np.linspace(0, len(points_world) - 1, cap).astype(np.int64)]
+    else:
+        points_world = np.zeros((0, 3), dtype=np.float32)
+    world_camera = PoseTW.from_Rt(torch.from_numpy(rotation), torch.from_numpy(translation))
+    boxernet_input = {
+        "img0": image, "cam0": camera, "T_world_rig0": world_camera,
+        "sdp_w": torch.from_numpy(np.ascontiguousarray(points_world, dtype=np.float32)),
+        "bb2d": torch.from_numpy(lift_boxes_for_model(bboxes, s_x, s_y)),
+    }
+    precision = config.get("precision", "auto")
+    use_bfloat16 = (device == "cuda" and (precision == "bfloat16" or (
+        precision == "auto" and torch.cuda.is_bf16_supported())))
+    autocast = (torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bfloat16 else nullcontext())
+    with torch.inference_mode(), autocast:
+        output = model(boxernet_input)
+    obbs = output["obbs_pr_w"].cpu()[0]
+    records = []
+    for index in range(len(bboxes)):
+        record = _obb_record(obbs[index])          # one prediction per input box, as _infer indexes it
+        records.append({"proposal_index": index, "box_3d": record,
+                        "score_3d": float(record["confidence"])})
+    return {"detections": records, "timing_ms": {
+        "owl": 0.0, "boxernet": round((time.perf_counter() - t0) * 1000.0, 1)}}
+
+
 def worker_main(address, authkey_hex):
     from multiprocessing.connection import Client
 
@@ -272,6 +366,12 @@ def worker_main(address, authkey_hex):
             except Exception:
                 connection.send({"ok": False, "error": traceback.format_exc()[-6000:]})
                 return
+            continue
+        if request.get("command") == "lift":
+            try:
+                connection.send({"ok": True, **_lift(request, state, config)})
+            except Exception:
+                connection.send({"ok": False, "error": traceback.format_exc()[-6000:]})
             continue
         try:
             response = _infer(

@@ -1370,7 +1370,8 @@ def test_sweep_request_parsing_and_arguments():
     params, why = rs.parse_sweep_request({"sample": "3", "repeats": 2, "episodes": "/data/ovon/hm3d/"})
     assert why is None and params == {"sample": 3, "repeats": 2, "seed": None, "memory": "default",
                                       "freeze": False, "episodes": "/data/ovon/hm3d", "dry_run": False,
-                                      "protocol": "hybrid", "detector": "vlm", "focus": False}
+                                      "protocol": "hybrid", "frontend": "task",    # 2026-12-18: frontend
+                                      "observe": "", "benchmark": ""}
     assert not {"--protocol", "--detector", "--focus-confirmation"} & set(rs.sweep_arguments(params, "/r/out"))
     args = rs.sweep_arguments(params, "/r/out")
     assert args[:2] == ["run", "--episodes"] and "--seed" not in args and "--memory-freeze" not in args
@@ -1393,29 +1394,107 @@ def test_sweep_request_parsing_and_arguments():
 # *****
 # Date: 2026-12-16
 # Editor: WangZX
-# Remark: Evaluation protocol / detector / focus confirmation of the sweep reach run_episodes, bad values
-#         are refused, and the page has the three controls its script reads.
+# Remark: Evaluation protocol / perception frontend of the sweep reach run_episodes, bad values are refused,
+#         and the page has the controls its script reads (2026-12-18: frontend replaced detector + focus).
 # *****
-def test_sweep_protocol_detector_and_focus_options():
+def test_sweep_protocol_and_frontend_options():
+    # 2026-12-18 WangZX: one perception frontend choice (task | boxer | vlm) replaced detector + focus confirmation
     rs = _replay_server()
-    params, why = rs.parse_sweep_request({"episodes": "/x", "protocol": "ovon", "detector": "boxer",
-                                         "focus_confirmation": True})
-    assert why is None and (params["protocol"], params["detector"], params["focus"]) == ("ovon", "boxer", True)
+    params, why = rs.parse_sweep_request({"episodes": "/x", "protocol": "ovon", "frontend": "boxer"})
+    assert why is None and (params["protocol"], params["frontend"]) == ("ovon", "boxer")
     args = rs.sweep_arguments(params, "/r/out")
-    assert args[args.index("--protocol") + 1] == "ovon" and args[args.index("--detector") + 1] == "boxer"
-    assert "--focus-confirmation" in args
-    # 2026-12-16 WangZX: boxer always runs with focus confirmation; the page hides the box for it
-    assert rs.parse_sweep_request({"episodes": "/x", "detector": "boxer"})[0]["focus"] is True
-    assert rs.parse_sweep_request({"episodes": "/x", "detector": "vlm"})[0]["focus"] is False
-    assert "function toggleFocus" in rs.START_PAGE_JS and 'onchange="toggleFocus()"' in \
-        rs._start_page_html([], None, "live", "")
-    for bad in ({"protocol": "habitat"}, {"detector": "owl"}):
+    assert args[args.index("--protocol") + 1] == "ovon" and args[args.index("--frontend") + 1] == "boxer"
+    assert not {"--detector", "--focus-confirmation"} & set(args)
+    assert rs.parse_sweep_request({"episodes": "/x"})[0]["frontend"] == "task"              # ours by default
+    assert rs.parse_sweep_request({"episodes": "/x", "detector": "boxer"})[0]["frontend"] == "boxer"   # old API
+    assert rs.parse_sweep_request({"episodes": "/x", "frontend": "vlm"})[0]["frontend"] == "vlm"
+    for bad in ({"protocol": "habitat"}, {"frontend": "owl"}):
         params, why = rs.parse_sweep_request(dict({"episodes": "/x"}, **bad))
         assert params is None and why, bad
     page = rs._start_page_html([], None, "live", "")
-    for element in ('id="sw_protocol"', 'id="sw_detector"', 'id="sw_focus"'):
+    for element in ('id="sw_protocol"', 'id="sw_frontend"', 'onchange="toggleFrontend()"',
+                    '<option value="task" selected>', '<option value="boxer">', '<option value="vlm">'):
         assert element in page, element
-    assert "protocol: val('sw_protocol')" in rs.START_PAGE_JS and "sw_focus" in rs.START_PAGE_JS
+    assert 'id="sw_detector"' not in page and 'id="sw_focus"' not in page
+    assert "function toggleFrontend" in rs.START_PAGE_JS and "frontend: val('sw_frontend')" in rs.START_PAGE_JS
+    assert "protocol: val('sw_protocol')" in rs.START_PAGE_JS and "sw_focus" not in rs.START_PAGE_JS
+
+
+def test_sweep_observe_wait_is_a_choice_with_full_vlm_only():
+    # 2026-12-18 WangZX: observe wait checkbox, honoured only with the full VLM frontend
+    rs = _replay_server()
+    on = rs.parse_sweep_request({"episodes": "/x", "frontend": "vlm", "observe_wait": True})[0]
+    off = rs.parse_sweep_request({"episodes": "/x", "frontend": "vlm"})[0]
+    ours = rs.parse_sweep_request({"episodes": "/x", "frontend": "task", "observe_wait": False})[0]
+    assert (on["observe"], off["observe"], ours["observe"]) == ("on", "off", "")
+    args = rs.sweep_arguments(on, "/r/out")
+    assert args[args.index("--observe-wait") + 1] == "on"
+    assert args_off_has(rs.sweep_arguments(off, "/r/out"), "off")
+    assert "--observe-wait" not in rs.sweep_arguments(ours, "/r/out")          # the run config value
+    page = rs._start_page_html([], None, "live", "")
+    assert 'id="sw_observe"' in page and 'id="sw_observe_hint"' in page
+    box = page[page.index('id="sw_observe"'):page.index('>observe wait<')]
+    assert "disabled" in box                                                    # ours is the default frontend
+    assert "observe_wait: document.getElementById('sw_observe').checked" in rs.START_PAGE_JS
+    assert "box.disabled = !full" in rs.START_PAGE_JS
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "config").mkdir()
+        (Path(td) / "config" / "graphapi.yaml").write_text("task: {objectnav: {observe_wait: {enabled: true}}}\n")
+        assert rs.config_observe_wait(td) is True
+        assert rs.config_observe_wait(Path(td) / "missing") is None
+
+
+def args_off_has(args, value):
+    return args[args.index("--observe-wait") + 1] == value
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: Compare with benchmark: OVON only, a known comparison set, scenes capped by its size, no seed; the runner
+#         gets --benchmark results/ovon-comparison/NAME --limit N instead of --sample / --seed. The page shows the
+#         option inside the OVON box and the script locks the seed controls while it is ticked.
+# *****
+def test_sweep_compare_with_benchmark(monkeypatch):
+    rs = _replay_server()
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / rs.BENCHMARK_DIR
+        for name, count in (("pilot", 5), ("eight", 8)):
+            (base / name).mkdir(parents=True)
+            (base / name / "manifest.json").write_text(json.dumps(
+                {"split": "val_unseen", "episodes": [{"scene_id": "s", "episode_id": str(i), "target": "t"}
+                                                     for i in range(count)]}))
+        (base / "pilot" / "dagger").mkdir()
+        (base / "pilot" / "dagger" / "episodes.json").write_text("[]")
+        (base / "runtime_only").mkdir()                                   # no manifest: not a set
+        monkeypatch.setattr(rs, "GRAPH_API_ROOT", Path(td))
+        sets = rs.benchmark_sets()
+        assert [(b["name"], b["episodes"], b["methods"]) for b in sets] == [("eight", 8, []),
+                                                                             ("pilot", 5, ["DAgRL"])]
+        params, why = rs.parse_sweep_request({"episodes": "/x", "protocol": "ovon", "benchmark": "pilot",
+                                              "sample": 3, "repeats": 2, "seed": "77"})
+        assert why is None and params["benchmark"] == "pilot" and params["seed"] is None
+        args = rs.sweep_arguments(params, "/r/out")
+        assert args[args.index("--benchmark") + 1] == str(rs.BENCHMARK_DIR / "pilot")
+        assert args[args.index("--limit") + 1] == "3" and args[args.index("--repeats") + 1] == "2"
+        assert "--sample" not in args and "--seed" not in args
+        for bad in ({"benchmark": "pilot"},                               # hybrid evaluation
+                    {"benchmark": "nope", "protocol": "ovon"},
+                    {"benchmark": "../pilot", "protocol": "ovon"},
+                    {"benchmark": "pilot", "protocol": "ovon", "sample": 6}):  # more than the set has
+            params, why = rs.parse_sweep_request(dict({"episodes": "/x"}, **bad))
+            assert params is None and why, bad
+        assert rs.parse_sweep_request({"episodes": "/x", "protocol": "ovon"})[0]["benchmark"] == ""
+        page = rs._start_page_html([], None, "live", "")
+    for element in ('id="sw_bench_box" hidden', 'id="sw_bench"', 'id="sw_bench_set"', 'data-n="5"',
+                    'onchange="toggleBench()"', 'id="sw_seed_new"', 'id="sw_seed_last"', 'id="sw_sample_hint"'):
+        assert element in page, element
+    js = rs.START_PAGE_JS
+    assert "function toggleBench" in js and "box.hidden = !ovon" in js
+    assert "benchmark: benchSelected() ? val('sw_bench_set') : ''" in js
+    p = rs.sweep_progress(["benchmark: pilot (val_unseen) -> hm3d_00815:4745, hm3d_00847:3040",
+                           "[1/2] 4745 run 1/1 ..."])
+    assert p["benchmark"] == "pilot" and p["episodes"] == "hm3d_00815:4745, hm3d_00847:3040"
 
 
 def test_sweep_command_is_a_detached_controller_with_the_episodes_mounted(monkeypatch):
@@ -1462,7 +1541,7 @@ def test_sweep_routes_are_loopback_only_and_the_form_is_served(monkeypatch):
     html = rs._start_page_html([], None, "live", "")
     for element in ("f_onmode", "sweepBox", "sw_sample", "sw_repeats", "sw_seed", "sw_memory",
                     "sw_freeze", "sw_episodes", "stopSweepBtn", "sweepLog", "sceneBox", "targetOne",
-                    "sweepCharts", "chScore", "chTime"):                  # 2026-12-14 WangZX: charts
+                    "sweepCharts", "chScore", "chSpl"):                  # 2026-12-14 WangZX: charts
         assert f'id="{element}"' in html, element
     # 2026-12-14 WangZX: a '\\n' written as '\n' in the Python string broke a JS string literal and with it
     # the whole start page script (no node in the image, so: no line may leave a quote open)
@@ -1471,7 +1550,30 @@ def test_sweep_routes_are_loopback_only_and_the_form_is_served(monkeypatch):
     assert not open_quotes, open_quotes
     for path in re.findall(r"fetch\('(/[a-z_]+)'", rs.START_PAGE_JS):
         assert path in routes or path in ("/load_bundle", "/delete_bundle"), path
-    assert "renderSweepCharts(s.runs" in rs.START_PAGE_JS
+    assert "sweepShown = {runs: s.runs" in rs.START_PAGE_JS and "renderSweepCharts(sweepShown.runs" in rs.START_PAGE_JS   # 2026-12-18 WangZX
+
+
+def test_stop_sweep_signals_once(monkeypatch, tmp_path):
+    # 2026-12-18 WangZX: a repeated STOP SWEEP must not send a second SIGINT (it aborted the sim cleanup)
+    from types import SimpleNamespace
+    rs = _replay_server()
+    kills = []
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(rs, "_sweep_alive", lambda name: True)
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "ws"))          # empty registry: no episode to name
+    monkeypatch.setattr(rs.subprocess, "run", lambda argv, **k: kills.append(argv))
+    rs._sweep_state_path().parent.mkdir(parents=True)
+    rs._sweep_state_path().write_text(json.dumps({"name": "graphapi-ovon-sweep-1", "out": "/o", "log": "/o/l"}))
+    local = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    app = rs.build_live_app(tmp_path)
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    first = json.loads(routes["/stop_sweep"](local).body)
+    second = json.loads(routes["/stop_sweep"](local).body)
+    assert first["stopped"] and not first.get("already") and second.get("already")
+    assert [a for a in kills if a[:4] == ["docker", "kill", "-s", "INT"]] == [
+        ["docker", "kill", "-s", "INT", "graphapi-ovon-sweep-1"]]
+    assert rs._read_sweep_state()["stop_requested"]
+    assert "stopSweepBtn').disabled = !!s.stop_requested" in rs.START_PAGE_JS
 
 
 # *****
@@ -1508,6 +1610,47 @@ def test_sweep_series_scores_and_splits_each_run(tmp_path):
     assert runs[1]["phases"] is None and (runs[1]["sr_cum"], runs[1]["spl_cum"]) == (1.0, 0.5)   # not scored
     assert runs[2]["phases"] is None and (runs[2]["sr_cum"], runs[2]["spl_cum"]) == (0.5, 0.25)
     assert rs.sweep_series(tmp_path / "missing.json") == []
+
+
+def test_sweep_series_draws_the_baselines_of_a_benchmark_sweep(tmp_path, monkeypatch):
+    # 2026-12-18 WangZX: SR / SPL charts per method; a baseline is cumulative over the same scored episodes
+    rs = _replay_server()
+    directory = tmp_path / rs.BENCHMARK_DIR / "pilot"
+    (directory / "dagger").mkdir(parents=True)
+    episodes = [{"scene_id": "hm3d/val//00815-h1zeeAwLh9Z/h1zeeAwLh9Z.basis.glb", "episode_id": "4745",
+                 "target": "stair"},
+                {"scene_id": "hm3d/val//00847-bCPU9suPUw9/bCPU9suPUw9.basis.glb", "episode_id": "3040",
+                 "target": "rug"}]
+    (directory / "manifest.json").write_text(json.dumps({"split": "val_unseen", "episodes": episodes}))
+    (directory / "dagger" / "episodes.json").write_text(json.dumps(
+        [dict(episodes[0], success=1.0, spl=0.6), dict(episodes[1], success=0.0, spl=0.0)]))
+    monkeypatch.setattr(rs, "GRAPH_API_ROOT", tmp_path)
+    rows = [{"episode_id": "4745", "scene": "hm3d_00815", "target": "stair", "repeat": 1, "bundle": None,
+             "success": 0.0, "spl": 0.0},
+            {"episode_id": "3040", "scene": "hm3d_00847", "target": "rug", "repeat": 1, "bundle": None,
+             "success": None, "spl": None},
+            {"episode_id": "3040", "scene": "hm3d_00847", "target": "rug", "repeat": 2, "bundle": None,
+             "success": 1.0, "spl": 0.4}]
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"rows": rows, "benchmark": {"directory": "/elsewhere/ovon-comparison/pilot"}}))
+    runs = rs.sweep_series(results)
+    assert runs[0]["bl"]["DAgRL"] == {"success": 1.0, "spl": 0.6, "sr_cum": 1.0, "spl_cum": 0.6}
+    assert runs[1]["bl"]["DAgRL"]["sr_cum"] == 1.0                       # ours not scored: not counted
+    assert runs[2]["bl"]["DAgRL"] == {"success": 0.0, "spl": 0.0, "sr_cum": 0.5, "spl_cum": 0.3}
+    assert (runs[2]["sr_cum"], runs[2]["spl_cum"]) == (0.5, 0.2)
+    assert rs.sweep_benchmark(results) == {"name": "pilot", "methods": ["DAgRL"],
+                                           "missing": ["VLFM", "DAgRL+OD"]}
+    results.write_text(json.dumps({"rows": rows}))
+    assert "bl" not in rs.sweep_series(results)[0] and rs.sweep_benchmark(results) is None
+    js = rs.START_PAGE_JS
+    assert "swScoreSvg(sweepRuns, key)" in js and "swTimeSvg" not in js
+    assert "sweepShown = {runs: s.runs || [], bench: s.benchmark || null}" in js and "function refreshCharts" in js
+    # 2026-12-18 WangZX: preview of a set's baselines before any run (manifest order, cumulative)
+    preview = rs.benchmark_preview("pilot")
+    assert preview["methods"] == ["DAgRL"] and [e["episode"] for e in preview["episodes"]] == ["4745", "3040"]
+    assert preview["episodes"][1]["bl"]["DAgRL"] == {"success": 0.0, "spl": 0.0, "sr_cum": 0.5, "spl_cum": 0.3}
+    assert rs.benchmark_preview("nope") is None
+    assert "/benchmark_preview?name=" in js and 'oninput="toggleBench()"' in rs._start_page_html([], None, "live", "")
 
 if __name__ == "__main__":
     # REBUILT 2026-09-10 after a bad slice removed it. A suite whose runner is gone still EXITS 0

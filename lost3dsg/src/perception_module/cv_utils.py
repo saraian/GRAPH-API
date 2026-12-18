@@ -1034,10 +1034,11 @@ def _is_local_ollama_vlm():
         and parsed.port in (None, 11434)
 
 
-def _resolve_api_key():
+def _resolve_api_key(base_url=None, vlm_cfg=None):
     vlm = CFG.get("vlm", {}) or {}
-    base_url = vlm.get("base_url", "")
-    if _is_gemini_vlm():
+    eff_vlm = vlm_cfg if vlm_cfg is not None else vlm
+    base_url = base_url if base_url is not None else (eff_vlm.get("base_url") or vlm.get("base_url", ""))
+    if vlm_cfg is None and _is_gemini_vlm():
         endpoint_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
     else:
         try:
@@ -1047,7 +1048,7 @@ def _resolve_api_key():
         endpoint_keys = (("REGOLO_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
                          if host == "api.regolo.ai" else
                          ("OPENAI_API_KEY", "OPENROUTER_API_KEY"))
-    key = vlm.get("api_key") or next(
+    key = eff_vlm.get("api_key") or vlm.get("api_key") or next(
         (os.environ.get(name) for name in endpoint_keys if os.environ.get(name)), "")
     if not key:
         legacy = os.path.join(os.path.dirname(__file__), "api.txt")
@@ -1075,17 +1076,35 @@ def _resolve_api_key():
     )
 
 
-def _vlm_client():
+_extra_clients = {}
+# 2026-12-18 WangZX: + boxer_confirmation, the target-focused confirmation view (Boxer and task-driven frontends)
+_CONFIRM_REQUEST_KINDS = frozenset({"objectnav_confirm", "objectnav_group_judge", "objectnav_verify",
+                                    "boxer_confirmation"})
+
+
+def _vlm_client(base_url=None, timeout=None, vlm_cfg=None):
     # Lazy: no api.txt read and no client construction at import time.
     global _client
-    if _client is None:
-        _client = OpenAI(
-            base_url=CFG["vlm"]["base_url"],
-            api_key=_resolve_api_key(),
-            timeout=CFG["vlm"]["timeout"],
-            max_retries=0,  # vlm_call owns retries (cfg vlm.retries); SDK backoff just adds latency
+    default_url = CFG["vlm"]["base_url"]
+    if base_url is None or base_url == default_url:
+        if _client is None:
+            _client = OpenAI(
+                base_url=default_url,
+                api_key=_resolve_api_key(),
+                timeout=CFG["vlm"]["timeout"],
+                max_retries=0,  # vlm_call owns retries (cfg vlm.retries); SDK backoff just adds latency
+            )
+        return _client
+    eff_timeout = CFG["vlm"]["timeout"] if timeout is None else timeout
+    key = (base_url, float(eff_timeout))
+    if key not in _extra_clients:
+        _extra_clients[key] = OpenAI(
+            base_url=base_url,
+            api_key=_resolve_api_key(base_url=base_url, vlm_cfg=vlm_cfg),
+            timeout=eff_timeout,
+            max_retries=0,
         )
-    return _client
+    return _extra_clients[key]
 
 
 def _emit_vlm_trace(trace_fn, event):
@@ -1346,6 +1365,18 @@ def _gemini_completion(prompt, encoded_image, timeout, response_format=None, mod
     return text, document.get("usageMetadata") or {}, request_id
 
 
+def _infer_image_mime_type(encoded_image, explicit=None):
+    """Match the data-URI MIME type to the actual encoded bytes when caller omits it."""
+    if explicit:
+        return explicit
+    if isinstance(encoded_image, str):
+        if encoded_image.startswith("/9j/"):
+            return "image/jpeg"
+        if encoded_image.startswith("iVBOR"):
+            return "image/png"
+    return (CFG.get("vlm") or {}).get("image_mime_type") or "image/png"
+
+
 def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, image_detail=None,
              trace_fn=None, request_kind="vlm", model=None, image_mime_type=None,
              additional_images=None, retries=None):
@@ -1368,9 +1399,21 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
     image_b64_chars = len(encoded_image or "") + sum(
         len(image.get("encoded_image") or "") for image in additional_images)
     image_count = int(bool(encoded_image)) + len(additional_images)
-    attempts_total = (CFG["vlm"]["retries"] if retries is None else retries) + 1
-    model_name = model or CFG["vlm"]["model"]
-    gemini = _is_gemini_vlm()
+    confirm_cfg = ((CFG.get("vlm") or {}).get("confirm") or {}) if request_kind in _CONFIRM_REQUEST_KINDS else {}
+    use_confirm = bool(confirm_cfg.get("base_url") or confirm_cfg.get("model"))
+    eff_base_url = (confirm_cfg.get("base_url") or CFG["vlm"]["base_url"]) if use_confirm else CFG["vlm"]["base_url"]
+    eff_retries = (
+        confirm_cfg["retries"] if (use_confirm and confirm_cfg.get("retries") is not None)
+        else (CFG["vlm"]["retries"] if retries is None else retries)
+    )
+    eff_timeout = (
+        confirm_cfg["timeout"] if (use_confirm and confirm_cfg.get("timeout") is not None)
+        else timeout
+    )
+    attempts_total = int(eff_retries) + 1
+    model_name = model or (confirm_cfg.get("model") if use_confirm else None) or CFG["vlm"]["model"]
+    gemini = _is_gemini_vlm() if not use_confirm else False
+    local_ollama = _is_local_ollama_vlm() if not use_confirm else False
     call_started = time.perf_counter()
     for attempt in range(attempts_total):
         # GA-288. BACKOFF, because there was none. Run 20260903_135823 died at 18 cycles on
@@ -1393,11 +1436,11 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
                     image_mime_type=image_mime_type,
                     additional_images=additional_images,
                 )
-            elif _is_local_ollama_vlm():
+            elif local_ollama:
                 content, usage, request_id = _ollama_chat_completion(
                     prompt,
                     encoded_image,
-                    timeout=CFG["vlm"]["timeout"] if timeout is None else timeout,
+                    timeout=CFG["vlm"]["timeout"] if eff_timeout is None else eff_timeout,
                     response_format=response_format,
                     model=model_name,
                     additional_images=additional_images,
@@ -1405,7 +1448,7 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
             else:
                 image_content = [{"type": "text", "text": prompt}]
                 if encoded_image:
-                    mime_type = image_mime_type or "image/png"
+                    mime_type = _infer_image_mime_type(encoded_image, image_mime_type)
                     image_url = {"url": f"data:{mime_type};base64,{encoded_image}"}
                     if image_detail is not None:
                         image_url["detail"] = image_detail
@@ -1415,9 +1458,10 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
                         "type": "text",
                         "text": str(image.get("label") or "Additional image"),
                     })
+                    add_mime = _infer_image_mime_type(image["encoded_image"],
+                                                      image.get("mime_type") or image_mime_type)
                     image_url = {
-                        "url": f"data:{image.get('mime_type') or image_mime_type or 'image/png'};"
-                              f"base64,{image['encoded_image']}"
+                        "url": f"data:{add_mime};base64,{image['encoded_image']}"
                     }
                     if image_detail is not None:
                         image_url["detail"] = image_detail
@@ -1426,16 +1470,20 @@ def vlm_call(prompt, encoded_image=None, timeout=None, response_format=None, ima
                     "model": model_name,
                     "messages": [{"role": "user", "content": image_content}],
                 }
-                if timeout is not None:
-                    request["timeout"] = timeout
+                if eff_timeout is not None:
+                    request["timeout"] = eff_timeout
                 if response_format is not None:
                     request["response_format"] = response_format
                 # Pass provider-specific completion options through the OpenAI-compatible
                 # client.  In particular, Qwen-style endpoints otherwise ignore the YAML
                 # `enable_thinking: false` setting and may spend most of the request budget
                 # generating hidden reasoning before returning the structured scene result.
-                request.update(vlm_completion_kwargs())
-                agent = _vlm_client().chat.completions.create(**request)
+                request.update(vlm_completion_kwargs(confirm_cfg if use_confirm else None))
+                agent = _vlm_client(
+                    base_url=eff_base_url if use_confirm else None,
+                    timeout=eff_timeout if use_confirm else None,
+                    vlm_cfg=confirm_cfg if use_confirm else None,
+                ).chat.completions.create(**request)
                 if not getattr(agent, "choices", None) or agent.choices[0].message is None:
                     raise RuntimeError(f"malformed VLM response: {agent!r:.200}")
                 message = agent.choices[0].message

@@ -27,7 +27,7 @@
 #         (today's endpoint and model); fill these in to change the LLM without touching the perception VLM.
 # *****
 llm:
-  base_url: null          # null -> vlm.base_url
+  base_url: https://api.aijws.com/v1          # null -> vlm.base_url
   # *****
   # Date: 2026-12-14
   # Editor: WangZX
@@ -49,7 +49,7 @@ vlm:
   model: gpt-6.3-astra
   api_key: ''            # 2026-12-02 WangZX: the key lives in config/local.yaml overrides.vlm.api_key (gitignored)
 
-  # Local Deployed VLM qwen3-vl:2b-instruct
+  # Local Deployed VLM qwen3-vl:2b-instruct (machine-specific: set it in config/local.yaml overrides.vlm)
   # base_url: http://127.0.0.1:11434/v1
   # model: qwen3-vl:2b-instruct
   # api_key: ''   (key in config/local.yaml)
@@ -63,6 +63,13 @@ vlm:
   retries: 2
   enable_thinking: false
   image_max_side: 448
+  scene_fields: full   # full | compact (label+color+bbox) | minimal (label+bbox)
+  # 2026-12-18 WangZX: target confirmation on its own (strong cloud) model, independent of the scene VLM above
+  confirm:
+    base_url: https://api.aijws.com/v1
+    model: gpt-6.3-astra
+    timeout: 35.0
+    retries: 1
 embedding:
   backend: sentence_transformer
   word2vec_path: /root/gensim-data/word2vec-google-news-300/word2vec-google-news-300.gz
@@ -377,6 +384,30 @@ task:
   max_duration_s: 1800    # timeout fallback for task modes (s); /action?act=task_done ends a task earlier
   objectnav:
     target: ''            # ObjectNav target category (overridden by --target)
+    observe_wait:
+      enabled: true       # with fast local OWLv2 (~0.3s/frame), waiting at stops takes <1s and avoids dropped frames
+    # ObjectNav-only Task-Driven 3DSG: local OWLv2 (target + template aliases/carriers + landmark furniture)
+    # drives fast frame-level 3DSG; strong cloud VLM (vlm.confirm) handles low-frequency target confirmation.
+    # Building and Exploration modes ignore this block completely.
+    task_driven_3dsg:
+      enabled: true
+      threshold: 0.22
+      target_threshold: 0.24
+      nms_iou_threshold: 0.50
+      precision: auto
+      max_detections: 16
+      max_carriers: 12
+      vocab_topic: /objectnav/task_vocab
+      pre_stop_confirm: true
+      pre_stop_min_approach_m: 2.0
+      # 2026-12-18 WangZX: Sara's mechanisms on the task-driven frontend
+      geometry: boxernet            # boxernet: BoxerNet 3D box per OWLv2 box (perception.boxer worker, lift only) | vitsam
+      lift_threshold_3d: 0.5        # BoxerNet 3D probability to keep a box (target: lift_target_threshold_3d)
+      lift_target_threshold_3d: 0.3
+      focus_confirmation: true      # confirmation view: target-focused VLM (vlm.confirm) on verify / pre-STOP view frames
+      confirm_timeout_s: 40.0       # VLM budget of one confirmation view
+      pre_stop_timeout_s: 60.0      # no verdict by then -> STOP allowed (fail-open)
+      pre_stop_match_margin_m: 1.0  # accepted 3D box must lie within the approached object's box + this margin
     # *****
     # Date: 2026-11-24
     # Editor: WangZX

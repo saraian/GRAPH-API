@@ -151,6 +151,10 @@ class VlmClient:
         uses aspect-preserving 0..1000 normalized coordinates.
         """
         from scene_analysis import (
+            SCENE_ANALYSIS_COMPACT_PROMPT,
+            SCENE_ANALYSIS_COMPACT_RESPONSE_FORMAT,
+            SCENE_ANALYSIS_MINIMAL_PROMPT,
+            SCENE_ANALYSIS_MINIMAL_RESPONSE_FORMAT,
             SCENE_ANALYSIS_RESPONSE_FORMAT,
             normalize_excluded_labels,
             parse_scene_analysis,
@@ -162,12 +166,21 @@ class VlmClient:
             excluded = effective_excluded_labels(CFG)
         excluded = normalize_excluded_labels(excluded)
 
-        with open(prompt_path, encoding="utf-8") as prompt_file:
-            prompt = prompt_file.read()
+        scene_fields = str((CFG.get("vlm") or {}).get("scene_fields") or "full").strip().lower()
+        if scene_fields == "compact":
+            prompt = SCENE_ANALYSIS_COMPACT_PROMPT
+            response_format = SCENE_ANALYSIS_COMPACT_RESPONSE_FORMAT
+        elif scene_fields == "minimal":
+            prompt = SCENE_ANALYSIS_MINIMAL_PROMPT
+            response_format = SCENE_ANALYSIS_MINIMAL_RESPONSE_FORMAT
+        else:
+            with open(prompt_path, encoding="utf-8") as prompt_file:
+                prompt = prompt_file.read()
+            response_format = SCENE_ANALYSIS_RESPONSE_FORMAT
         raw = self._vlm_call(
             prompt,
             self._encode(rgb),
-            response_format=SCENE_ANALYSIS_RESPONSE_FORMAT,
+            response_format=response_format,
             image_detail="high",
         )
         height, width = rgb.shape[:2]

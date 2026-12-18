@@ -120,6 +120,10 @@ class DetectionPipelineMixin:
 
         boxer_timing = {"owl": 0.0, "boxernet": 0.0}
         t_vlm = 0.0
+        target = None
+        deadline = None
+        # 2026-12-18 WangZX: native (BoxerNet) 3D boxes -- the Boxer detector, or the task-driven OWLv2 + lift
+        native_3d = detector_type == "boxer"
         if detector_type == "boxer":
             if backend_type != "local":
                 raise RuntimeError("perception.detector=boxer requires perception.backend=local")
@@ -199,6 +203,28 @@ class DetectionPipelineMixin:
             if not scene_objects and not target and not camera_data.get("_boxer_vlm_failed"):
                 self.log_both("warn", "[BOXER] no 3D proposals survived BoxerNet")
                 return []
+        elif getattr(self, "task_driven_owlv2", None) is not None:
+            # ObjectNav-only fast local OWLv2 frontend: target + template carriers + base furniture.
+            # Building and Exploration modes never set self.task_driven_owlv2.
+            # 2026-12-18 WangZX: + BoxerNet 3D boxes (geometry: boxernet) and the target-focused confirmation view
+            target = camera_data.get("_confirmation_target")
+            scene_objects, td_timing, t_vlm, native_3d = self._task_driven_detect(camera_data)
+            boxer_timing.update(td_timing)
+            owl_ms = td_timing.get("owl", 0.0)
+            self._vlm_status = {
+                "status": "ok",
+                "model": "owlv2-task-driven",
+                "latency_ms": round(owl_ms, 1),
+            }
+            if not scene_objects:
+                self.log_both("info", f"[TASK-3DSG][OWLv2] 0 detections ({owl_ms:.1f}ms)")
+                return []
+            self.log_both(
+                "info",
+                f"[TASK-3DSG][OWLv2] {len(scene_objects)} detections ({owl_ms:.1f}ms"
+                + (f", BoxerNet {td_timing.get('boxernet', 0.0):.1f}ms" if native_3d else "") + "): "
+                f"{[o.label for o in scene_objects[:8]]}",
+            )
         else:
             t0 = time.time()
             scene_objects = self._extract_scene_objects(camera_data["rgb"])
@@ -278,12 +304,12 @@ class DetectionPipelineMixin:
             # Boxer includes the original OWLv2 detector and BoxerNet in this local path.
             t_owlv2 = boxer_timing["owl"] / 1000.0
             t_nms = 0.0
-            nms_reported = detector_type != "boxer"
+            nms_reported = not native_3d
             t_backend_overhead = boxer_timing["boxernet"] / 1000.0
             t_wire = 0.0               # likewise: no wire
             server_total_reported = False
 
-            if detector_type == "boxer":
+            if native_3d:
                 detections = []
                 for obj in scene_objects:
                     try:
@@ -322,7 +348,7 @@ class DetectionPipelineMixin:
             clip_reported = getattr(self, "clip_embedder", None) is not None
 
         t0 = time.time()
-        if detector_type != "boxer":
+        if not native_3d:
             self._publish_detection_pointclouds(detections, camera_data)
         t_proj = time.time() - t0
 
@@ -353,7 +379,7 @@ class DetectionPipelineMixin:
             # a 36.6 KiB body cannot take 42 s, and that was an inference until now.
             "client": client_timings,
             "sam_ms": round(t_sam * 1000.0, 1),
-            "sam_enabled": detector_type != "boxer",
+            "sam_enabled": not native_3d,
             "boxernet_ms": round(boxer_timing["boxernet"], 1),
             "clip_ms": round(t_clip * 1000.0, 1),
             "clip_reported": clip_reported,
@@ -371,7 +397,7 @@ class DetectionPipelineMixin:
                 "perception_backend": _backend_health_no_roundtrip(backend, backend_type),
             }
         }
-        if detector_type == "boxer" and target:
+        if native_3d and target:
             latencies["confirmation_target"] = target
             latencies["confirmation_failed"] = bool(camera_data.get("_boxer_vlm_failed"))
             latencies["confirmation_overlapped_exploration"] = bool(camera_data.get("_overlapped_exploration"))
@@ -397,6 +423,120 @@ class DetectionPipelineMixin:
         self.log_both("info", f"Detection complete: {len(detections)} objects (detection span: {t_total:.3f}s; "
                               f"the full cycle is `cycle_ms`, written at publish_objects completion -- WN1)")
         return detections
+
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: ObjectNav task-driven frame. OWLv2 (task vocabulary) gives the 2D boxes; with geometry boxernet the
+    #         Boxer worker (lift_only) predicts one world-frame 3D box per 2D box instead of VitSAM + depth
+    #         back-projection, and boxes below the 3D threshold (lower for the target) are dropped. A confirmation
+    #         view frame (_confirmation_target) also asks the target-focused VLM (Sara's prompt, routed to
+    #         vlm.confirm as boxer_confirmation) in parallel with BoxerNet: only the proposals it names as the target
+    #         are published, relabelled to the target with its description/color/material, and the verdict goes to
+    #         the controller on /objectnav/confirmation_result. A VLM failure discards the cycle (as Boxer does)
+    #         and reports verdict "error".
+    #         Returns (scene_objects, timing_ms, vlm_seconds, native_3d).
+    # *****
+    def _task_driven_detect(self, camera_data):
+        from task_driven_owlv2 import center_view_proposal, matches_target_label
+
+        detector = self.task_driven_owlv2
+        lift = getattr(self, "task_driven_lift", None)
+        td_cfg = ((CFG.get("task") or {}).get("objectnav") or {}).get("task_driven_3dsg") or {}
+        rgb = camera_data["rgb"]
+        target = camera_data.get("_confirmation_target")
+        objects, owl_ms = detector.detect(rgb)
+        timing = {"owl": owl_ms, "boxernet": 0.0}
+        proposals = [{"proposal_index": i, "bbox": [round(float(v), 1) for v in obj.bbox],
+                      "score": round(float(obj.score or 0.0), 3)} for i, obj in enumerate(objects)]
+        future, deadline, t_vlm0 = None, None, time.time()
+        if target:
+            height, width = rgb.shape[:2]
+            asked = proposals or [center_view_proposal(width, height)]
+            deadline = time.monotonic() + float(td_cfg.get("confirm_timeout_s", 40.0))
+            prompt_path = os.path.join(os.path.dirname(__file__), "prompts", "boxer_guided_semantics_prompt.txt")
+            future = self._vlm_executor.submit(
+                self.vlm.call_boxer_proposals_semantics, prompt_path, rgb, asked, target=target, deadline=deadline)
+        lifted, lift_error = {}, None
+        if lift is not None and objects:
+            try:
+                result = lift.lift(rgb, camera_data["depth"], camera_data["camera_info"],
+                                   camera_data["transform"], [obj.bbox for obj in objects])
+                timing["boxernet"] = float((result.get("timing_ms") or {}).get("boxernet") or 0.0)
+                lifted = {int(item["proposal_index"]): item for item in result.get("detections") or []}
+            except Exception as exc:
+                lift_error = exc
+                self.log_both("error", f"[TASK-3DSG][BoxerNet] lift failed: {type(exc).__name__}: {str(exc)[:200]}")
+        semantic, vlm_error = {}, None
+        if future is not None:
+            try:
+                semantic = future.result(timeout=max(0.0, deadline - time.monotonic()) + 1.0) or {}
+            except Exception as exc:
+                future.cancel()
+                vlm_error = exc
+                camera_data["_boxer_vlm_failed"] = True
+                if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+                    camera_data["_boxer_vlm_timed_out"] = True
+        t_vlm = time.time() - t_vlm0 if future is not None else 0.0
+
+        thr = float(td_cfg.get("lift_threshold_3d", 0.5))
+        thr_target = float(td_cfg.get("lift_target_threshold_3d", 0.3))
+        target_terms = set(getattr(detector, "target_prompts", ()) or ()) | {detector.target}
+        if target:
+            target_terms.add(str(target))
+        out, accepted, returned = [], [], []
+        for index, obj in enumerate(objects):
+            sem = semantic.get(index) if target else None
+            if target:
+                if not sem:
+                    continue
+                returned.append(str(sem.get("label") or "unknown"))
+                if not matches_target_label(sem.get("label"), target_terms):
+                    continue
+            box3d = None
+            if lift is not None:
+                item = lifted.get(index) or {}
+                box3d = item.get("box_3d")
+                is_target = target is not None or obj.label in target_terms
+                if box3d is None or float(item.get("score_3d") or 0.0) < (thr_target if is_target else thr):
+                    box3d = None
+            entry = {"bbox": [round(float(v), 1) for v in obj.bbox], "score": round(float(obj.score or 0.0), 3)}
+            if box3d is not None:
+                entry["center"] = [round(float(v), 3) for v in box3d["center"]]
+                entry["extents"] = [round(float(v), 3) for v in box3d["extents"]]
+            if target:
+                entry["label"] = str(sem.get("label") or "")
+                accepted.append(entry)
+            if lift is not None and box3d is None:
+                continue
+            out.append(SimpleNamespace(
+                label=str(target or obj.label), bbox=tuple(obj.bbox), score=obj.score, boxer_bbox_3d=box3d,
+                description=(sem or {}).get("description", getattr(obj, "description", "unknown")),
+                color=(sem or {}).get("color") or getattr(obj, "color", "unknown"),
+                material=(sem or {}).get("material", getattr(obj, "material", "unknown")),
+                shape="unknown"))
+        if target and not proposals and 0 in semantic and matches_target_label(
+                (semantic.get(0) or {}).get("label"), target_terms):
+            accepted.append({"bbox": asked[0]["bbox"], "center_view": True,
+                             "label": str(semantic[0].get("label") or "")})
+            returned.append(str(semantic[0].get("label") or ""))
+        if target:
+            verdict = "error" if vlm_error is not None else ("yes" if accepted else "no")
+            request = camera_data.get("_confirmation_request") or {}
+            self.log_both("info", f"[TASK-3DSG][CONFIRM-VIEW] {verdict} for {target!r} "
+                                  f"({request.get('source', 'view')}, {len(proposals)} proposals, VLM {t_vlm:.1f}s"
+                                  + (f", error {type(vlm_error).__name__}" if vlm_error is not None else "")
+                                  + f"): returned {returned}, accepted {len(accepted)}")
+            publish = getattr(self, "_publish_confirmation_result", None)
+            if publish is not None:
+                stamp = camera_data.get("timestamp")
+                publish({**request, "target": target, "verdict": verdict, "accepted": accepted,
+                         "returned": returned, "proposals": len(proposals), "vlm_s": round(t_vlm, 2),
+                         "frame_stamp": (stamp.sec + stamp.nanosec * 1e-9) if stamp is not None else None,
+                         "error": None if vlm_error is None else f"{type(vlm_error).__name__}: {str(vlm_error)[:160]}"})
+        if lift_error is not None or camera_data.get("_boxer_vlm_failed"):
+            return [], timing, t_vlm, lift is not None
+        return out, timing, t_vlm, lift is not None
 
     def _classify_boxer_frame(self, image, proposals, target=None, deadline=None):
         """Ask the LLM for visible attributes in one indexed full-frame proposal batch."""

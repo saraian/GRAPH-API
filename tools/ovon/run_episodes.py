@@ -206,6 +206,79 @@ def _select_episodes(episodes, wanted):
     return picked
 
 
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: --benchmark DIR: run the episodes of a baseline comparison set (results/ovon-comparison/<name>, made by
+#         tools.baselines.ovon_compare prepare) under the OVON protocol, in manifest order (--limit N = its first
+#         N), so the numbers can sit next to DAgRL / VLFM / DAgRL+OD on exactly the same episodes. The set fixes
+#         the split and the episodes: --sample / --seed / --episode / --scenes / --one-per-scene are refused and
+#         the same-floor filter is not applied (the baselines ran every episode of the set). After every run
+#         <out>/benchmark_report.md is rewritten: ours = per-episode mean over the scored repeats, baselines from
+#         <DIR>/<method>/episodes.json (a method without results shows as "-").
+# *****
+def benchmark_dir(text):
+    path = Path(text)
+    return path if path.is_absolute() else ROOT / path
+
+
+def load_benchmark(directory):
+    """-> {split, tokens ["hm3d_00815:4745", ...], keys {(scene, id): manifest key}, cohort} of a comparison set."""
+    manifest = json.loads((Path(directory) / "manifest.json").read_text())
+    tokens, keys, cohort = [], {}, {}
+    for row in manifest["episodes"]:
+        key = (Path(row["scene_id"]).parent.name, str(row["episode_id"]))
+        scene = _scene_arg(key[0].split("-", 1)[0])
+        tokens.append(f"{scene}:{key[1]}")
+        keys[(scene, key[1])] = key
+        cohort[key] = row
+    return {"split": manifest["split"], "tokens": tokens, "keys": keys, "cohort": cohort}
+
+
+def benchmark_report(directory, bench, rows, selected):
+    """Markdown: our per-episode SR / SPL (mean over scored repeats) beside the baselines of the set."""
+    from tools.baselines import ovon_compare as oc
+    cohort = bench["cohort"]
+    baselines = {}
+    for method, label in oc.METHODS.items():
+        try:
+            baselines[label] = oc.baseline_scores(oc.baseline_results_path(Path(directory), method), cohort)
+        except (OSError, ValueError) as exc:
+            print(f"!! benchmark: {label} results unreadable ({exc})", file=sys.stderr)
+            baselines[label] = {}
+    ours, runs = {}, {}
+    for row in rows:
+        key = bench["keys"].get((row["scene"], str(row["episode_id"])))
+        runs.setdefault(key, [0, 0])
+        runs[key][1] += 1
+        if row.get("success") is not None and row.get("spl") is not None:
+            runs[key][0] += 1
+            ours.setdefault(key, []).append((float(row["success"]), float(row["spl"])))
+    ours = {key: oc.mean_scores(values) for key, values in ours.items()}
+    systems = ["Ours", *baselines]
+    lines = [f"**OVON benchmark {Path(directory).name} ({bench['split']}) - {len(selected)} episodes - "
+             "SR and SPL on a 0-100 scale; ours = mean over scored repeats**", "",
+             "| Scene | Episode ID | Target | " + " | ".join(f"{s} SR | {s} SPL" for s in systems)
+             + " | Ours scored/runs |",
+             "|---|---:|---|" + "---:|" * (2 * len(systems)) + "---:|"]
+    for key in selected:
+        cells = [oc.cells(ours.get(key)), *(oc.cells(scores.get(key)) for scores in baselines.values())]
+        scored, total = runs.get(key, (0, 0))
+        lines.append(f"| {key[0].split('-')[0]} | {key[1]} | {cohort[key]['target']} | " + " | ".join(cells)
+                     + f" | {scored}/{total} |")
+    lines += ["", "| Baseline | Matched episodes | Ours SR | Ours SPL | Baseline SR | Baseline SPL |",
+              "|---|---:|---:|---:|---:|---:|"]
+    for label, scores in baselines.items():
+        pairs = [(ours[key], scores[key]) for key in selected if key in ours and key in scores]
+        means = (" | ".join(oc.cells(oc.mean_scores(series)) for series in zip(*pairs)) if pairs
+                 else "- | - | - | -")
+        lines.append(f"| {label} | {len(pairs)}/{len(selected)} | {means} |")
+    missing = [label for label, scores in baselines.items() if not scores]
+    if missing:
+        lines += ["", "No results in this set for: " + ", ".join(missing) + "."]
+    return "\n".join(lines).replace("—", "-") + "\n"
+
+
 def write_plan(episode, out):
     plans = out / "plans"
     plans.mkdir(parents=True, exist_ok=True)
@@ -254,9 +327,44 @@ BOXER_CHECKPOINTS = ("boxernet_hw960in2x6d768-c88128f8.ckpt",
                      "owlv2-base-patch16-ensemble.pt")
 
 
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: --frontend picks the whole perception frontend in one choice:
+#         vlm   = whole-scene VLM boxes + VitSAM on every frame (the original pipeline, task-driven 3DSG off);
+#         boxer = Sara's Boxer (generic OWLv2 + BoxerNet + per-frame VLM semantics, focus confirmation on);
+#         task  = ours, ObjectNav task-driven OWLv2 (task vocabulary) + BoxerNet 3D boxes, VLM for confirmation only.
+#         apply_frontend sets --detector / --focus-confirmation to match and refuses a contradicting --detector.
+# *****
+FRONTENDS = ("vlm", "boxer", "task")
+FRONTEND_NAMES = {"vlm": "full VLM (whole-scene VLM + VitSAM)",
+                  "boxer": "Boxer: generic OWLv2 + BoxerNet 3D boxes + per-frame VLM labels",
+                  "task": "task-driven OWLv2 + BoxerNet 3D boxes (VLM confirms the target only)"}
+
+
+def apply_frontend(args):
+    """Align --detector / --focus-confirmation with --frontend; -> None, or why the options contradict."""
+    frontend = getattr(args, "frontend", "") or ""
+    if not frontend:
+        return None
+    detector = "boxer" if frontend == "boxer" else "vlm"
+    if args.detector and args.detector != detector:
+        return f"--frontend {frontend} contradicts --detector {args.detector}"
+    args.detector = detector
+    if frontend == "boxer":
+        args.focus_confirmation = True
+    return None
+
+
 def detection_overrides(args):
     """-> the config overrides the detection options ask for ({} when none is given)."""
     ov = {}
+    frontend = getattr(args, "frontend", "") or ""
+    if frontend:                          # 2026-12-18 WangZX: task-driven 3DSG only for the "task" frontend
+        td = {"enabled": frontend == "task"}
+        if frontend == "task":
+            td["geometry"] = "boxernet"
+        ov.setdefault("task", {}).setdefault("objectnav", {})["task_driven_3dsg"] = td
     if args.detector:
         ov.setdefault("perception", {})["detector"] = args.detector
     if args.frame_queue_max:
@@ -264,6 +372,9 @@ def detection_overrides(args):
     if args.focus_confirmation:
         ov.setdefault("task", {}).setdefault("objectnav", {}).update(focus_confirmation=True,
                                                                     parallel_confirmation=True)
+    if args.observe_wait:                 # 2026-12-16 WangZX: on | off; empty = the config value
+        ov.setdefault("task", {}).setdefault("objectnav", {})["observe_wait"] = {
+            "enabled": args.observe_wait == "on"}
     timeout = args.boxer_frame_timeout
     if timeout is None and args.detector == "boxer":
         timeout = 20.0                    # the OVON launch's default (graphapi_cli/launch.py)
@@ -443,6 +554,17 @@ def write_results(out, meta, rows):
                      + (f", mean SPL {sum(spl)/len(spl):.3f}" if spl else ""))
     (out / "summary.txt").write_text("\n".join(lines) + "\n")
     return payload
+
+
+def write_benchmark_report(out, directory, bench, rows, selected):
+    """Rewrite <out>/benchmark_report.md; -> its text, or "" when it could not be built (the sweep goes on)."""
+    try:
+        text = benchmark_report(benchmark_dir(directory), bench, rows, selected)
+    except Exception as exc:              # a report error must not stop the sweep
+        print(f"!! benchmark report not written: {exc}", file=sys.stderr)
+        return ""
+    (Path(out) / "benchmark_report.md").write_text(text)
+    return text
 
 
 def cmd_convert(args):
@@ -636,18 +758,30 @@ def launch(command, env, cwd, out, timeout, scene=None, started=None):
         proc.wait()
         raise
     except KeyboardInterrupt:
-        out.write(f"\n>>> sweep interrupted: SIGINT to the launcher, up to {STOP_GRACE_S:.0f} s to stop its sim\n")
-        out.flush()
+        # *****
+        # Date: 2026-12-18
+        # Editor: WangZX
+        # Remark: Further SIGINTs (STOP SWEEP clicked again, Ctrl-C twice) are ignored until the sim is stopped:
+        #         a second one used to kill the launcher early and a third one aborted stop_scene_operations,
+        #         so the sweep exited and left its sim holding the GPU (seen 2026-12-18, sweep ..._150013).
+        # *****
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            proc.send_signal(signal.SIGINT)
-            proc.wait(timeout=STOP_GRACE_S)
-        except (KeyboardInterrupt, subprocess.TimeoutExpired):
-            proc.kill()
-            proc.wait()
-        if scene:
-            stopped = stop_scene_operations(scene, before=started)
-            out.write(f">>> launcher exit {proc.returncode}; {stopped} {scene} operation(s) stopped after it\n")
+            out.write(f"\n>>> sweep interrupted: SIGINT to the launcher, up to {STOP_GRACE_S:.0f} s to stop its sim"
+                      " (further SIGINTs are ignored until it is stopped)\n")
             out.flush()
+            try:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=STOP_GRACE_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if scene:
+                stopped = stop_scene_operations(scene, before=started)
+                out.write(f">>> launcher exit {proc.returncode}; {stopped} {scene} operation(s) stopped after it\n")
+                out.flush()
+        finally:
+            signal.signal(signal.SIGINT, previous)
         raise
     return proc
 
@@ -713,6 +847,21 @@ def _run_once(episode, mode, out, repeat, config, timeout, executor="", busy_wai
 
 
 def cmd_run(args):
+    bench = None
+    if getattr(args, "benchmark", ""):    # 2026-12-18 WangZX: comparison set fixes split and episodes
+        why = ("--benchmark needs --protocol ovon" if args.protocol != "ovon" else
+               "--benchmark cannot be combined with --sample / --seed / --episode / --scenes / --one-per-scene"
+               if (args.sample or args.seed is not None or args.episode or args.scenes or args.one_per_scene)
+               else "")
+        if not why:
+            try:
+                bench = load_benchmark(benchmark_dir(args.benchmark))
+            except (OSError, ValueError, KeyError) as exc:
+                why = f"--benchmark {args.benchmark}: no readable manifest.json ({exc})"
+        if why:
+            print("!! " + why, file=sys.stderr)
+            return 2
+        args.splits, args.episode, args.all_floors = bench["split"], list(bench["tokens"]), True
     episodes = ep_mod.load_episodes(args.episodes, args.splits)
     episodes, _missing = report_scenes(episodes, ROOT, args.local)
     if args.scenes:
@@ -755,11 +904,23 @@ def cmd_run(args):
     if not episodes:
         print("!! no episodes selected", file=sys.stderr)
         return 2
+    selected = []
+    if bench:                             # 2026-12-18 WangZX: the comparison keys of the episodes that run
+        selected = [bench["keys"][(e["scene"], str(e["episode_id"]))] for e in episodes]
+        lost = len(bench["tokens"][:args.limit or None]) - len(selected)
+        print(f"benchmark: {Path(args.benchmark).name} ({bench['split']}) -> "
+              + ", ".join(f"{e['scene']}:{e['episode_id']}" for e in episodes)
+              + (f"  ({lost} of the set not found on this machine)" if lost > 0 else ""))
     out = Path(args.out or (ROOT / "results" / "ovon" / _stamp()))
     out.mkdir(parents=True, exist_ok=True)
     # 2026-12-15 WangZX: detection options (derived run config) and the evaluation protocol
-    if args.detector == "boxer" and boxer_missing():
-        print("!! --detector boxer: missing checkpoints " + ", ".join(boxer_missing())
+    why = apply_frontend(args)            # 2026-12-18 WangZX: --frontend vlm | boxer | task
+    if why:
+        print("!! " + why, file=sys.stderr)
+        return 2
+    if (args.detector == "boxer" or args.frontend == "task") and boxer_missing():
+        print(f"!! --{'frontend task' if args.frontend == 'task' else 'detector boxer'}: missing checkpoints "
+              + ", ".join(boxer_missing())
               + " -- run `git submodule update --init third_party/boxer`, "
               "`bash tools/download_boxer_checkpoints.sh` and `./graphapi setup sim --rebuild` first",
               file=sys.stderr)
@@ -798,9 +959,12 @@ def cmd_run(args):
                          else args.executor or "config default"),
             # 2026-12-15 WangZX: evaluation protocol and detection options
             "protocol": args.protocol,
-            "detection": {"detector": args.detector or "config default (vlm)",
+            "detection": {"frontend": (FRONTEND_NAMES[args.frontend] if args.frontend   # 2026-12-18 WangZX
+                                       else "config default"),
+                          "detector": args.detector or "config default (vlm)",
                           "focus_confirmation": bool(args.focus_confirmation),
                           "frame_queue_max": args.frame_queue_max or None,
+                          "observe_wait": args.observe_wait or "config default",
                           "overrides": overrides, "config": config or "config/graphapi.yaml"},
             "floors": "all" if args.all_floors else "same floor as the start only",   # 2026-12-03 WangZX
             "distance": ("geodesic to goal viewpoints, STOP required (ovon_metrics.json)" if args.protocol == "ovon"
@@ -808,7 +972,11 @@ def cmd_run(args):
             "d0": "episode geodesic_distance when present",
             "bundle_roots": [str(r) for r in roots],
             "memory": memory,
-            "sample": sample}                                     # 2026-12-14 WangZX: --sample draw
+            "sample": sample,                                     # 2026-12-14 WangZX: --sample draw
+            # 2026-12-18 WangZX: --benchmark comparison set
+            "benchmark": ({"directory": str(benchmark_dir(args.benchmark)), "split": bench["split"],
+                           "episodes": [f"{e['scene']}:{e['episode_id']}" for e in episodes],
+                           "report": str(out / "benchmark_report.md")} if bench else None)}
     rows = []
     total = len(episodes) * args.repeats
     done = 0
@@ -859,6 +1027,8 @@ def cmd_run(args):
             row.update(score)
             rows.append(row)
             payload = write_results(out, meta, rows)
+            if bench:
+                write_benchmark_report(out, args.benchmark, bench, rows, selected)
             agg = payload["aggregate"]
             print(f"      {score.get('reason', '')} success={score.get('success')} spl={score.get('spl')} "
                   f"dtg={score.get('dtg_m')} path={score.get('path_m')} "
@@ -868,6 +1038,10 @@ def cmd_run(args):
     payload = write_results(out, meta, rows)
     print(f"\nwrote {out / 'results.json'}")
     print((out / "summary.txt").read_text())
+    if bench:
+        report = write_benchmark_report(out, args.benchmark, bench, rows, selected)
+        if report:
+            print(f"wrote {out / 'benchmark_report.md'}\n\n" + report)
     return 0 if payload["aggregate"]["scored_runs"] else 1
 
 
@@ -913,6 +1087,9 @@ def main(argv=None):
                      help="hybrid: this runner's launch and scoring (configured executor, 1.0 m, no STOP); "
                           "ovon: the HM3D-OVON protocol (primitive executor, STOP within 0.25 m, 500 actions, "
                           "scored by the feed into ovon_metrics.json)")
+    run.add_argument("--frontend", choices=FRONTENDS, default="",
+                     help="perception frontend: vlm (whole-scene VLM + VitSAM), boxer (generic OWLv2 + BoxerNet + "
+                          "per-frame VLM), task (task-driven OWLv2 + BoxerNet); empty = the config value")
     run.add_argument("--detector", choices=("vlm", "boxer"), default="",
                      help="perception detector; empty = the config value (vlm)")
     run.add_argument("--focus-confirmation", action="store_true",
@@ -921,6 +1098,14 @@ def main(argv=None):
                      help="VLM budget per boxer frame, retries included (default 20 with --detector boxer)")
     run.add_argument("--frame-queue-max", type=int, default=0, metavar="N",
                      help="perception frame queue depth (FRAME_QUEUE_MAX); 0 = the config value")
+    # 2026-12-16 WangZX: task.objectnav.observe_wait (wait at each stop for perception and the ranking)
+    run.add_argument("--observe-wait", choices=("on", "off"), default="",
+                     help="wait at each stop until perception has processed its frames; empty = the config value")
+    # 2026-12-18 WangZX: baseline comparison set (see load_benchmark)
+    run.add_argument("--benchmark", default="", metavar="DIR",
+                     help="run the episodes of a comparison set (results/ovon-comparison/<name>, manifest order; "
+                          "--limit N = its first N) under --protocol ovon and write benchmark_report.md next to "
+                          "DAgRL / VLFM / DAgRL+OD")
     run.add_argument("--all-floors", action="store_true",
                      help="also run episodes whose goal objects are all on another storey (default: skipped)")
     # *****

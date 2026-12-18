@@ -59,11 +59,12 @@ class BoxerRuntime:
         finally:
             self._listener.close()
 
-    def infer(self, rgb, depth, camera_info, transform, on_boxes_2d=None):
+    @staticmethod
+    def _frame_request(command, rgb, depth, camera_info, transform):
         r = transform.transform.rotation
         t = transform.transform.translation
-        request = {
-            "command": "infer",
+        return {
+            "command": command,
             "rgb_bgr": rgb,
             "depth_m": depth,
             "intrinsics": {
@@ -76,6 +77,9 @@ class BoxerRuntime:
                 "rotation_xyzw": [float(r.x), float(r.y), float(r.z), float(r.w)],
             },
         }
+
+    def infer(self, rgb, depth, camera_info, transform, on_boxes_2d=None):
+        request = self._frame_request("infer", rgb, depth, camera_info, transform)
         self._connection.send(request)
         response = self._connection.recv()
         if response.get("phase") == "boxes_2d":
@@ -84,6 +88,21 @@ class BoxerRuntime:
             response = self._connection.recv()
         if not response.get("ok"):
             raise RuntimeError(response.get("error", "Boxer inference failed"))
+        return response
+
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: BoxerNet 3D boxes for 2D boxes found on the host (worker started with lift_only). bboxes are
+    #         [x1, y1, x2, y2] in the frame's pixels; the reply has one box_3d / score_3d per input box, same order.
+    # *****
+    def lift(self, rgb, depth, camera_info, transform, bboxes):
+        request = self._frame_request("lift", rgb, depth, camera_info, transform)
+        request["bboxes"] = [[float(v) for v in box] for box in bboxes]
+        self._connection.send(request)
+        response = self._connection.recv()
+        if not response.get("ok"):
+            raise RuntimeError(response.get("error", "BoxerNet lift failed"))
         return response
 
     def close(self):

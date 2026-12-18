@@ -37,8 +37,9 @@ def _controller():
     c.unreachable_max_wait_s, c.other_side_radius_m = 180.0, 4.0
     c.object_deferred, c.object_defer_count, c.rect_target, c.rect_target_status = {}, {}, None, None
     c.rect_on, c.map, c.checked_match = False, None, None
+    c.pre_stop_confirm, c.pre_stop_min_approach_m = False, 2.0   # 2026-12-18 WangZX: task-driven pre-STOP check off
     c.get_logger = lambda: types.SimpleNamespace(info=lambda *a, **k: None, warn=lambda *a, **k: None)
-    c.send_goto = lambda robot, xy, cid: c.sent.append((tuple(xy[:2]), cid)) or True
+    c.send_goto = lambda robot, xy, cid, **k: c.sent.append((tuple(xy[:2]), cid)) or True   # 12-18: yaw=
     c.plan_and_post = lambda *a, **k: None
     return c
 
@@ -617,3 +618,79 @@ def test_ordinary_heading_goto_requests_no_confirmation_view():
     c.goto_candidate((0.0, 0.0, 0.0), {"id": 4, "viewpoint": [2.0, 1.0], "best_yaw": 0.5})
     assert c.confirm_view_check({"phase": "scan", "target_ros": [2.0, 1.0, 0.0]}) is False
     assert c.published == []
+
+
+# *****
+# Date: 2026-12-16
+# Editor: WangZX
+# Remark: Observe wait (task.objectnav.observe_wait): the robot stays at a stop until perception is idle with a
+#         frame examined after the stop, and, when that published detections, until the ranking includes them
+#         with no target confirmation pending; each stage times out; no perception status disables it.
+# *****
+def _observe_controller(ros_now=100.0):
+    c = _controller()
+    c.observe_on, c.observe_timeout_s, c.observe_graph_timeout_s = True, 150.0, 30.0
+    c.observe, c.perception_status = None, None
+    c.logged = []
+    c.get_logger = lambda: types.SimpleNamespace(info=lambda m, **k: c.logged.append(m),
+                                                 warn=lambda m, **k: c.logged.append(m))
+    c.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=int(ros_now * 1e9)))
+    return c
+
+
+def _status(c, **kw):
+    c.perception_status = dict({"checked_stamp": 101.0, "idle": True, "busy": False, "queue_depth": 0,
+                                "published_stamp": 90.0}, **kw, _rx=time.monotonic())
+
+
+def test_observe_waits_for_perception_then_leaves_when_nothing_new_was_detected():
+    c = _observe_controller()
+    _status(c, idle=False, busy=True, queue_depth=1)
+    c.observe_arm((1.0, 2.0, 0.0))
+    assert c.observe["pub0"] == 90.0
+    assert c.observe_step() is True and c.state["phase"] == "observing"
+    _status(c, checked_stamp=99.0)                     # idle, but nothing examined after the stop yet
+    assert c.observe_step() is True
+    _status(c)                                         # idle, frame after the stop, same published batch
+    assert c.observe_step() is False and c.observe is None
+    assert "no new detections" in c.logged[-1]
+
+
+def test_observe_follows_new_detections_into_the_ranking():
+    c = _observe_controller()
+    _status(c)
+    c.observe_arm((1.0, 2.0, 0.0))
+    _status(c, published_stamp=101.5)
+    assert c.observe_step() is True and c.observe["stage"] == "graph" and c.observe["need"] == 101.5
+    c.candidates = (time.monotonic() + 1.0, {"graph_processed_stamp": 95.0, "target_confirm_pending": 0})
+    assert c.observe_step() is True                    # ranking older than the batch
+    c.candidates = (time.monotonic() + 1.0, {"graph_processed_stamp": 101.5, "target_confirm_pending": 1})
+    assert c.observe_step() is True                    # a target confirmation still pending
+    c.candidates = (time.monotonic() + 1.0, {"graph_processed_stamp": 101.5, "target_confirm_pending": 0})
+    assert c.observe_step() is False and c.observe is None
+    assert "ranking includes the detections" in c.logged[-1]
+
+
+def test_observe_stages_time_out():
+    c = _observe_controller()
+    _status(c, idle=False, busy=True)
+    c.observe_arm(None)
+    c.observe["t0"] -= 151.0
+    assert c.observe_step() is False and "timeout" in c.logged[-1]
+    _status(c)
+    c.observe_arm(None)
+    _status(c, published_stamp=101.5)
+    assert c.observe_step() is True
+    c.observe["t_idle"] -= 31.0
+    assert c.observe_step() is False and "timeout" in c.logged[-1]
+
+
+def test_observe_is_disabled_without_a_perception_status():
+    c = _observe_controller()
+    c.observe_arm(None)
+    assert c.observe_step() is True
+    c.observe["t0"] -= 6.0
+    assert c.observe_step() is False and c.observe_on is False and c.observe is None
+    c.observe_on = False
+    c.observe_arm(None)
+    assert c.observe is None

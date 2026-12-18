@@ -249,8 +249,13 @@ def verify_prompt(options):
     text = "\n".join(f"{letters[i]}) {n}" + (f" -- {cue}" if cue else "") for i, (n, cue) in enumerate(options))
     none_letter = letters[len(options)]
     return ("Look at the object inside the red rectangle (the rest of the image is context). "
-            "Which option is it?\n" + text + f"\n{none_letter}) none of these\n"
-            'Return JSON {"choice": "<letter>", "reason": "<at most 15 words>"}.')
+            "IMPORTANT: the red rectangle is an artificial software overlay, NOT a physical border or frame.\n"
+            "First objectively name what is inside the red rectangle (observed_object). "
+            "Then choose an option ONLY if it clearly and unambiguously matches (do NOT mistake door panels, "
+            "walls, windows/blinds, dark glossy TV/monitor screens, wall clocks, framed artwork, or small "
+            f"doorway mats for the target). If uncertain or none match, choose {none_letter}.\n"
+            + text + f"\n{none_letter}) none of these\n"
+            'Return JSON {"observed_object": "<short plain name>", "choice": "<letter>", "reason": "<at most 15 words>"}.')
 
 
 def side_viewpoint(points, obj_xy, from_xy, side):

@@ -178,11 +178,14 @@ def _encode_for_vlm(img):
     h, w = img.shape[:2]
     # Keep image size configurable so speed/quality tradeoffs can be evaluated
     # without changing preprocessing code.
-    max_side = max(1, int(CFG.get("vlm", {}).get("image_max_side", 448)))
+    vlm_cfg = CFG.get("vlm") or {}
+    max_side = max(1, int(vlm_cfg.get("image_max_side", 448)))
     scale = max_side / float(max(h, w))
     if scale < 1.0:
         img = cv2.resize(img, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
-    return numpy_to_base64(img)
+    mime = str(vlm_cfg.get("image_mime_type") or "image/png").strip().lower()
+    fmt = ".jpg" if mime in ("image/jpeg", "image/jpg") else ".png"
+    return numpy_to_base64(img, fmt=fmt)
 
 
 def _description_status(res):
@@ -273,7 +276,13 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         self.file_logger.info("=== DetectObjectsNode initialized ===")
 
         self.boxer_runtime = None
+        self.task_driven_owlv2 = None
+        self.task_driven_lift = None
         _detector_type = CFG.get("perception", {}).get("detector", "vlm").lower()
+        _task_cfg = CFG.get("task") or {}
+        _objectnav_cfg = _task_cfg.get("objectnav") or {}
+        _td_cfg = _objectnav_cfg.get("task_driven_3dsg") or {}
+        _td_target = str(_objectnav_cfg.get("target") or "").strip()
         if _detector_type == "boxer":
             if CFG.get("perception", {}).get("backend", "local").lower() != "local":
                 raise ValueError("perception.detector=boxer requires perception.backend=local")
@@ -283,6 +292,35 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             from scene_analysis import effective_excluded_labels
             _boxer_cfg["excluded_labels"] = effective_excluded_labels(CFG)
             self.boxer_runtime = BoxerRuntime(_boxer_cfg)
+        elif (
+            _task_cfg.get("mode") == "ObjectNav"
+            and _td_target
+            and bool(_td_cfg.get("enabled", False))
+            and CFG.get("perception", {}).get("backend", "local").lower() == "local"
+        ):
+            # Strictly isolated to ObjectNav: Building and Exploration never load OWLv2.
+            from scene_analysis import effective_excluded_labels
+            from task_driven_owlv2 import TaskDrivenOwlv2Detector
+            self.task_driven_owlv2 = TaskDrivenOwlv2Detector(
+                target=_td_target,
+                cfg=CFG,
+                excluded_labels=effective_excluded_labels(CFG),
+                log_fn=self.log_both,
+            )
+            # *****
+            # Date: 2026-12-18
+            # Editor: WangZX
+            # Remark: geometry boxernet: BoxerNet predicts the 3D box of each OWLv2 box (Boxer worker in lift_only
+            #         mode, no second OWLv2) instead of VitSAM masks + depth back-projection. vitsam keeps the old path.
+            # *****
+            if str(_td_cfg.get("geometry", "vitsam")).strip().lower() == "boxernet":
+                from boxer_runtime import BoxerRuntime
+                _lift_cfg = dict(CFG.get("perception", {}).get("boxer", {}))
+                _lift_cfg.update(lift_only=True, excluded_labels=effective_excluded_labels(CFG))
+                self.task_driven_lift = BoxerRuntime(_lift_cfg)
+                self.log_both("info", "[TASK-3DSG][BoxerNet] lift worker ready (OWLv2 boxes -> BoxerNet 3D boxes)")
+        # 2026-12-18 WangZX: native world-frame 3D boxes replace VitSAM + back-projection
+        self.native_3d_boxes = _detector_type == "boxer" or getattr(self, "task_driven_lift", None) is not None
 
         self.bridge = CvBridge()
         self.perception_backend = get_perception_backend(CFG)
@@ -290,17 +328,24 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         if backend_type == "local":
             # Native Boxer boxes bypass segmentation; VLM mode retains VitSAM.
             self.detector = None
-            self.vitsam = (None if _detector_type == "boxer" else
+            self.vitsam = (None if self.native_3d_boxes else
                            VitSam(utils.ENCODER_VITSAM_PATH, utils.DECODER_VITSAM_PATH))
             # The cloud backend has always returned CLIP image features.  Instantiate the
             # identical local image encoder for the unified-VLM + VitSAM path, otherwise
             # `Detection.clip_embedding` remains None and appearance evidence silently
             # disappears before it reaches the graph.
             self.clip_embedder = ClipEmbedder.from_config(CFG)
-            detector_name = ("Boxer native 3D boxes + full-frame VLM semantics"
-                             if _detector_type == "boxer"
-                             else "unified whole-scene VLM boxes")
-            segmentation_name = "" if _detector_type == "boxer" else " with local VitSAM"
+            detector_name = (
+                "Boxer native 3D boxes + full-frame VLM semantics"
+                if _detector_type == "boxer"
+                else (
+                    ("ObjectNav task-driven local OWLv2 boxes"
+                     + (" + BoxerNet 3D boxes" if self.task_driven_lift is not None else ""))
+                    if self.task_driven_owlv2 is not None
+                    else "unified whole-scene VLM boxes"
+                )
+            )
+            segmentation_name = "" if self.native_3d_boxes else " with local VitSAM"
             if self.clip_embedder is None:
                 self.file_logger.info(
                     f"Using {detector_name}{segmentation_name}; "
@@ -324,7 +369,7 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         # without saying which backend produced it.
         _pp = (CFG.get("perception_parallel") or {})
         self._bbox_fusion_measurement = None
-        if _pp.get("enabled", False) and _detector_type != "boxer":
+        if _pp.get("enabled", False) and not self.native_3d_boxes:
             self._bbox_fusion_encoder = ParallelFusionEncoder.from_config(CFG)
             self.log_both(
                 "info",
@@ -582,6 +627,22 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         objectnav = task.get("objectnav") or {}
         self._confirmation_target = (objectnav.get("target") if objectnav.get("focus_confirmation")
                                      and _perc_cfg.get("detector", "vlm").lower() == "boxer" else None)
+        # *****
+        # Date: 2026-12-18
+        # Editor: WangZX
+        # Remark: The task-driven frontend takes Sara's confirmation view as well (task_driven_3dsg.focus_confirmation,
+        #         default on): a requested view frame jumps the queue and asks the target-focused VLM; the verdict is
+        #         published for the controller (pre-STOP check) on CONFIRMATION_RESULT_TOPIC.
+        # *****
+        _td = objectnav.get("task_driven_3dsg") or {}
+        if (self._confirmation_target is None and getattr(self, "task_driven_owlv2", None) is not None
+                and _td.get("focus_confirmation", True)):
+            self._confirmation_target = objectnav.get("target") or None
+        self._confirmation_request = None
+        self._confirmation_result_pub = None
+        if self.frame_queue is not None and getattr(self, "task_driven_owlv2", None) is not None:
+            self._confirmation_result_pub = self.create_publisher(
+                String, os.environ.get("CONFIRMATION_RESULT_TOPIC", "/objectnav/confirmation_result"), 10)
         self._confirmation_vlm_executor = None
         if self.frame_queue is not None and self._confirmation_target and objectnav.get("parallel_confirmation"):
             self._confirmation_vlm_executor = ThreadPoolExecutor(
@@ -599,10 +660,33 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             self.create_subscription(
                 String, os.environ.get("CONFIRMATION_VIEW_TOPIC", "/objectnav/confirmation_view"),
                 self._on_confirmation_view, 10, callback_group=self.capture_cb_group)
+        if self.task_driven_owlv2 is not None:
+            td_topic = str(((objectnav.get("task_driven_3dsg") or {}).get("vocab_topic")) or "/objectnav/task_vocab")
+            td_qos = QoSProfile(
+                depth=5,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.create_subscription(
+                String, td_topic, self._on_task_vocab, td_qos, callback_group=self.capture_cb_group)
         self._queue_captured = 0
         self._queue_redundant = 0
         self._queue_dropped = 0
-        
+        # *****
+        # Date: 2026-12-16
+        # Editor: WangZX
+        # Remark: Perception status for the controller's observe wait (task.objectnav.observe_wait): the newest
+        #         frame the capture timer has examined, whether a frame is queued or being processed, and the
+        #         stamp of the last published detection batch (object_manager_6 echoes it on
+        #         /graph/perception_processed once the batch is in the graph).
+        # *****
+        self._status_checked_stamp = None
+        self._status_published_stamp = None
+        self._status_pub = None
+        if self.frame_queue is not None and task.get("mode") == "ObjectNav":
+            self._status_pub = self.create_publisher(
+                String, os.environ.get("PERCEPTION_STATUS_TOPIC", "/perception/status"), 10)
+
     def _init_state(self):
         # GA-236. The frames to watch come from CONFIG, not a TIAGo literal.
         #
@@ -777,8 +861,73 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
             return
         if isinstance(stamp, (int, float)) and math.isfinite(stamp) and stamp > 0:
             self._confirmation_capture_after = stamp
+            # 2026-12-18 WangZX: who asked (pre_stop / verify_view, request_id, object_id), echoed in the verdict
+            try:
+                payload = json.loads(msg.data)
+            except (ValueError, AttributeError):
+                payload = {}
+            self._confirmation_request = {key: payload.get(key) for key in
+                                          ("request_id", "source", "object_id", "label")
+                                          if isinstance(payload, dict) and payload.get(key) is not None}
+            self._confirmation_request["requested_stamp"] = stamp
+
+    def _publish_confirmation_result(self, result):
+        """Verdict of a task-driven confirmation view (2026-12-18 WangZX, see _task_driven_detect)."""
+        pub = getattr(self, "_confirmation_result_pub", None)
+        if pub is None:
+            return
+        msg = String()
+        msg.data = json.dumps(result)
+        pub.publish(msg)
+
+    def _on_task_vocab(self, msg):
+        if self.task_driven_owlv2 is None:
+            return
+        try:
+            payload = json.loads(msg.data)
+        except (ValueError, AttributeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        try:
+            self.task_driven_owlv2.update_vocab(
+                target=payload.get("target"),
+                aliases=payload.get("aliases") or (),
+                carriers=payload.get("carriers") or (),
+                confusables=payload.get("confusables") or (),
+            )
+        except Exception as exc:
+            self.log_both("warn", f"[TASK-3DSG][OWLv2] vocab update skipped: {exc}")
 
     def _capture_frame_callback(self):
+        try:
+            self._capture_frame()
+        finally:
+            self._publish_perception_status()
+
+    # *****
+    # Date: 2026-12-16
+    # Editor: WangZX
+    # Remark: One status message per capture tick (see _status_checked_stamp). idle: nothing queued and no
+    #         queued frame in a cycle; the timer sets _queued_frame under the queue lock, so there is no gap.
+    # *****
+    def _publish_perception_status(self):
+        pub = getattr(self, "_status_pub", None)
+        if pub is None:
+            return
+        with self._frame_queue_lock:
+            depth = len(self.frame_queue)
+            busy = self._queued_frame is not None
+        msg = String()
+        msg.data = json.dumps({
+            "stamp": self.get_clock().now().nanoseconds * 1e-9,
+            "checked_stamp": getattr(self, "_status_checked_stamp", None),
+            "queue_depth": depth, "busy": busy, "idle": depth == 0 and not busy,
+            "published_stamp": getattr(self, "_status_published_stamp", None),
+        })
+        pub.publish(msg)
+
+    def _capture_frame(self):
         """Take one snapshot into the queue, if it shows a viewpoint the last one did not.
 
         Runs regardless of motion. `get_synced_data` CONSUMES its cache, so each call yields
@@ -792,6 +941,8 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         pose = self._frame_viewpoint(frame)
         requested = getattr(self, "_confirmation_capture_after", None)
         stamp = frame.get("timestamp")
+        if stamp is not None:                    # 2026-12-16 WangZX: examined (queued or redundant)
+            self._status_checked_stamp = stamp.sec + stamp.nanosec * 1e-9
         is_confirmation = (requested is not None and stamp is not None
                            and stamp.sec + stamp.nanosec * 1e-9 >= requested)
         if not is_confirmation and pose is not None and self._queue_last_pose is not None:
@@ -812,6 +963,7 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
                 self.frame_queue.clear()
                 frame["_confirmation_view"] = True
                 frame["_confirmation_target"] = self._confirmation_target
+                frame["_confirmation_request"] = dict(getattr(self, "_confirmation_request", None) or {})
                 self._confirmation_capture_after = None
             frame["_queued_at_mono"] = time.monotonic()
             self.frame_queue.append(frame)
@@ -946,9 +1098,10 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         if self.frame_queue is not None and not self.manual_trigger_requested:
             with self._frame_queue_lock:
                 frame = self.frame_queue.popleft() if self.frame_queue else None
+                # 2026-12-16 WangZX: set under the lock, so the status never reads empty-and-not-busy mid-hand-off
+                self._queued_frame = frame
             if frame is None:
                 return
-            self._queued_frame = frame
             try:
                 self._run_perception_cycle(
                     f"frame queue: depth {len(self.frame_queue)} after this one "
@@ -1522,7 +1675,7 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
 
     def _compute_3d_geometry(self, detections, depth, camera_info, transform):
         self.clear_accumulated_markers()
-        if CFG.get("perception", {}).get("detector", "vlm").lower() == "boxer":
+        if getattr(self, "native_3d_boxes", False) or CFG.get("perception", {}).get("detector", "vlm").lower() == "boxer":
             return self._compute_boxer_geometry(detections)
         all_masks = [det.mask[:, :, 0] for det in detections]
         instance_labels = [det.instance_label for det in detections]
@@ -2069,6 +2222,10 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
                 box_msg.has_fusion_voxels = False
             msg.boxes.append(box_msg)
         self.bbox_pub.publish(msg)
+        # 2026-12-16 WangZX: the batch the observe wait follows into the graph (see _publish_perception_status)
+        header = getattr(msg, "header", None)
+        if msg.boxes and header is not None:
+            self._status_published_stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
         self.get_logger().info(
             f"[PERCEPTION-TX] bbox cycle={cycle_id} boxes={len(msg.boxes)} "
             f"fusion_values={sum(len(box.fusion_voxel_keys) for box in msg.boxes)}")
@@ -2324,6 +2481,9 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         if getattr(self, "boxer_runtime", None) is not None:
             self.boxer_runtime.close()
             self.boxer_runtime = None
+        if getattr(self, "task_driven_lift", None) is not None:     # 2026-12-18 WangZX: BoxerNet lift worker
+            self.task_driven_lift.close()
+            self.task_driven_lift = None
         super().destroy_node()
 
 

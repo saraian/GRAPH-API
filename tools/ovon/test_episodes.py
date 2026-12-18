@@ -503,7 +503,8 @@ class ProtocolAndDetectionTest(unittest.TestCase):
         return e
 
     def _args(self, **over):
-        a = dict(detector="", focus_confirmation=False, boxer_frame_timeout=None, frame_queue_max=0)
+        a = dict(detector="", focus_confirmation=False, boxer_frame_timeout=None, frame_queue_max=0,
+                 observe_wait="", frontend="")     # 2026-12-16/18 WangZX: observe wait, perception frontend
         a.update(over)
         return types.SimpleNamespace(**a)
 
@@ -535,6 +536,34 @@ class ProtocolAndDetectionTest(unittest.TestCase):
         self.assertEqual(ov["task"]["objectnav"], {"focus_confirmation": True, "parallel_confirmation": True})
         self.assertEqual(ov["vlm"], {"boxer_frame_timeout_s": 20.0})
         self.assertNotIn("vlm", run_episodes.detection_overrides(self._args(detector="vlm")))
+
+    # 2026-12-18 WangZX: --frontend vlm | boxer | task -> detector, focus confirmation, task-driven 3DSG
+    def test_frontend_options(self):
+        a = self._args(frontend="task")
+        self.assertIsNone(run_episodes.apply_frontend(a))
+        self.assertEqual((a.detector, a.focus_confirmation), ("vlm", False))
+        ov = run_episodes.detection_overrides(a)
+        self.assertEqual(ov["task"]["objectnav"]["task_driven_3dsg"], {"enabled": True, "geometry": "boxernet"})
+        self.assertEqual(ov["perception"], {"detector": "vlm"})
+        a = self._args(frontend="boxer")
+        self.assertIsNone(run_episodes.apply_frontend(a))
+        self.assertEqual((a.detector, a.focus_confirmation), ("boxer", True))
+        ov = run_episodes.detection_overrides(a)
+        self.assertEqual(ov["task"]["objectnav"]["task_driven_3dsg"], {"enabled": False})
+        self.assertTrue(ov["task"]["objectnav"]["focus_confirmation"])
+        a = self._args(frontend="vlm")
+        self.assertIsNone(run_episodes.apply_frontend(a))
+        ov = run_episodes.detection_overrides(a)
+        self.assertEqual((a.detector, ov["task"]["objectnav"]["task_driven_3dsg"]), ("vlm", {"enabled": False}))
+        self.assertIn("contradicts", run_episodes.apply_frontend(self._args(frontend="task", detector="boxer")))
+        self.assertIsNone(run_episodes.apply_frontend(self._args()))          # no frontend: nothing changes
+
+    # 2026-12-16 WangZX: --observe-wait on | off sets only task.objectnav.observe_wait.enabled
+    def test_observe_wait_override(self):
+        self.assertEqual(run_episodes.detection_overrides(self._args(observe_wait="off")),
+                         {"task": {"objectnav": {"observe_wait": {"enabled": False}}}})
+        self.assertEqual(run_episodes.detection_overrides(self._args(observe_wait="on"))
+                         ["task"]["objectnav"]["observe_wait"], {"enabled": True})
 
     def test_derived_config_keeps_the_base_and_merges_deeply(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -582,3 +611,85 @@ class ProtocolAndDetectionTest(unittest.TestCase):
                 json.dump({"episodes": [_episode()]}, fh)
             (e,) = ep.load_episodes(path)
             self.assertEqual((e["source"], e["split"]), (str(path.resolve()), "val_unseen"))
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: --benchmark: the manifest of a comparison set gives the split and the episodes (manifest order), the
+#         report puts our per-episode mean over repeats beside the baselines of the set, and the option is refused
+#         outside the OVON protocol or together with a random draw.
+# *****
+class BenchmarkTest(unittest.TestCase):
+    MANIFEST = {"split": "val_unseen", "episodes": [
+        {"scene_id": "hm3d/val//00815-h1zeeAwLh9Z/h1zeeAwLh9Z.basis.glb", "episode_id": "4745", "target": "stair"},
+        {"scene_id": "hm3d/val//00847-bCPU9suPUw9/bCPU9suPUw9.basis.glb", "episode_id": "3040", "target": "rug"}]}
+
+    def _set(self, tmp):
+        directory = Path(tmp) / "pilot"
+        (directory / "dagger").mkdir(parents=True)
+        (directory / "manifest.json").write_text(json.dumps(self.MANIFEST))
+        rows = [dict(row, success=1.0 if row["episode_id"] == "4745" else 0.0,
+                     spl=0.6 if row["episode_id"] == "4745" else 0.0) for row in self.MANIFEST["episodes"]]
+        (directory / "dagger" / "episodes.json").write_text(json.dumps(rows))
+        return directory
+
+    def test_manifest_gives_split_and_episode_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = run_episodes.load_benchmark(self._set(tmp))
+        self.assertEqual(bench["split"], "val_unseen")
+        self.assertEqual(bench["tokens"], ["hm3d_00815:4745", "hm3d_00847:3040"])
+        self.assertEqual(bench["keys"][("hm3d_00847", "3040")], ("00847-bCPU9suPUw9", "3040"))
+
+    def test_report_averages_our_repeats_beside_the_baselines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self._set(tmp)
+            bench = run_episodes.load_benchmark(directory)
+            rows = [{"scene": "hm3d_00815", "episode_id": "4745", "success": 1.0, "spl": 0.8},
+                    {"scene": "hm3d_00815", "episode_id": "4745", "success": 0.0, "spl": 0.0},
+                    {"scene": "hm3d_00847", "episode_id": "3040", "success": None, "spl": None}]
+            text = run_episodes.benchmark_report(directory, bench, rows, list(bench["cohort"]))
+        line = next(row for row in text.splitlines() if row.startswith("| 00815 |"))
+        self.assertIn("| 50.0 | 40.00 | 100.0 | 60.00 |", line)       # ours mean of 2 repeats, then DAgRL
+        self.assertTrue(line.endswith("| 2/2 |"))
+        self.assertIn("| DAgRL | 1/2 | 50.0 | 40.00 | 100.0 | 60.00 |", text)
+        self.assertIn("No results in this set for: VLFM, DAgRL+OD.", text)
+
+    def test_benchmark_needs_ovon_and_no_random_draw(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = str(self._set(tmp))
+            base = ["run", "--episodes", tmp, "--benchmark", directory, "--dry-run", "--out", tmp]
+            self.assertEqual(run_episodes.main(base), 2)                               # hybrid protocol
+            self.assertEqual(run_episodes.main(base + ["--protocol", "ovon", "--sample", "3"]), 2)
+            self.assertEqual(run_episodes.main(base + ["--protocol", "ovon", "--seed", "5"]), 2)
+            self.assertEqual(run_episodes.main(["run", "--episodes", tmp, "--benchmark", tmp + "/missing",
+                                                "--protocol", "ovon", "--dry-run", "--out", tmp]), 2)
+
+
+class LaunchInterruptTest(unittest.TestCase):
+    # 2026-12-18 WangZX: while the sweep stops its sim after a SIGINT, further SIGINTs are ignored
+    def test_second_sigint_does_not_abort_the_cleanup(self):
+        import os
+        import signal
+        seen = {}
+
+        def stop(scene, before=None):
+            os.kill(os.getpid(), signal.SIGINT)          # a second STOP SWEEP during the cleanup
+            seen["handler"] = signal.getsignal(signal.SIGINT)
+            return 1
+
+        real_stop, real_grace = run_episodes.stop_scene_operations, run_episodes.STOP_GRACE_S
+        run_episodes.stop_scene_operations, run_episodes.STOP_GRACE_S = stop, 5.0
+        try:
+            with tempfile.TemporaryFile("w+") as out:
+                import threading
+                threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+                with self.assertRaises(KeyboardInterrupt):
+                    run_episodes.launch(["sleep", "30"], None, None, out, 60, scene="hm3d_00815")
+                out.seek(0)
+                log = out.read()
+        finally:
+            run_episodes.stop_scene_operations, run_episodes.STOP_GRACE_S = real_stop, real_grace
+        self.assertIs(seen["handler"], signal.SIG_IGN)
+        self.assertIn("1 hm3d_00815 operation(s) stopped after it", log)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)

@@ -128,6 +128,90 @@ SCENE_ANALYSIS_RESPONSE_FORMAT = {
     },
 }
 
+_BBOX_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "x_min": {"type": "integer"},
+        "y_min": {"type": "integer"},
+        "x_max": {"type": "integer"},
+        "y_max": {"type": "integer"},
+    },
+    "required": ["x_min", "y_min", "x_max", "y_max"],
+}
+
+SCENE_ANALYSIS_COMPACT_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "scene_analysis_compact",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "objects": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "label": {"type": "string"},
+                            "color": {"type": "string"},
+                            "bbox": _BBOX_SCHEMA,
+                        },
+                        "required": ["label", "color", "bbox"],
+                    },
+                }
+            },
+            "required": ["objects"],
+        },
+    },
+}
+
+SCENE_ANALYSIS_MINIMAL_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "scene_analysis_minimal",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "objects": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "label": {"type": "string"},
+                            "bbox": _BBOX_SCHEMA,
+                        },
+                        "required": ["label", "bbox"],
+                    },
+                }
+            },
+            "required": ["objects"],
+        },
+    },
+}
+
+SCENE_ANALYSIS_COMPACT_PROMPT = (
+    "Analyze this habitat-sim scene and return every visible object instance in the requested JSON structure.\n"
+    "For every object provide ONLY:\n"
+    '- "label": short Habitat-sim / COCO-style object category\n'
+    '- "color": exactly one word for the dominant color, or "unknown" when unclear\n'
+    '- "bbox": tight box around the complete visible object as integers normalized 0..1000 '
+    "(x_min < x_max, y_min < y_max)."
+)
+
+SCENE_ANALYSIS_MINIMAL_PROMPT = (
+    "Analyze this habitat-sim scene and return every visible object instance in the requested JSON structure.\n"
+    "For every object provide ONLY:\n"
+    '- "label": short Habitat-sim / COCO-style object category\n'
+    '- "bbox": tight box around the complete visible object as integers normalized 0..1000 '
+    "(x_min < x_max, y_min < y_max)."
+)
+
 
 @dataclass(frozen=True)
 class SceneObject:
@@ -139,6 +223,7 @@ class SceneObject:
     material: str
     shape: str
     bbox: tuple[float, float, float, float]
+    score: float | None = None
 
 
 def _text(value: Any, default: str = "unknown") -> str:
@@ -180,15 +265,25 @@ def clip_pixel_bbox(bbox: Any, image_width: int, image_height: int):
 
 
 def _pixel_bbox(bbox: Any, image_width: int, image_height: int):
-    if not isinstance(bbox, dict) or image_width <= 0 or image_height <= 0:
+    if image_width <= 0 or image_height <= 0:
         return None
 
-    try:
-        x_min = float(bbox["x_min"])
-        y_min = float(bbox["y_min"])
-        x_max = float(bbox["x_max"])
-        y_max = float(bbox["y_max"])
-    except (KeyError, TypeError, ValueError):
+    if isinstance(bbox, dict):
+        try:
+            x_min = float(bbox["x_min"])
+            y_min = float(bbox["y_min"])
+            x_max = float(bbox["x_max"])
+            y_max = float(bbox["y_max"])
+        except (KeyError, TypeError, ValueError):
+            return None
+    elif isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        # Qwen-VL / llama.cpp backends occasionally emit normalized [x_min, y_min, x_max, y_max] arrays
+        # even when strict object json_schema is requested.
+        try:
+            x_min, y_min, x_max, y_max = (float(value) for value in bbox)
+        except (TypeError, ValueError):
+            return None
+    else:
         return None
 
     values = (x_min, y_min, x_max, y_max)
@@ -252,7 +347,8 @@ def parse_scene_analysis(
             continue
 
         label = _text(item.get("label"), default="")
-        bbox = _pixel_bbox(item.get("bbox"), image_width, image_height)
+        raw_bbox = item.get("bbox") if item.get("bbox") is not None else item.get("bbox_2d")
+        bbox = _pixel_bbox(raw_bbox, image_width, image_height)
         if not label or bbox is None:
             continue
 

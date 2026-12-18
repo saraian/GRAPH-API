@@ -393,6 +393,21 @@ def _node_class():
             self.last_object_query = 0.0
             self.object_query_pending = False
             # *****
+            # Date: 2026-12-16
+            # Editor: WangZX
+            # Remark: Observe wait (task.objectnav.observe_wait). graph_processed_stamp: the newest detection batch
+            #         object_manager_6 has put in the graph (/graph/perception_processed). objects_processed_stamp:
+            #         the newest batch the last object answer includes (the value when its query was sent). The
+            #         ranking reports the latter and how many target confirmations are pending, so the controller
+            #         leaves a viewpoint only after the ranking has seen what was detected there.
+            # *****
+            self.graph_processed_stamp = None
+            self.objects_processed_stamp = None
+            self.object_query_processed = None
+            if self.task_mode == "ObjectNav":
+                from builtin_interfaces.msg import Time as TimeMsg
+                self.create_subscription(TimeMsg, "/graph/perception_processed", self.on_perception_processed, 10)
+            # *****
             # Date: 2026-11-26
             # Editor: WangZX
             # Remark: A scene-graph object query whose answer never arrives used to leave object_query_pending
@@ -451,6 +466,16 @@ def _node_class():
                 self.what.require_vlm = self.vlm_mode == "all"
             self.removal_range = float(perception.get("fov_max_depth_m", 1.8))
             self.scan_done = threading.Event()
+            self._task_vocab_pub = None
+            self._td_max_carriers = int(((objectnav_cfg.get("task_driven_3dsg") or {}).get("max_carriers", 12)))
+            if self.task_mode == "ObjectNav" and self.objectnav_target:
+                td_topic = str(((objectnav_cfg.get("task_driven_3dsg") or {}).get("vocab_topic")) or "/objectnav/task_vocab")
+                td_qos = QoSProfile(
+                    depth=5,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                )
+                self._task_vocab_pub = self.create_publisher(String, td_topic, td_qos)
             if self.anchor_enabled:
                 self.create_subscription(String, "/habitat/scan_complete",
                                          lambda _msg: self.scan_done.set(), 10)
@@ -751,6 +776,7 @@ def _node_class():
                                                        "other": h["other"]} for h in res["hypotheses"]]})
                 self.record.flush(force=True)
                 self.anchor, self.anchor_gain = res, gain
+                self._publish_task_vocab(res)
                 stage("ready")
                 self.object_generation += 1
             except Exception:
@@ -829,6 +855,7 @@ def _node_class():
             new["deferred_l"] = {"state": "applied", "after_s": age, "replaced": old.get("mode"),
                                  "fallback": box.get("fallback")}
             self.anchor = new
+            self._publish_task_vocab(new)
             hyps = new["hypotheses"]
             self.record.set("deferred_l", {"state": "applied", "after_s": age, "timing": new.get("timing"),
                                            "replaced": old.get("mode"), "b0_source": new.get("b0_source"),
@@ -843,6 +870,29 @@ def _node_class():
                                    f"{len(hyps)} hypotheses, coverage kept")
             self.object_generation += 1
             return True
+
+        def _publish_task_vocab(self, anchor_res):
+            """Publish ObjectNav target + template aliases/carriers/confusables to TaskDrivenOwlv2Detector."""
+            if getattr(self, "_task_vocab_pub", None) is None or not isinstance(anchor_res, dict):
+                return
+            try:
+                from task_driven_owlv2 import extract_template_confusables, extract_template_terms
+                tmpl = anchor_res.get("template")
+                aliases, carriers = extract_template_terms(
+                    tmpl,
+                    max_carriers=self._td_max_carriers,
+                )
+                confusables = extract_template_confusables(tmpl)
+                msg = String()
+                msg.data = json.dumps({
+                    "target": self.objectnav_target,
+                    "aliases": aliases,
+                    "carriers": carriers,
+                    "confusables": confusables,
+                })
+                self._task_vocab_pub.publish(msg)
+            except Exception as exc:
+                self.get_logger().warn(f"[TASK-3DSG] failed to publish task vocab: {exc}")
 
         # *****
         # Date: 2026-12-02
@@ -1320,9 +1370,19 @@ def _node_class():
             text = "\n".join(f"{letters[i]}) {n}" + (f" -- {cue}" if cue else "")
                              for i, (n, cue) in enumerate(options))
             none_letter = letters[len(options)]
-            prompt = ("Look at the object in the centre of this image. Which option is it?\n" + text
-                      + f"\n{none_letter}) none of these\n"
-                      'Return JSON {"choice": "<letter>", "reason": "<at most 15 words>"}.')
+            prompt = (
+                "Look at the outlined object in the centre of this image. "
+                "IMPORTANT: any black, white, or colored contour line around the region is an artificial "
+                "software overlay, NOT a physical border or frame of the object.\n"
+                "Step 1: objectively name what the outlined region actually is in plain words (observed_object).\n"
+                "Step 2: choose an option ONLY if the outlined region clearly and unambiguously belongs to that "
+                "category (do NOT mistake recessed door panels, walls, windows/blinds, dark glossy TV/monitor "
+                "screens, wall clocks, framed artwork/pictures, lamp shades, or small doorway mats for the target). "
+                f"If uncertain or none match, choose {none_letter}.\n"
+                + text
+                + f"\n{none_letter}) none of these\n"
+                'Return JSON {"observed_object": "<short plain name>", "choice": "<letter>", "reason": "<at most 15 words>"}.'
+            )
             port = os.environ.get("BRIDGE_PORT") or "8081"
             t0 = time.perf_counter()                        # 2026-12-03 WangZX: latency in the CONFIRM line
             try:
@@ -1341,7 +1401,10 @@ def _node_class():
                                image_mime_type="image/jpeg", request_kind="objectnav_confirm")
                 reply = json.loads(raw)
                 choice = str(reply.get("choice") or "").strip().upper()[:1]
+                observed = str(reply.get("observed_object") or "").strip()[:48]
                 reason = str(reply.get("reason") or "").strip()[:120]      # 2026-12-14 WangZX: logged
+                if observed and observed.lower() not in reason.lower():
+                    reason = f"[saw: {observed}] {reason}"[:120]
             except Exception as exc:
                 if (self.confirm.get(oid) or {}).get("retry"):     # 2026-12-14 WangZX: pending, asked again
                     self.vlm_retry(self.confirm, oid, f"VLM failed ({exc})", t0)
@@ -1446,6 +1509,16 @@ def _node_class():
             except Exception:
                 self.get_logger().error("information gain failed:\n" + traceback.format_exc())
 
+        def on_perception_processed(self, msg):
+            stamp = msg.sec + msg.nanosec * 1e-9          # 2026-12-16 WangZX: observe wait (see __init__)
+            if self.graph_processed_stamp is None or stamp > self.graph_processed_stamp:
+                self.graph_processed_stamp = stamp
+
+        def target_confirm_pending(self):
+            """Target VLM confirmations in flight (confirm / same-group judge), 2026-12-16 WangZX: observe wait."""
+            return sum(1 for table in (getattr(self, "confirm", {}), getattr(self, "group_judge", {}))
+                       for state in table.values() if isinstance(state, dict) and state.get("state") == "pending")
+
         def refresh_scene_objects(self):
             """Refresh persistent scene-graph object boxes without blocking scoring."""
             now = time.monotonic()
@@ -1471,6 +1544,7 @@ def _node_class():
             req.area_filter = []
             self.object_query_pending = True
             self.last_object_query = now
+            self.object_query_processed = getattr(self, "graph_processed_stamp", None)   # 2026-12-16 WangZX
             future = self.object_query.call_async(req)
             self.object_query_future = future
 
@@ -1492,6 +1566,13 @@ def _node_class():
                                     + json.dumps(alignment, ensure_ascii=False))
                         if objects != self.sem_context.get("objects"):
                             self.sem_context["objects"] = objects
+                            self.object_generation += 1
+                        # 2026-12-16 WangZX: observe wait -- this answer includes every batch processed before its query;
+                        # a new value re-runs the ranking even when the objects did not change
+                        sent = getattr(self, "object_query_processed", None)
+                        if sent is not None and (getattr(self, "objects_processed_stamp", None) is None
+                                                 or sent > self.objects_processed_stamp):
+                            self.objects_processed_stamp = sent
                             self.object_generation += 1
                         if len(objects) != self.object_query_count:     # 2026-11-26 WangZX
                             self.get_logger().info(f"scene-graph objects: {len(objects)}",
@@ -2346,6 +2427,7 @@ def _node_class():
                 f"{plan['unknown_frac'].get(plan['first'])}", throttle_duration_sec=10.0)
 
         def process(self, fr, msg):
+            graph_stamp = getattr(self, "objects_processed_stamp", None)   # 2026-12-16 WangZX: observe wait
             info = msg.info
             if info.width <= 0 or info.height <= 0 or len(msg.data) != info.width * info.height:
                 return
@@ -2465,6 +2547,8 @@ def _node_class():
             room_prior = context.get("room_prior")
             out.update({"stamp": time.time(), "frame_id": self.world,
                         "task": self.task_mode,
+                        # 2026-12-16 WangZX: observe wait (see on_perception_processed)
+                        "graph_processed_stamp": graph_stamp,
                         "target": self.objectnav_target or None,
                         "ontology_alignment_status": context.get(
                             "ontology_alignment_status", "disabled"),
@@ -2720,6 +2804,7 @@ def _node_class():
             self.get_logger().info(
                 f"candidates={len(out['candidates'])} best={best_text} "
                 f"{out['compute_ms']:.0f} ms", throttle_duration_sec=5.0)
+            out["target_confirm_pending"] = self.target_confirm_pending()   # 2026-12-16 WangZX: after the found rule
             self.pub_json.publish(String(data=json.dumps(out)))
             self.pub_markers.publish(self.markers(out, msg.header.stamp))
 

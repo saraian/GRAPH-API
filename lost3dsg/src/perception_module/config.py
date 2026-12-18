@@ -62,6 +62,8 @@ _DEFAULTS = {
         # Aspect-preserving maximum side for images sent to the VLM. 448 retains
         # useful object detail while reducing the image payload vs the former 512.
         "image_max_side": 448,
+        # Whole-scene VLM output fields: full (all attributes) | compact (label+color+bbox) | minimal (label+bbox)
+        "scene_fields": "full",
         # vlm_completion_kwargs() below is INERT unless this is exactly False, so a config
         # passed through GRAPH_API_CONFIG that omits the key would fall back to a default
         # without it and silently re-enable hidden reasoning, with nothing in the bundle to
@@ -82,6 +84,16 @@ _DEFAULTS = {
         # the first crop_grid measurements but read by nothing until 2026-09-07: the bound
         # actually in force was `timeout` above (30 s here, 60 s in regolo_config.yaml).
         "crop_timeout": 15.0,
+        # Optional dedicated endpoint/model for low-frequency ObjectNav target confirmation
+        # (objectnav_confirm / objectnav_group_judge / objectnav_verify); null fields fall back to vlm.
+        "confirm": {
+            "base_url": None,
+            "model": None,
+            "timeout": None,
+            "retries": None,
+            "enable_thinking": None,
+            "extra_body": None,
+        },
         # GA-53: `fallback_labels` stood here. Non-empty, it replaced an unreachable
         # VLM with a static open-vocabulary list and let the cycle continue — working
         # rule 14's third shape, a run reporting success on behalf of something that
@@ -702,6 +714,38 @@ _DEFAULTS = {
                       "heading_mode": "fov", "heading_dwell_frames": 3,   # 2026-12-14 WangZX: 6 -> 3
                       # 2026-12-03 WangZX: turn cost of the heading choice; next goto chosen during the dwell
                       "heading_turn_cost": 0.3, "heading_preselect": True, "heading_settle_s": 0.5,
+                      # 2026-12-16 WangZX: observe wait at each stop (perception processed, ranking updated)
+                      "observe_wait": {"enabled": False, "timeout_s": 150.0, "graph_timeout_s": 30.0},
+                      # ObjectNav-only fast local OWLv2 frontend for Task-Driven 3DSG (Building/Exploration ignore).
+                      "task_driven_3dsg": {
+                          "enabled": False,
+                          "threshold": 0.22,
+                          "target_threshold": 0.16,
+                          "nms_iou_threshold": 0.50,
+                          "precision": "auto",
+                          "max_detections": 16,
+                          "max_carriers": 12,
+                          "min_box_frac": 0.02,
+                          "max_box_frac": 0.98,
+                          "vocab_topic": "/objectnav/task_vocab",
+                          "pre_stop_confirm": True,
+                          "pre_stop_min_approach_m": 2.0,
+                          # 2026-12-18 WangZX: BoxerNet 3D boxes for the OWLv2 boxes (boxernet) or VitSAM (vitsam);
+                          # Sara's confirmation view (target-focused VLM) on view frames, also used before STOP
+                          "geometry": "vitsam",
+                          "lift_threshold_3d": 0.5,
+                          "lift_target_threshold_3d": 0.3,
+                          "focus_confirmation": True,
+                          "confirm_timeout_s": 40.0,
+                          "pre_stop_timeout_s": 60.0,
+                          "pre_stop_match_margin_m": 1.0,
+                          "base_furniture": [
+                              "bed", "sofa", "couch", "chair", "table", "desk", "cabinet",
+                              "counter", "refrigerator", "toilet", "sink", "bathtub",
+                              "television", "wardrobe", "bookshelf", "dresser", "nightstand",
+                              "lamp", "rug", "mirror",
+                          ],
+                      },
                       # 2026-12-15 WangZX: look-up frames after a heading dwell (hylr_verify.LOOK_UP_LABELS)
                       "look_up": {"enabled": True, "pitch_deg": 10.0, "frames": 3,
                                   "labels": ["window", "shutter", "shade", "curtain", "picture", "painting",
@@ -1064,14 +1108,14 @@ def habitat_value(key):
 simulation = CFG["simulation"]
 
 
-def vlm_completion_kwargs():
+def vlm_completion_kwargs(vlm_cfg=None):
     """Return provider-specific completion options without hard-coding a backend.
 
     llama.cpp accepts ``chat_template_kwargs.enable_thinking`` through the OpenAI client's
     ``extra_body`` argument.  Other compatible providers can still supply their own body through
     ``vlm.extra_body``; an empty result keeps the historical request unchanged.
     """
-    vlm = CFG.get("vlm") or {}
+    vlm = (CFG.get("vlm") or {}) if vlm_cfg is None else (vlm_cfg or {})
     extra = dict(vlm.get("extra_body") or {})
     # This option is specific to llama.cpp chat templates. The official OpenAI
     # endpoint rejects it as an unknown request argument, even inside extra_body.
