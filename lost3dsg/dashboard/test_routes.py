@@ -1576,6 +1576,15 @@ def test_stop_sweep_signals_once(monkeypatch, tmp_path):
     assert "stopSweepBtn').disabled = !!s.stop_requested" in rs.START_PAGE_JS
 
 
+def test_start_page_restores_its_last_state():
+    # 2026-12-18 WangZX: the start form is saved in localStorage and restored before the pollers start
+    rs = _replay_server()
+    js = rs.START_PAGE_JS
+    assert "localStorage.setItem(FORM_KEY" in js and "function restoreForm" in js
+    assert js.index("restoreForm();\npollRun();") > js.index("function restoreForm")
+    assert "document.addEventListener('change', saveForm)" in js
+
+
 # *****
 # Date: 2026-12-14
 # Editor: WangZX
@@ -1710,3 +1719,35 @@ def test_live_page_reloads_when_a_new_run_becomes_active(monkeypatch, tmp_path):
         assert 'var built="20261214T160446Z_c3947f825c"' in page and "location.reload()" in page
         assert "m.run&&m.run!==built" in page          # a run ending (null) does not reload
     rs.invalidate_bridge_discovery()
+
+
+# 2026-12-18 WangZX: comparison sets from results/ (local, wins) and benchmarks/ (shared); saved sweep results
+def test_shared_benchmark_sets_and_saved_results():
+    _spec = importlib.util.spec_from_file_location("rs_bench_probe", HERE / "replay_server.py")
+    _rs = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_rs)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        manifest = {"split": "val_unseen", "episodes": [
+            {"scene_id": "hm3d/val/00815-h1z/h1z.basis.glb", "episode_id": "1", "target": "bed"}]}
+        bigger = dict(manifest, episodes=manifest["episodes"] + [
+            {"scene_id": "hm3d/val/00847-bCP/bCP.basis.glb", "episode_id": "2", "target": "rug"}])
+        for rel, doc in (("benchmarks/ovon-comparison/s1", manifest), ("benchmarks/ovon-comparison/s2", manifest),
+                         ("results/ovon-comparison/s2", bigger)):
+            (root / rel).mkdir(parents=True)
+            (root / rel / "manifest.json").write_text(json.dumps(doc))
+        sets = {b["name"]: b["shared"] for b in _rs.benchmark_sets(root)}
+        assert sets == {"s1": True, "s2": False}                   # the local s2 wins over the shared one
+        assert str(_rs.benchmark_set_dir("s1", root)) == "benchmarks/ovon-comparison/s1"
+        assert _rs.benchmark_set_dir("../etc", root) is None
+        run = root / "benchmarks/ovon-runs/r1"
+        run.mkdir(parents=True)
+        (run / "results.json").write_text(json.dumps({
+            "meta": {"protocol": "ovon"}, "aggregate": {"scored_runs": 1, "success_rate": 1.0, "spl_mean": 0.4},
+            "rows": [{"scene": "hm3d_00815", "episode_id": "1", "success": 1.0, "spl": 0.4, "bundle": "b1",
+                      "phases": {"travel": 5.0}, "prior": "T", "duration_s": 9.0}]}))
+        saved = _rs.saved_results(root)
+        assert [(s["src"], s["name"], s["protocol"]) for s in saved] == [("shared", "r1", "ovon")]
+        path = _rs._saved_path("shared", "r1", root)
+        assert _rs._saved_path("shared", "../x", root) is None
+        assert _rs.matching_benchmark(path, root) == "s1"           # the smallest covering set

@@ -2629,22 +2629,50 @@ def config_observe_wait(root=None):
 # *****
 BENCHMARK_DIR = Path("results") / "ovon-comparison"
 BENCHMARK_METHODS = {"dagger": "DAgRL", "vlfm": "VLFM", "dagrl-od": "DAgRL+OD"}
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: Comparison sets come from this machine's results/ovon-comparison and from the tracked
+#         benchmarks/ovon-comparison (published with `python3 -m tools.ovon.publish set NAME`, so collaborators get
+#         them with a pull). On a name clash the local set wins. Saved sweep results likewise come from
+#         results/ovon (local) and benchmarks/ovon-runs (published with `publish run NAME`).
+# *****
+BENCHMARK_SHARED_DIR = Path("benchmarks") / "ovon-comparison"
+SAVED_DIRS = {"local": Path("results") / "ovon", "shared": Path("benchmarks") / "ovon-runs"}
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def benchmark_set_dir(name, root=None):
+    """-> the directory of comparison set `name` (local first, then shared), relative to the checkout, or None."""
+    if not _SAFE_NAME.fullmatch(str(name or "")):
+        return None
+    base = Path(root or GRAPH_API_ROOT)
+    for rel in (BENCHMARK_DIR, BENCHMARK_SHARED_DIR):
+        if (base / rel / name / "manifest.json").is_file():
+            return rel / name
+    return None
 
 
 def benchmark_sets(root=None):
-    """-> [{name, split, episodes, methods}] of the comparison sets with a readable manifest.json, by name."""
-    base = Path(root or GRAPH_API_ROOT) / BENCHMARK_DIR
-    sets = []
-    for manifest in sorted(base.glob("*/manifest.json")) if base.is_dir() else []:
-        try:
-            data = json.loads(manifest.read_text())
-            count = len(data["episodes"])
-        except Exception:
-            continue
-        methods = [label for method, label in BENCHMARK_METHODS.items()
-                   if any((manifest.parent / method).glob("**/episodes.json"))]
-        sets.append({"name": manifest.parent.name, "split": str(data.get("split") or "?"),
-                     "episodes": count, "methods": methods})
+    """-> [{name, split, episodes, methods, shared}] of the comparison sets with a readable manifest.json."""
+    base = Path(root or GRAPH_API_ROOT)
+    sets, seen = [], set()
+    for rel, shared in ((BENCHMARK_DIR, False), (BENCHMARK_SHARED_DIR, True)):
+        folder = base / rel
+        for manifest in sorted(folder.glob("*/manifest.json")) if folder.is_dir() else []:
+            name = manifest.parent.name
+            if name in seen or not _SAFE_NAME.fullmatch(name):
+                continue
+            try:
+                data = json.loads(manifest.read_text())
+                count = len(data["episodes"])
+            except Exception:
+                continue
+            seen.add(name)
+            methods = [label for method, label in BENCHMARK_METHODS.items()
+                       if any((manifest.parent / method).glob("**/episodes.json"))]
+            sets.append({"name": name, "split": str(data.get("split") or "?"),
+                         "episodes": count, "methods": methods, "shared": shared})
     return sets
 
 
@@ -2719,7 +2747,8 @@ def parse_sweep_request(body):
 def sweep_arguments(params, out):
     """run_episodes arguments for a parsed request (same flags as the command line)."""
     # 2026-12-18 WangZX: a benchmark sweep takes the first N episodes of the set instead of a seeded draw
-    pick = (["--benchmark", str(BENCHMARK_DIR / params["benchmark"]), "--limit", str(params["sample"])]
+    pick = (["--benchmark", str(benchmark_set_dir(params["benchmark"]) or BENCHMARK_DIR / params["benchmark"]),
+             "--limit", str(params["sample"])]
             if params.get("benchmark") else ["--sample", str(params["sample"])])
     args = ["run", "--episodes", params["episodes"], *pick,
             "--repeats", str(params["repeats"]), "--memory", params["memory"], "--out", str(out)]
@@ -2858,7 +2887,10 @@ def _prior_mode(bundle):
 # *****
 def benchmark_scores(name, root=None):
     """-> ({("hm3d_00815", "4745"): {label: (success, spl)}}, [labels with results]) of a comparison set."""
-    directory = Path(root or GRAPH_API_ROOT) / BENCHMARK_DIR / str(name)
+    rel = benchmark_set_dir(name, root)                   # 2026-12-18 WangZX: local or shared set
+    if rel is None:
+        return {}, []
+    directory = Path(root or GRAPH_API_ROOT) / rel
     try:
         manifest = json.loads((directory / "manifest.json").read_text())
         top = str(Path(__file__).resolve().parents[2])     # the checkout holding tools/baselines
@@ -2885,9 +2917,11 @@ def benchmark_scores(name, root=None):
 def benchmark_preview(name, root=None):
     """-> {name, methods, missing, episodes [{scene, episode, target, bl {label: {success, spl, sr_cum, spl_cum}}}]}
     in manifest order (cumulative over the episodes before it), or None for an unknown set."""
-    directory = Path(root or GRAPH_API_ROOT) / BENCHMARK_DIR / str(name)
+    rel = benchmark_set_dir(name, root)                   # 2026-12-18 WangZX: local or shared set
+    if rel is None:
+        return None
     try:
-        manifest = json.loads((directory / "manifest.json").read_text())
+        manifest = json.loads((Path(root or GRAPH_API_ROOT) / rel / "manifest.json").read_text())
     except (OSError, ValueError):
         return None
     scores, labels = benchmark_scores(name, root)
@@ -2921,14 +2955,17 @@ def sweep_benchmark(results_path):
             "missing": [label for label in BENCHMARK_METHODS.values() if label not in labels]}
 
 
-def sweep_series(results_path):
-    """-> one point per finished run of results.json, in the order they finished."""
+def sweep_series(results_path, bench_name=None):
+    """-> one point per finished run of results.json, in the order they finished.
+    2026-12-18 WangZX: bench_name overlays a comparison set on a sweep that was not run with --benchmark."""
     try:
         payload = json.loads(Path(results_path).read_text())
         rows = payload.get("rows") or []
     except (OSError, ValueError, AttributeError):
         return []
     bench = payload.get("benchmark") if isinstance(payload.get("benchmark"), dict) else None
+    if bench_name:
+        bench = {"directory": str(bench_name)}
     baselines = benchmark_scores(Path(bench["directory"]).name)[0] if bench and bench.get("directory") else {}
     bl_seen = {}                          # 2026-12-18 WangZX: label -> [(success, spl)] over the matched runs
     points, wins, spls = [], [], []
@@ -2940,14 +2977,15 @@ def sweep_series(results_path):
             for label, value in baselines.get((row.get("scene"), str(row.get("episode_id"))), {}).items():
                 bl_seen.setdefault(label, []).append(value)
         bundle = row.get("bundle")
-        phases = run_phases(bundle, row.get("duration_s"))
+        # 2026-12-18 WangZX: a published run (tools.ovon.publish) carries its phases / prior; its bundle is a name
+        phases = row.get("phases") if "phases" in row else run_phases(bundle, row.get("duration_s"))
         points.append({
             "i": i, "scene": row.get("scene"), "episode": row.get("episode_id"), "target": row.get("target"),
             "repeat": row.get("repeat"), "success": success, "spl": spl,
             "sr_cum": round(sum(wins) / len(wins), 4) if wins else None,
             "spl_cum": round(sum(spls) / len(spls), 4) if spls else None,
             "duration_s": row.get("duration_s"), "phases": phases,
-            "prior": _prior_mode(bundle) if bundle else None,
+            "prior": row.get("prior") if "prior" in row else (_prior_mode(bundle) if bundle else None),
             "reason": row.get("end_reason") or row.get("reason") or row.get("note")})
         if bench:                         # 2026-12-18 WangZX: baselines on this run's episode + cumulative
             own = baselines.get((row.get("scene"), str(row.get("episode_id"))), {})
@@ -2957,6 +2995,71 @@ def sweep_series(results_path):
                                         "spl_cum": round(sum(v[1] for v in seen) / len(seen), 4)}
                                 for label, seen in bl_seen.items()}
     return points
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: Saved sweep results for the charts ("show" select of the Sweep results panel): every
+#         <results/ovon | benchmarks/ovon-runs>/NAME/results.json. A saved sweep is drawn with the baselines of its
+#         own benchmark set (results.json "benchmark"), else of the first comparison set whose episodes cover all of
+#         its scored runs.
+# *****
+def _saved_path(src, name, root=None):
+    if src not in SAVED_DIRS or not _SAFE_NAME.fullmatch(str(name or "")):
+        return None
+    path = Path(root or GRAPH_API_ROOT) / SAVED_DIRS[src] / name / "results.json"
+    return path if path.is_file() else None
+
+
+def saved_results(root=None):
+    """-> [{src, name, runs, scored, sr, spl, protocol, generated}], shared first, then local newest first."""
+    out = []
+    for src in ("shared", "local"):
+        folder = Path(root or GRAPH_API_ROOT) / SAVED_DIRS[src]
+        paths = sorted(folder.glob("*/results.json"), key=lambda p: p.stat().st_mtime, reverse=True) \
+            if folder.is_dir() else []
+        for path in paths:
+            name = path.parent.name
+            if not _SAFE_NAME.fullmatch(name):
+                continue
+            try:
+                doc = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            rows, agg, meta = doc.get("rows") or [], doc.get("aggregate") or {}, doc.get("meta") or doc
+            if not rows:
+                continue
+            out.append({"src": src, "name": name, "runs": len(rows), "scored": agg.get("scored_runs"),
+                        "sr": agg.get("success_rate"), "spl": agg.get("spl_mean"),
+                        "protocol": meta.get("protocol") or "hybrid", "generated": meta.get("generated_at")})
+    return out
+
+
+def matching_benchmark(results_path, root=None):
+    """-> the name of the comparison set for a saved sweep: its own, else one covering all its scored runs."""
+    try:
+        doc = json.loads(Path(results_path).read_text())
+    except (OSError, ValueError):
+        return None
+    own = doc.get("benchmark") if isinstance(doc.get("benchmark"), dict) else None
+    if own and own.get("directory") and benchmark_set_dir(Path(own["directory"]).name, root):
+        return Path(own["directory"]).name
+    wanted = {(r.get("scene"), str(r.get("episode_id"))) for r in doc.get("rows") or []
+              if r.get("success") is not None}
+    if not wanted:
+        return None
+    for entry in sorted(benchmark_sets(root), key=lambda e: e["episodes"]):   # the tightest covering set
+        try:
+            manifest = json.loads((Path(root or GRAPH_API_ROOT) / benchmark_set_dir(entry["name"], root)
+                                   / "manifest.json").read_text())
+        except (OSError, ValueError, TypeError):
+            continue
+        keys = {("hm3d_" + Path(str(r.get("scene_id"))).parent.name.split("-", 1)[0], str(r.get("episode_id")))
+                for r in manifest.get("episodes") or []}
+        if wanted <= keys:
+            return entry["name"]
+    return None
 
 
 def _sweep_state_path():
@@ -3305,7 +3408,8 @@ def _start_page_html(bundles, current, mode, why):
                f'{"" if _bench_sets else " disabled"}>compare with benchmark</label>'
                '<select id="sw_bench_set" onchange="toggleBench()" disabled>'
                + "".join(f'<option value="{_h.escape(b["name"])}" data-n="{b["episodes"]}">'
-                         + _h.escape(f'{b["name"]} ({b["split"]}, {b["episodes"]} episodes: '
+                         + _h.escape(f'{b["name"]}{" [shared]" if b.get("shared") else ""} ({b["split"]}, '
+                                     f'{b["episodes"]} episodes: '
                                      + (", ".join(b["methods"]) or "no baseline results yet") + ")")
                          + '</option>' for b in _bench_sets)
                + '</select><div class="hint" id="sw_bench_hint">'
@@ -3344,6 +3448,12 @@ def _start_page_html(bundles, current, mode, why):
                #         multi-episode only.
                # *****
                '<section id="sweepCharts" hidden><h2>Sweep results</h2>'
+               # 2026-12-18 WangZX: which sweep the charts show (live / saved local / saved shared)
+               '<div><label for="sw_show">show</label><select id="sw_show" onchange="showSaved()">'
+               '<option value="">last sweep (this dashboard)</option></select>'
+               '<div class="hint">saved = results/ovon/NAME (local) or benchmarks/ovon-runs/NAME (shared, '
+               'published with tools.ovon.publish); drawn with the baselines of a comparison set that covers '
+               'its episodes</div></div>'
                # 2026-12-18 WangZX: top = SR, bottom = SPL, one color per method (time chart removed)
                '<div class="chart" id="chScore"></div><div class="chart" id="chSpl"></div>'
                '<div class="hint">x = finished runs in order (room for 5, compressed past that). SR (top) and '
@@ -3494,6 +3604,7 @@ function toggleSweep() {
   var show = function (id, on) { var el = document.getElementById(id); if (el) el.hidden = !on; };
   show('sweepBox', sweep); show('targetOne', !sweep); show('sceneBox', !sweep);
   show('sweepCharts', sweep);                         // 2026-12-14 WangZX: right-column charts
+  if (sweep) listSaved();                             // 2026-12-18 WangZX: saved results for "show"
   toggleFrontend();                                   // 2026-12-18 WangZX: hint of a restored frontend choice
   toggleBench();                                      // 2026-12-18 WangZX: benchmark option (OVON only)
   if (sweep && typeof refreshCharts === 'function') refreshCharts();   // 2026-12-18 WangZX: (preview aware)
@@ -3730,6 +3841,43 @@ function swChart(key, title, label) {
 //         set; then they show the sweep with ours and the matched baselines. Unticked: the last sweep, as before.
 // *****
 var sweepShown = {runs: [], bench: null}, benchPreview = {};
+// *****
+// Date: 2026-12-18
+// Editor: WangZX
+// Remark: "show" select of the Sweep results panel: a saved sweep (local or shared) replaces the live one in the
+//         charts until "last sweep" is picked again; the benchmark preview only applies to the live view.
+// *****
+var savedShown = null, savedListed = false;
+async function listSaved() {
+  var sel = document.getElementById('sw_show');
+  if (!sel || savedListed) return;
+  savedListed = true;
+  try {
+    var d = await (await fetch('/saved_results')).json();
+    (d.saved || []).forEach(function (s) {
+      var o = document.createElement('option');
+      o.value = s.src + '/' + s.name;
+      o.textContent = (s.src === 'shared' ? '[shared] ' : '') + s.name + ' (' + s.protocol + ', ' + s.runs
+        + ' runs' + (s.sr === null || s.sr === undefined ? '' : ', SR ' + (s.sr * 100).toFixed(1) + '%, SPL '
+        + (s.spl * 100).toFixed(1)) + ')';
+      sel.appendChild(o);
+    });
+  } catch (e) {}
+}
+async function showSaved() {
+  var sel = document.getElementById('sw_show'), v = sel ? sel.value : '';
+  if (!v) { savedShown = null; return refreshCharts(); }
+  var k = v.indexOf('/');
+  try {
+    var r = await fetch('/saved_result?src=' + encodeURIComponent(v.slice(0, k))
+                        + '&name=' + encodeURIComponent(v.slice(k + 1)));
+    if (!r.ok) return;
+    var d = await r.json();
+    savedShown = {runs: d.runs || [], bench: d.benchmark ? Object.assign({}, d.benchmark,
+                  {name: d.benchmark.name}) : null, name: v};
+  } catch (e) { return; }
+  refreshCharts();
+}
 function previewRuns(data, n) {
   return (data.episodes || []).slice(0, n).map(function (e, k) {
     return {i: k + 1, scene: e.scene, episode: e.episode, target: e.target, repeat: '-', success: null, spl: null,
@@ -3737,6 +3885,7 @@ function previewRuns(data, n) {
   });
 }
 async function refreshCharts() {
+  if (savedShown) return renderSweepCharts(savedShown.runs, savedShown.bench);   // 2026-12-18 WangZX
   var set = document.getElementById('sw_bench_set'), name = benchSelected() && set ? set.value : '';
   if (!name || (sweepShown.bench && sweepShown.bench.name === name && sweepShown.runs.length))
     return renderSweepCharts(sweepShown.runs, sweepShown.bench);
@@ -3809,6 +3958,57 @@ async function pollRun() {
   } catch (e) {}
   setTimeout(pollRun, 3000);
 }
+// *****
+// Date: 2026-12-18
+// Editor: WangZX
+// Remark: The start page keeps its last state across a reload: every input / select of the page (task, ObjectNav
+//         test, evaluation, frontend, benchmark set, rounds, seed, settings groups, ...), which settings groups
+//         were open and the scroll position are saved in localStorage on each change and restored on load. The
+//         toggles run between two passes, so a checkbox that a restored choice enables (observe wait, compare
+//         with benchmark) gets its saved value too. A saved option that no longer exists is skipped.
+// *****
+var FORM_KEY = 'graphapi.startForm.v1';
+function formFields() {
+  return Array.prototype.slice.call(document.querySelectorAll('main input[id], main select[id], main textarea[id]'))
+    .filter(function (el) { return el.type !== 'file' && el.type !== 'password'; });
+}
+function saveForm() {
+  var state = {}, open = [];
+  formFields().forEach(function (el) { state[el.id] = el.type === 'checkbox' ? el.checked : el.value; });
+  document.querySelectorAll('main details').forEach(function (d, k) { if (d.open) open.push(k); });
+  state.__open = open; state.__scroll = window.scrollY;
+  try { localStorage.setItem(FORM_KEY, JSON.stringify(state)); } catch (e) {}
+}
+function applyForm(state, checkboxesOnly) {
+  formFields().forEach(function (el) {
+    if (!(el.id in state)) return;
+    if (el.type === 'checkbox') { if (!el.disabled) el.checked = !!state[el.id]; return; }
+    if (checkboxesOnly) return;
+    if (el.tagName === 'SELECT' && !Array.prototype.some.call(el.options,
+          function (o) { return o.value === String(state[el.id]); })) return;
+    el.value = state[el.id];
+  });
+}
+function restoreForm() {
+  var state = null;
+  try { state = JSON.parse(localStorage.getItem(FORM_KEY) || 'null'); } catch (e) {}
+  if (!state || !document.getElementById('f_task')) return;
+  applyForm(state, false);
+  var seed = document.getElementById('sw_seed');
+  if (seed && state.sw_seed) seed.dataset.touched = '1';      // keep the saved seed, do not draw a new one
+  if (state.sw_bench) benchPicked = state.sw_bench_set || '';  // keep the saved scenes for that set
+  toggleTarget();
+  applyForm(state, true);
+  toggleTarget();
+  var groups = document.querySelectorAll('main details');
+  (state.__open || []).forEach(function (k) { if (groups[k]) groups[k].open = true; });
+  if (state.__scroll) window.scrollTo(0, state.__scroll);
+}
+document.addEventListener('change', saveForm);
+document.addEventListener('input', saveForm);
+document.addEventListener('toggle', saveForm, true);           // a settings group opened or closed
+window.addEventListener('beforeunload', saveForm);
+restoreForm();
 pollRun();
 pollSweep();          // 2026-12-14 WangZX: a sweep started earlier (or from another tab) is shown on load
 </script>
@@ -4325,6 +4525,24 @@ def _install_launcher(app, index_fn, bundles_fn, current_fn):
         if name not in {b["name"] for b in benchmark_sets()}:
             return JSONResponse(status_code=404, content={"why": "unknown benchmark set"})
         return JSONResponse(benchmark_preview(name))
+
+    # 2026-12-18 WangZX: saved sweep results (local results/ovon, shared benchmarks/ovon-runs) for the charts
+    @app.get("/saved_results")
+    def _saved_results():
+        return JSONResponse({"saved": saved_results()})
+
+    @app.get("/saved_result")
+    def _saved_result(src: str = "", name: str = ""):
+        path = _saved_path(src, name)
+        if path is None:
+            return JSONResponse(status_code=404, content={"why": "unknown saved result"})
+        bench = matching_benchmark(path)
+        info = None
+        if bench:
+            _, labels = benchmark_scores(bench)
+            info = {"name": bench, "methods": labels,
+                    "missing": [label for label in BENCHMARK_METHODS.values() if label not in labels]}
+        return JSONResponse({"src": src, "name": name, "runs": sweep_series(path, bench), "benchmark": info})
 
     @app.post("/stop_sweep")
     def _stop_sweep(request: Request = None):

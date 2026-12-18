@@ -693,3 +693,81 @@ class LaunchInterruptTest(unittest.TestCase):
         self.assertIs(seen["handler"], signal.SIG_IGN)
         self.assertIn("1 hm3d_00815 operation(s) stopped after it", log)
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+
+class SettleTest(unittest.TestCase):
+    # 2026-12-18 WangZX: OVON runs end FEED_TOUR_END_SETTLE_S after STOP (default OVON_SETTLE_S), hybrid keeps the config
+    def _dry(self, *extra):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            content = Path(tmp) / "val_unseen" / "content"
+            content.mkdir(parents=True)
+            with gzip.open(content / "4ok3usBNeis.json.gz", "wt") as fh:
+                json.dump({"episodes": [_episode()]}, fh)
+            seen = {}
+            real = run_episodes.spawn_env
+            run_episodes.spawn_env = lambda ep, extra=None, protocol="hybrid": seen.update(extra or {}) or real(
+                ep, extra, protocol)
+            real_report = run_episodes.report_scenes
+            run_episodes.report_scenes = lambda episodes, root, local=None: (episodes, [])
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_episodes.main(["run", "--episodes", tmp, "--splits", "val_unseen", "--repeats", "1",
+                                       "--all-floors", "--dry-run", "--out", tmp + "/out", *extra])
+            finally:
+                run_episodes.spawn_env, run_episodes.report_scenes = real, real_report
+            return seen
+
+    def test_ovon_defaults_to_a_short_settle_and_hybrid_keeps_the_config(self):
+        self.assertEqual(self._dry("--protocol", "ovon")["FEED_TOUR_END_SETTLE_S"], "10")
+        self.assertNotIn("FEED_TOUR_END_SETTLE_S", self._dry())
+        self.assertEqual(self._dry("--settle", "45")["FEED_TOUR_END_SETTLE_S"], "45")
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: tools.ovon.publish -- light files only, machine paths stripped, scene keys kept.
+# *****
+class PublishTest(unittest.TestCase):
+    def test_set_keeps_light_files_and_strips_paths(self):
+        from tools.ovon import publish
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src" / "s1", Path(tmp) / "dst"
+            (src / "dagger" / "trajectories" / "00815-h1z").mkdir(parents=True)
+            (src / "scenes").mkdir()
+            (src / "vlfm" / "run-abc").mkdir(parents=True)
+            (src / "manifest.json").write_text(json.dumps({"split": "val_unseen", "episodes": [
+                {"scene_id": "hm3d/val/00815-h1z/h1z.basis.glb", "episode_id": "1", "target": "bed"}]}))
+            (src / "dagger" / "episodes.json").write_text(json.dumps([{
+                "scene_id": "/home/u/x/results/ovon-comparison/s1/scenes/hm3d/val//00815-h1z/h1z.basis.glb",
+                "episode_id": "1", "target": "bed", "success": 1, "spl": 0.5}]))
+            (src / "dagger" / "trajectories" / "00815-h1z" / "1.json").write_text(json.dumps({"points": [[0, 0, 0]]}))
+            (src / "dagger" / "siglip.pkl").write_bytes(b"x")
+            (src / "vlfm" / "run-abc" / "compose.override.json").write_text("{}")
+            (src / "report.md").write_text("see /home/u/x/results/a.md")
+            out, n = publish.publish_set("s1", Path(tmp) / "src", dst)
+            files = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+            self.assertEqual(files, ["dagger/episodes.json", "dagger/trajectories/00815-h1z/1.json",
+                                     "manifest.json"])                       # no reports by default
+            out, n = publish.publish_set("s1", Path(tmp) / "src", dst, reports=True)
+            row = json.loads((out / "dagger" / "episodes.json").read_text())[0]
+            self.assertEqual(row["scene_id"], "hm3d/val/00815-h1z/h1z.basis.glb")
+            self.assertNotIn("/home/", (out / "report.md").read_text())
+
+    def test_run_keeps_bundle_names_only(self):
+        from tools.ovon import publish
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src" / "r1"
+            src.mkdir(parents=True)
+            (src / "results.json").write_text(json.dumps({
+                "meta": {"episodes_file": "/home/u/ovon/hm3d", "protocol": "ovon"},
+                "rows": [{"scene": "hm3d_00815", "episode_id": "1", "success": 1.0, "spl": 0.4,
+                          "bundle": "/home/u/ws/results/20261217_x_hm3d_00815", "duration_s": 10.0}],
+                "aggregate": {"scored_runs": 1, "success_rate": 1.0, "spl_mean": 0.4}}))
+            out, n = publish.publish_run("r1", None, Path(tmp) / "src", Path(tmp) / "dst")
+            doc = json.loads((out / "results.json").read_text())
+            self.assertEqual(n, 1)
+            self.assertEqual(doc["rows"][0]["bundle"], "20261217_x_hm3d_00815")
+            self.assertNotIn("/home/", (out / "results.json").read_text())

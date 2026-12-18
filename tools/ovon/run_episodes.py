@@ -312,6 +312,7 @@ def _safe(name):
 #         recorded as not scored instead of as a failure.
 # *****
 PROTOCOLS = ("hybrid", "ovon")
+OVON_SETTLE_S = 10.0                  # 2026-12-18 WangZX: tour-end settle under OVON (see cmd_run)
 
 # *****
 # Date: 2026-12-15
@@ -948,6 +949,16 @@ def cmd_run(args):
     memory, env_extra = _prepare_memory(args, workspace)
     if args.frame_queue_max:              # 2026-12-15 WangZX: the perception queue reads FRAME_QUEUE_MAX too
         env_extra = dict(env_extra or {}, FRAME_QUEUE_MAX=int(args.frame_queue_max))
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: Tour-end settle (FEED_TOUR_END_SETTLE_S, the feed's wait after the episode ends; 90 s by config). It
+    #         only lets the object manager finish its last merges for the saved map. Under the OVON protocol the
+    #         score is final at STOP, so it defaults to OVON_SETTLE_S there; --settle S sets it for any protocol.
+    # *****
+    settle = args.settle if args.settle is not None else (OVON_SETTLE_S if args.protocol == "ovon" else None)
+    if settle is not None:
+        env_extra = dict(env_extra or {}, FEED_TOUR_END_SETTLE_S=f"{float(settle):g}")
     print(f"memory: {memory['where']}"
           + (f" (snapshot {memory['name']}, fingerprint {memory['fingerprint']})" if memory["name"] else "")
           + (" [frozen: no write-back]" if memory["frozen"] else ""))
@@ -966,6 +977,7 @@ def cmd_run(args):
                           "frame_queue_max": args.frame_queue_max or None,
                           "observe_wait": args.observe_wait or "config default",
                           "overrides": overrides, "config": config or "config/graphapi.yaml"},
+            "tour_end_settle_s": settle if settle is not None else "config default (90)",   # 2026-12-18 WangZX
             "floors": "all" if args.all_floors else "same floor as the start only",   # 2026-12-03 WangZX
             "distance": ("geodesic to goal viewpoints, STOP required (ovon_metrics.json)" if args.protocol == "ovon"
                          else "euclidean"),
@@ -1101,6 +1113,9 @@ def main(argv=None):
     # 2026-12-16 WangZX: task.objectnav.observe_wait (wait at each stop for perception and the ranking)
     run.add_argument("--observe-wait", choices=("on", "off"), default="",
                      help="wait at each stop until perception has processed its frames; empty = the config value")
+    run.add_argument("--settle", type=float, default=None, metavar="S",
+                     help="tour-end settle after the episode ends (FEED_TOUR_END_SETTLE_S); default "
+                          f"{OVON_SETTLE_S:g} s with --protocol ovon (score final at STOP), else the config (90 s)")
     # 2026-12-18 WangZX: baseline comparison set (see load_benchmark)
     run.add_argument("--benchmark", default="", metavar="DIR",
                      help="run the episodes of a comparison set (results/ovon-comparison/<name>, manifest order; "

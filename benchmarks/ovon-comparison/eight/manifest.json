@@ -1,0 +1,45 @@
+{
+ "split": "val_unseen",
+ "episodes": [
+  {
+   "scene_id": "hm3d/val/00815-h1zeeAwLh9Z/h1zeeAwLh9Z.basis.glb",
+   "episode_id": "4745",
+   "target": "stair"
+  },
+  {
+   "scene_id": "hm3d/val/00847-bCPU9suPUw9/bCPU9suPUw9.basis.glb",
+   "episode_id": "3040",
+   "target": "rug"
+  },
+  {
+   "scene_id": "hm3d/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb",
+   "episode_id": "3003",
+   "target": "mirror"
+  },
+  {
+   "scene_id": "hm3d/val/00814-p53SfW6mjZe/p53SfW6mjZe.basis.glb",
+   "episode_id": "4743",
+   "target": "book"
+  },
+  {
+   "scene_id": "hm3d/val/00831-yr17PDCnDDW/yr17PDCnDDW.basis.glb",
+   "episode_id": "2152",
+   "target": "stair"
+  },
+  {
+   "scene_id": "hm3d/val/00810-CrMo8WxCyVb/CrMo8WxCyVb.basis.glb",
+   "episode_id": "3698",
+   "target": "blinds"
+  },
+  {
+   "scene_id": "hm3d/val/00873-bxsVRursffK/bxsVRursffK.basis.glb",
+   "episode_id": "3820",
+   "target": "nightstand"
+  },
+  {
+   "scene_id": "hm3d/val/00829-QaLdnwvtxbs/QaLdnwvtxbs.basis.glb",
+   "episode_id": "1114",
+   "target": "hanger"
+  }
+ ]
+}

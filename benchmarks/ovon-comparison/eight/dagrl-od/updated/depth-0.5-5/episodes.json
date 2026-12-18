@@ -1,0 +1,308 @@
+[
+ {
+  "scene_id": "hm3d/val/00815-h1zeeAwLh9Z/h1zeeAwLh9Z.basis.glb",
+  "episode_id": "4745",
+  "target": "stair",
+  "success": 1.0,
+  "spl": 0.5027052231748703,
+  "diagnostics": {
+   "actions": 19,
+   "detector_frames": 19,
+   "frames_with_target_detection": 0,
+   "first_detection_action": null,
+   "handoff": null,
+   "pointnav_goals": [],
+   "final_distance_to_goal_m": 0.07750042527914047,
+   "stop_called": true
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00847-bCPU9suPUw9/bCPU9suPUw9.basis.glb",
+  "episode_id": "3040",
+  "target": "rug",
+  "success": 0.0,
+  "spl": 0.0,
+  "diagnostics": {
+   "actions": 27,
+   "detector_frames": 27,
+   "frames_with_target_detection": 1,
+   "first_detection_action": 22,
+   "handoff": {
+    "action": 22,
+    "target_xy_episodic_m": [
+     -1.8968592465299163,
+     -0.6374266879356764
+    ],
+    "agent_xy_episodic_m": [
+     -0.12500019371509552,
+     0.21650628745555878
+    ],
+    "distance_to_goal_m": 2.0851666927337646
+   },
+   "pointnav_goals": [
+    {
+     "action": 22,
+     "target_xy_episodic_m": [
+      -1.8968592465299163,
+      -0.6374266879356764
+     ]
+    }
+   ],
+   "final_distance_to_goal_m": 1.696964144706726,
+   "stop_called": true
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb",
+  "episode_id": "3003",
+  "target": "mirror",
+  "success": 0.0,
+  "spl": 0.0,
+  "diagnostics": {
+   "actions": 500,
+   "detector_frames": 500,
+   "frames_with_target_detection": 10,
+   "first_detection_action": 26,
+   "handoff": {
+    "action": 31,
+    "target_xy_episodic_m": [
+     3.249935229228763,
+     0.9489641743501904
+    ],
+    "agent_xy_episodic_m": [
+     3.641638994216919,
+     -0.9446030855178833
+    ],
+    "distance_to_goal_m": 16.4193058013916
+   },
+   "pointnav_goals": [
+    {
+     "action": 31,
+     "target_xy_episodic_m": [
+      3.249935229228763,
+      0.9489641743501904
+     ]
+    }
+   ],
+   "final_distance_to_goal_m": 10.679195404052734,
+   "stop_called": false
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00814-p53SfW6mjZe/p53SfW6mjZe.basis.glb",
+  "episode_id": "4743",
+  "target": "book",
+  "success": 0.0,
+  "spl": 0.0,
+  "diagnostics": {
+   "actions": 500,
+   "detector_frames": 497,
+   "frames_with_target_detection": 0,
+   "first_detection_action": null,
+   "handoff": null,
+   "pointnav_goals": [],
+   "final_distance_to_goal_m": 7.347919464111328,
+   "stop_called": false
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00831-yr17PDCnDDW/yr17PDCnDDW.basis.glb",
+  "episode_id": "2152",
+  "target": "stair",
+  "success": 0.0,
+  "spl": 0.0,
+  "diagnostics": {
+   "actions": 500,
+   "detector_frames": 499,
+   "frames_with_target_detection": 87,
+   "first_detection_action": 7,
+   "handoff": {
+    "action": 7,
+    "target_xy_episodic_m": [
+     0.256245388199226,
+     5.655271946917786
+    ],
+    "agent_xy_episodic_m": [
+     0.2669084966182709,
+     0.6552719473838806
+    ],
+    "distance_to_goal_m": 11.248390197753906
+   },
+   "pointnav_goals": [
+    {
+     "action": 7,
+     "target_xy_episodic_m": [
+      0.256245388199226,
+      5.655271946917786
+     ]
+    },
+    {
+     "action": 19,
+     "target_xy_episodic_m": [
+      -0.03515500925834025,
+      7.162087449142818
+     ]
+    },
+    {
+     "action": 22,
+     "target_xy_episodic_m": [
+      -0.5607057809576124,
+      7.038614258750824
+     ]
+    },
+    {
+     "action": 48,
+     "target_xy_episodic_m": [
+      -1.32292872092912,
+      7.445188769901872
+     ]
+    },
+    {
+     "action": 98,
+     "target_xy_episodic_m": [
+      -0.5788977443265297,
+      7.038505539083558
+     ]
+    },
+    {
+     "action": 131,
+     "target_xy_episodic_m": [
+      -0.03515500925834025,
+      7.162087449142818
+     ]
+    }
+   ],
+   "final_distance_to_goal_m": 8.383231163024902,
+   "stop_called": false
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00810-CrMo8WxCyVb/CrMo8WxCyVb.basis.glb",
+  "episode_id": "3698",
+  "target": "blinds",
+  "success": 0.0,
+  "spl": 0.0,
+  "diagnostics": {
+   "actions": 11,
+   "detector_frames": 11,
+   "frames_with_target_detection": 7,
+   "first_detection_action": 2,
+   "handoff": {
+    "action": 2,
+    "target_xy_episodic_m": [
+     2.2902189166653377,
+     1.0563181555454788
+    ],
+    "agent_xy_episodic_m": [
+     -0.0,
+     -0.0
+    ],
+    "distance_to_goal_m": 5.648342132568359
+   },
+   "pointnav_goals": [
+    {
+     "action": 2,
+     "target_xy_episodic_m": [
+      2.2902189166653377,
+      1.0563181555454788
+     ]
+    },
+    {
+     "action": 6,
+     "target_xy_episodic_m": [
+      2.1640651697207414,
+      1.0878402865096561
+     ]
+    }
+   ],
+   "final_distance_to_goal_m": 4.418176174163818,
+   "stop_called": true
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00873-bxsVRursffK/bxsVRursffK.basis.glb",
+  "episode_id": "3820",
+  "target": "nightstand",
+  "success": 1.0,
+  "spl": 0.8146405204491499,
+  "diagnostics": {
+   "actions": 19,
+   "detector_frames": 19,
+   "frames_with_target_detection": 2,
+   "first_detection_action": 13,
+   "handoff": {
+    "action": 13,
+    "target_xy_episodic_m": [
+     -0.8214252830211821,
+     -2.272575764932074
+    ],
+    "agent_xy_episodic_m": [
+     0.6809221506118774,
+     -0.6857390999794006
+    ],
+    "distance_to_goal_m": 1.4280256032943726
+   },
+   "pointnav_goals": [
+    {
+     "action": 13,
+     "target_xy_episodic_m": [
+      -0.8214252830211821,
+      -2.272575764932074
+     ]
+    },
+    {
+     "action": 16,
+     "target_xy_episodic_m": [
+      -0.6965286384039655,
+      -2.3991453432168948
+     ]
+    }
+   ],
+   "final_distance_to_goal_m": 0.12800461053848267,
+   "stop_called": true
+  }
+ },
+ {
+  "scene_id": "hm3d/val/00829-QaLdnwvtxbs/QaLdnwvtxbs.basis.glb",
+  "episode_id": "1114",
+  "target": "hanger",
+  "success": 1.0,
+  "spl": 0.4439529095194485,
+  "diagnostics": {
+   "actions": 203,
+   "detector_frames": 200,
+   "frames_with_target_detection": 19,
+   "first_detection_action": 168,
+   "handoff": {
+    "action": 192,
+    "target_xy_episodic_m": [
+     -0.5077859463071612,
+     8.387046283076423
+    ],
+    "agent_xy_episodic_m": [
+     2.439146041870117,
+     7.4515814781188965
+    ],
+    "distance_to_goal_m": 2.3736143112182617
+   },
+   "pointnav_goals": [
+    {
+     "action": 192,
+     "target_xy_episodic_m": [
+      -0.5077859463071612,
+      8.387046283076423
+     ]
+    },
+    {
+     "action": 199,
+     "target_xy_episodic_m": [
+      -0.3976068461295734,
+      8.487495973780456
+     ]
+    }
+   ],
+   "final_distance_to_goal_m": 0.14767709374427795,
+   "stop_called": true
+  }
+ }
+]
