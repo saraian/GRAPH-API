@@ -694,3 +694,106 @@ def test_observe_is_disabled_without_a_perception_status():
     c.observe_on = False
     c.observe_arm(None)
     assert c.observe is None
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: STOP position consistency: an approach to a near match beside a same-label object given up as
+#         unreachable stores why the pre-STOP check must run and faces the object at the stand-off.
+# *****
+def test_approach_to_a_suspect_near_match_requests_the_pre_stop_check():
+    c = _controller()
+    c.pre_stop_confirm, c.pre_stop_consistency = True, True
+    c.pre_stop_near_robot_m, c.pre_stop_unreachable_radius_m = 0.6, 2.5
+    c.mark_target = lambda *a, **k: None
+    c.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=0))
+    yaws = []
+    c.send_goto = lambda robot, xy, cid, **k: yaws.append(k.get("yaw")) or True
+    mirror = {"object_id": "m5", "label": "mirror",
+              "bbox": {"x_min": -5.4, "x_max": -5.0, "y_min": 9.2, "y_max": 9.6}}
+    assert c.start_approach((-6.4, 9.4, 0), mirror, (-5.8, 9.4))
+    assert c.object_approach["verify"] is None and yaws[-1] is None          # 1.2 m away, nothing given up
+    c.given_up_objects["m2"] = {"object_id": "m2", "label": "mirror", "xyz": [-3.7, 9.0, 1.0]}
+    assert c.start_approach((-6.4, 9.4, 0), mirror, (-5.8, 9.4))
+    assert "given up as unreachable" in c.object_approach["verify"]
+    assert abs(yaws[-1]) < 1e-6                                              # facing +x, toward the box
+    assert c.needs_pre_stop(c.object_approach)
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: Region-level give-up: a match with no reachable stand-off beside a same-label object given up (or
+#         deferred) as unreachable shares its fate instead of running its own pursuit and P3 ladder; a match
+#         with a stand-off is still approached; other labels and far matches are pursued as before.
+# *****
+def _region(monkeypatch, standoff):
+    import numpy as np
+    import exploration_controller_node as ec
+    c = _controller()
+    c.unreachable_region_m, c.goal_tol = 1.5, 0.3
+    c.map = types.SimpleNamespace(data=[0] * 4)
+    c.costmap = lambda: (np.zeros((2, 2)), None)
+    c.pparams, c.object_standoff, c.fparams, c.object_attempts = {"robot_radius_m": 0.2}, 0.8, {}, {}
+    monkeypatch.setattr(ec, "object_approach_goal", lambda *a: standoff)
+    c.started = []
+    c.start_approach = lambda robot, found, goal: c.started.append(found["object_id"]) or True
+    c.pursued = []
+    c.start_pursuit = lambda robot, found, payload: c.pursued.append(found["object_id"]) or True
+    c.given_up_objects["m1"] = {"object_id": "m1", "label": "mirror", "xyz": [-3.72, 9.18, 1.0]}
+    c.object_given_up.add("m1")
+    return c
+
+
+def _mirror(oid, x, y, label="mirror"):
+    return {"object_id": oid, "label": label, "bbox": {"x_min": x - 0.2, "x_max": x + 0.2,
+                                                       "y_min": y - 0.2, "y_max": y + 0.2}}
+
+
+def test_fragment_of_an_unreachable_object_is_given_up_at_once(monkeypatch):
+    c = _region(monkeypatch, None)
+    frag, far = _mirror("m2", -3.70, 9.01), _mirror("m3", 1.0, 0.2)
+    c.candidates = (1.0, {"matching_objects": [frag, far]})
+    assert c.object_step((-5.6, 9.5, 0.0), None, {"last": {}}) is True
+    assert "m2" in c.object_given_up and "same region" in c.state["message"]
+    assert c.pursued == ["m3"] and c.sent == []                        # the far mirror is pursued
+    assert set(c.given_up_objects) == {"m1", "m2"}
+
+
+def test_only_fragments_left_means_no_pursuit(monkeypatch):
+    c = _region(monkeypatch, None)
+    c.candidates = (1.0, {"matching_objects": [_mirror("m2", -3.70, 9.01), _mirror("m4", -3.93, 9.48)]})
+    assert c.object_step((-5.6, 9.5, 0.0), None, {"last": {}}) is False
+    assert {"m2", "m4"} <= c.object_given_up and c.pursued == []
+
+
+def test_fragment_with_a_reachable_stand_off_is_still_approached(monkeypatch):
+    c = _region(monkeypatch, (-4.5, 9.1))
+    c.candidates = (1.0, {"matching_objects": [_mirror("m2", -3.70, 9.01)]})
+    assert c.object_step((-5.6, 9.5, 0.0), None, {"last": {}}) is True
+    assert c.started == ["m2"] and "m2" not in c.object_given_up
+
+
+def test_other_labels_and_the_switch_off_are_not_affected(monkeypatch):
+    c = _region(monkeypatch, None)
+    c.candidates = (1.0, {"matching_objects": [_mirror("s1", -3.70, 9.01, label="sink")]})
+    assert c.object_step((-5.6, 9.5, 0.0), None, {"last": {}}) is True and c.pursued == ["s1"]
+    c = _region(monkeypatch, None)
+    c.unreachable_region_m = 0.0
+    c.candidates = (1.0, {"matching_objects": [_mirror("m2", -3.70, 9.01)]})
+    assert c.object_step((-5.6, 9.5, 0.0), None, {"last": {}}) is True and c.pursued == ["m2"]
+
+
+def test_fragment_of_a_deferred_object_joins_its_deferral(monkeypatch):
+    c = _region(monkeypatch, None)
+    c.given_up_objects.clear()
+    c.object_given_up.clear()
+    c.object_deferred["m1"] = {"object": _mirror("m1", -3.72, 9.18), "t": 50.0, "area": 12.0,
+                               "why": "no reachable frontier toward it", "forced": None}
+    c.object_defer_count["m1"] = 2
+    c.candidates = (1.0, {"matching_objects": [_mirror("m2", -3.70, 9.01)]})
+    assert c.object_step((-5.6, 9.5, 0.0), None, {"last": {}}) is False
+    d = c.object_deferred["m2"]
+    assert d["t"] == 50.0 and d["area"] == 12.0 and d["object"]["object_id"] == "m2"
+    assert "same region" in d["why"] and c.object_defer_count["m2"] == 2 and c.pursued == []

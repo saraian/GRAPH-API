@@ -483,7 +483,16 @@ class DetectObjectsNode(Node, DetectionPipelineMixin, PerceptionIOMixin):
         # Write it only after the selected backend has completed all startup work.
         # The gate and this process share the archive directory, so no extra environment
         # variable is required in the normal container launch.
-        if self.vitsam is not None or self.boxer_runtime is not None:
+        # *****
+        # Date: 2026-12-18
+        # Editor: WangZX
+        # Remark: The task-driven frontend with BoxerNet lift has no VitSAM and no Boxer detector, so the marker was
+        #         never written: the a6 gate waited its full 300 s, then sampled after a short episode had already
+        #         ended its feed, failed and ended the run with exit 3 (~3.5 min idle per OVON episode, 2026-12-18).
+        #         The lift worker is the startup work of that frontend.
+        # *****
+        if (self.vitsam is not None or self.boxer_runtime is not None
+                or getattr(self, "task_driven_lift", None) is not None):
             ready_path = os.environ.get("VITSAM_READY_FILE") or os.path.join(
                 os.fspath(self.detection_archive.root), "vitsam_ready")
             ready_tmp = f"{ready_path}.{os.getpid()}.tmp"

@@ -109,7 +109,15 @@ def next_viewpoint(graph, start_xy, visited_xy=(), start_snap_m=1.0,
     links = (graph or {}).get("links") or []
     if not poses or not links:
         return None
-    start_id, start_gap = min(poses.items(), key=lambda item: math.dist(item[1], start_xy))
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: start_gap is the distance to the nearest pose. It used to be that pose's (x, y) tuple, so the
+    #         comparison raised TypeError whenever this pose-graph fallback was reached (no frontier, no sampled
+    #         viewpoint): info gain failed on every tick and the robot stood still (hm3d_00847 ep 3040).
+    # *****
+    start_id, start_pose = min(poses.items(), key=lambda item: math.dist(item[1], start_xy))
+    start_gap = math.dist(start_pose, start_xy)
     if start_gap > float(start_snap_m):
         return None
 
@@ -162,7 +170,15 @@ def viewpoint_candidates(graph, start_xy, start_snap_m=1.0,
     links = (graph or {}).get("links") or []
     if not poses or not links:
         return []
-    start_id, start_gap = min(poses.items(), key=lambda item: math.dist(item[1], start_xy))
+    # *****
+    # Date: 2026-12-18
+    # Editor: WangZX
+    # Remark: start_gap is the distance to the nearest pose. It used to be that pose's (x, y) tuple, so the
+    #         comparison raised TypeError whenever this pose-graph fallback was reached (no frontier, no sampled
+    #         viewpoint): info gain failed on every tick and the robot stood still (hm3d_00847 ep 3040).
+    # *****
+    start_id, start_pose = min(poses.items(), key=lambda item: math.dist(item[1], start_xy))
+    start_gap = math.dist(start_pose, start_xy)
     if start_gap > float(start_snap_m):
         return []
     adj = {node_id: {} for node_id in poses}

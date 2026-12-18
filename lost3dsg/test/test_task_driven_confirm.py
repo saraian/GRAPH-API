@@ -176,6 +176,9 @@ def _ctrl():
     c = object.__new__(cls)
     c.pre_stop_confirm, c.pre_stop_min_approach_m = True, 2.0
     c.pre_stop_timeout_s, c.pre_stop_match_margin_m = 60.0, 1.0
+    # 2026-12-18 WangZX: STOP position consistency
+    c.pre_stop_consistency, c.pre_stop_near_robot_m, c.pre_stop_unreachable_radius_m = True, 0.6, 2.5
+    c.given_up_objects, c.object_deferred = {}, {}
     c.confirm_results, c.object_given_up, c.state = {}, set(), {}
     c.object_approach, c.goto_end = {"x": 1}, 0.0
     c.published = []
@@ -243,3 +246,51 @@ def test_pre_stop_verdict_without_3d_centers_trusts_the_vlm():
     c = _ctrl()
     assert c.pre_stop_verdict({"verdict": "yes", "accepted": [{"center_view": True}]}, RUG["bbox"], 1.0) == "yes"
     assert c.pre_stop_verdict({"verdict": "garbled"}, RUG["bbox"], 1.0) == "error"
+
+
+# *****
+# Date: 2026-12-18
+# Editor: WangZX
+# Remark: STOP position consistency: a near detection lifted onto the robot or close to a same-label object given
+#         up / deferred as unreachable is checked before STOP (hm3d_00880 ep 3003 geometry).
+# *****
+def _box(x, y, h=0.2):
+    return {"x_min": x - h, "x_max": x + h, "y_min": y - h, "y_max": y + h}
+
+
+def test_pre_stop_reason_for_far_and_suspect_near_detections():
+    c = _ctrl()
+    mirror = {"object_id": "m5", "label": "mirror", "bbox": _box(-5.20, 9.41)}
+    assert "away" in c.pre_stop_reason(mirror, 3.0)
+    assert "from the robot" in c.pre_stop_reason(mirror, 0.4)            # box lifted onto the robot
+    assert c.pre_stop_reason(mirror, 1.2) is None                          # nothing given up: trusted
+    c.given_up_objects["m2"] = {"object_id": "m2", "label": "Mirror", "xyz": [-3.70, 9.01, 1.0]}
+    assert "m2 (given up as unreachable)" in c.pre_stop_reason(mirror, 1.2)
+    c.given_up_objects["m2"]["label"] = "sofa"                             # other labels do not count
+    assert c.pre_stop_reason(mirror, 1.2) is None
+    c.object_deferred["m1"] = {"object": {"object_id": "m1", "label": "mirror", "bbox": _box(-3.72, 9.18)}}
+    assert "m1 (deferred as unreachable)" in c.pre_stop_reason(mirror, 1.2)
+    c.object_deferred["m1"]["object"]["bbox"] = _box(1.0, 0.0)            # beyond the radius
+    assert c.pre_stop_reason(mirror, 1.2) is None
+    c.pre_stop_consistency = False
+    assert c.pre_stop_reason(mirror, 0.4) is None
+    c.pre_stop_confirm = False
+    assert c.pre_stop_reason(mirror, 3.0) is None
+
+
+def test_suspect_near_detection_is_checked_and_rejected_when_the_view_disagrees():
+    c = _ctrl()
+    approach = {"initial_dist_m": 0.4, "verify": "its box centre was 0.4 m from the robot"}
+    assert c.needs_pre_stop(approach)
+    assert c._check_pre_stop_confirm(approach, RUG, None) == "wait"
+    assert c.published and "0.4 m from the robot" in c.logs[-1]
+    _result(c, "yes", centers=[(9.0, 9.0, 0.0)])                           # the VLM sees the target elsewhere
+    assert c._check_pre_stop_confirm(approach, RUG, None) == "reject"
+    assert "rug1" in c.object_given_up
+
+
+def test_trusted_near_detection_skips_the_check():
+    c = _ctrl()
+    approach = {"initial_dist_m": 1.0, "verify": None}
+    assert not c.needs_pre_stop(approach)
+    assert c._check_pre_stop_confirm(approach, RUG, None) == "allow" and c.published == []

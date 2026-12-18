@@ -708,6 +708,8 @@ _DEFAULTS = {
                       "unreachable_retry_s": 45.0, "unreachable_map_growth_m2": 2.0,
                       "unreachable_max_retries": 3, "unreachable_max_wait_s": 180.0,
                       "unreachable_other_side_m": 4.0,
+                      # 2026-12-18 WangZX: a match with no stand-off near a same-label unreachable one shares its fate
+                      "unreachable_region_m": 1.5,
                       # 2026-12-03 WangZX: end the task as soon as nothing selectable is left (event-based)
                       "give_up_when_exhausted": True,
                       # 2026-12-03 WangZX: heading mode (fov | scan360) and the dwell at the heading
@@ -739,6 +741,11 @@ _DEFAULTS = {
                           "confirm_timeout_s": 40.0,
                           "pre_stop_timeout_s": 60.0,
                           "pre_stop_match_margin_m": 1.0,
+                          # 2026-12-18 WangZX: STOP position consistency -- the pre-STOP check also runs for a
+                          # near detection lifted onto the robot or close to a same-label unreachable object
+                          "pre_stop_consistency": True,
+                          "pre_stop_near_robot_m": 0.6,
+                          "pre_stop_unreachable_radius_m": 2.5,
                           "base_furniture": [
                               "bed", "sofa", "couch", "chair", "table", "desk", "cabinet",
                               "counter", "refrigerator", "toilet", "sink", "bathtub",

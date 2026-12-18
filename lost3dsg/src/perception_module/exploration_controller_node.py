@@ -327,6 +327,18 @@ def _node_class():
             self.unreachable_max_retries = int(on_cfg.get("unreachable_max_retries", 3))
             self.unreachable_max_wait_s = float(on_cfg.get("unreachable_max_wait_s", 180.0))
             self.other_side_radius_m = float(on_cfg.get("unreachable_other_side_m", 4.0))
+            # *****
+            # Date: 2026-12-18
+            # Editor: WangZX
+            # Remark: Region-level give-up (unreachable_region_m, 0 = off). The scene graph often splits one object
+            #         that cannot be reached into several instances; each used to get its own direct leg, frontier
+            #         pursuit and P3 ladder before being dropped (hm3d_00880 ep 3003: four mirror fragments behind a
+            #         wall, 357 of 500 actions; hm3d_00847 ep 3040: rug fragments). A match with no reachable
+            #         stand-off whose centre lies within unreachable_region_m of a same-label object given up as
+            #         unreachable is given up at once; one near a same-label deferred object joins that deferral
+            #         (same retry time and retry count). A match WITH a reachable stand-off is still approached.
+            # *****
+            self.unreachable_region_m = float(on_cfg.get("unreachable_region_m", 1.5))
             self.object_deferred = {}             # object id -> {"object", "t", "area", "why", "forced"}
             self.object_defer_count = {}          # object id -> deferrals so far
             self.rect_target = None               # P3 L2 target_unreachable action in flight
@@ -443,6 +455,21 @@ def _node_class():
             # *****
             self.pre_stop_timeout_s = float(td_cfg.get("pre_stop_timeout_s", 60.0))
             self.pre_stop_match_margin_m = float(td_cfg.get("pre_stop_match_margin_m", 1.0))
+            # *****
+            # Date: 2026-12-18
+            # Editor: WangZX
+            # Remark: STOP position consistency (pre_stop_consistency, default on). The confirmation view before
+            #         STOP also runs for a near detection (closer than pre_stop_min_approach_m) whose position is
+            #         suspect: its box centre lay within pre_stop_near_robot_m of the robot when the approach
+            #         started (a box on top of the robot is a lifting error), or a same-label object that was given
+            #         up or deferred as unreachable lies within pre_stop_unreachable_radius_m of it (a mislocalized
+            #         fragment of the object that cannot be reached). hm3d_00880 ep 3003: the mirror behind a wall
+            #         was given up as unreachable, then a fragment of it lifted 0.4 m from the robot was approached
+            #         and STOP was called without a check (SR 0, 143 actions left for the reachable mirror).
+            # *****
+            self.pre_stop_consistency = bool(td_cfg.get("pre_stop_consistency", True))
+            self.pre_stop_near_robot_m = float(td_cfg.get("pre_stop_near_robot_m", 0.6))
+            self.pre_stop_unreachable_radius_m = float(td_cfg.get("pre_stop_unreachable_radius_m", 2.5))
             self.confirm_results = {}
             self.visited = []
             # Goto bookkeeping
@@ -1094,6 +1121,59 @@ def _node_class():
             self.get_logger().info(f"ObjectNav: retrying {d['object'].get('label')} {oid} ({why})")
             return True
 
+        # *****
+        # Date: 2026-12-18
+        # Editor: WangZX
+        # Remark: Region-level give-up (see unreachable_region_m in __init__). unreachable_region returns
+        #         ("given up" | "deferred", object id, label, distance) for the nearest same-label object within the
+        #         radius that was given up / is deferred as unreachable, else None. join_unreachable_region gives
+        #         `found` up or defers it with that object; True when it did.
+        # *****
+        def unreachable_region(self, found):
+            radius = float(getattr(self, "unreachable_region_m", 0.0) or 0.0)
+            b = found.get("bbox") or {}
+            try:
+                centre = ((float(b["x_min"]) + float(b["x_max"])) / 2.0, (float(b["y_min"]) + float(b["y_max"])) / 2.0)
+            except (KeyError, TypeError, ValueError):
+                return None
+            if radius <= 0.0:
+                return None
+            oid, label = found.get("object_id"), str(found.get("label") or "").strip().lower()
+            rows = [("given up", o.get("object_id"), o.get("label"), o.get("xyz") or [])
+                    for o in (getattr(self, "given_up_objects", None) or {}).values()]
+            for other, d in (self.object_deferred or {}).items():
+                ob = (d.get("object") or {}).get("bbox") or {}
+                try:
+                    xy = [(float(ob["x_min"]) + float(ob["x_max"])) / 2.0, (float(ob["y_min"]) + float(ob["y_max"])) / 2.0]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                rows.append(("deferred", other, (d.get("object") or {}).get("label"), xy))
+            best = None
+            for kind, other, other_label, xy in rows:
+                if other == oid or len(xy) < 2 or str(other_label or "").strip().lower() != label:
+                    continue
+                dist = math.dist(centre, xy[:2])
+                if dist <= radius and (best is None or dist < best[3]):
+                    best = (kind, other, other_label, dist)
+            return best
+
+        def join_unreachable_region(self, found):
+            region = self.unreachable_region(found)
+            if region is None:
+                return False
+            kind, other, other_label, dist = region
+            oid = found["object_id"]
+            why = f"{dist:.1f} m from {other_label} {other} ({kind} as unreachable)"
+            if kind == "given up":
+                self.give_up(found, f"same region: {why}")
+                return True
+            rec = self.object_deferred[other]
+            self.object_defer_count[oid] = max(self.object_defer_count.get(oid, 0),
+                                               self.object_defer_count.get(other, 0))
+            self.object_deferred[oid] = dict(rec, object=found, why=f"same region: {why}")
+            self.get_logger().warn(f"ObjectNav: deferred {found.get('label')} {oid} with {other}: {why}")
+            return True
+
         def defer_target(self, found, why):
             """Park a not-yet-reachable target (the search goes on); give it up for good after the last retry."""
             oid = found["object_id"]
@@ -1320,10 +1400,15 @@ def _node_class():
                 cx = (float(b["x_min"]) + float(b["x_max"])) / 2.0
                 cy = (float(b["y_min"]) + float(b["y_max"])) / 2.0
                 initial_dist_m = math.dist(robot[:2], (cx, cy))
-                if self.pre_stop_confirm and initial_dist_m >= self.pre_stop_min_approach_m:
-                    face_yaw = math.atan2(cy - goal[1], cx - goal[0])
             except (KeyError, TypeError, ValueError):
-                pass
+                cx = cy = None
+            # 2026-12-18 WangZX: why the pre-STOP confirmation view is needed (None = not needed)
+            verify = self.pre_stop_reason(found, initial_dist_m)
+            if verify and cx is not None:
+                face_yaw = math.atan2(cy - goal[1], cx - goal[0])
+                if initial_dist_m < self.pre_stop_min_approach_m:
+                    self.get_logger().info(f"[PRE-STOP-CONFIRM] {found.get('label')} {found.get('object_id')} "
+                                           f"will be checked before STOP: {verify}")
             if not self.send_goto(robot, goal, None, yaw=face_yaw):
                 return False
             self.mark_target(robot, found, f"approaching the stand-off ({goal[0]:.2f}, {goal[1]:.2f})")
@@ -1332,6 +1417,7 @@ def _node_class():
                                     "started_at": self.get_clock().now().nanoseconds * 1e-9, "seq": None,
                                     "confirmation_deadline": None,
                                     "initial_dist_m": initial_dist_m,
+                                    "verify": verify,
                                     "pre_stop": None}
             # This goto supersedes the frontier goto and owns its own acknowledgement and retries.
             self.auto_target = self.sent_at = self.prev_seq = None
@@ -1421,7 +1507,11 @@ def _node_class():
                     if goal is None:
                         continue
                     return self.start_approach(robot, found, goal)
-                found = objects[0]
+                # 2026-12-18 WangZX: region-level give-up -- matches beside an unreachable same-label object share
+                # its fate; the first match outside such a region is pursued
+                found = next((o for o in objects if not self.join_unreachable_region(o)), None)
+                if found is None:
+                    return False
                 # 2026-12-14 WangZX: not reachable *now* -> deferral / P3 ladder instead of a permanent give-up
                 return self.start_pursuit(robot, found, payload) or self.target_blocked(
                     robot, found, payload, "no reachable frontier toward it")
@@ -1434,10 +1524,7 @@ def _node_class():
             if matches:
                 approach["seq"] = active["seq"]
             # 2026-12-02 WangZX: pre-merge arrival rule (see arrival_reobserve)
-            need_closeup = (
-                self.pre_stop_confirm
-                and (approach.get("initial_dist_m") or 0.0) >= self.pre_stop_min_approach_m
-            )
+            need_closeup = self.needs_pre_stop(approach)       # 2026-12-18 WangZX: also suspect near ones
             if (not self.arrival_reobserve and robot is not None and approach["seq"] is not None
                     and math.dist(robot[:2], goal) <= self.goal_tol
                     and (not need_closeup or not active)):
@@ -1521,16 +1608,67 @@ def _node_class():
             inside = any(lo[0] <= c[0] <= hi[0] and lo[1] <= c[1] <= hi[1] for c in centers)
             return "yes" if inside else "no"
 
+        # *****
+        # Date: 2026-12-18
+        # Editor: WangZX
+        # Remark: STOP position consistency (see pre_stop_consistency in __init__). pre_stop_reason says why the
+        #         confirmation view must run before STOP on `found` (None = it need not); needs_pre_stop reads the
+        #         reason stored in the approach record (older records without one: the distance rule alone).
+        # *****
+        def pre_stop_reason(self, found, initial_dist_m):
+            if not self.pre_stop_confirm:
+                return None
+            if initial_dist_m >= self.pre_stop_min_approach_m:
+                return f"detected {initial_dist_m:.1f} m away"
+            if not getattr(self, "pre_stop_consistency", False):
+                return None
+            if initial_dist_m < getattr(self, "pre_stop_near_robot_m", 0.6):
+                return f"its box centre was {initial_dist_m:.1f} m from the robot"
+            b = found.get("bbox") or {}
+            try:
+                centre = ((float(b["x_min"]) + float(b["x_max"])) / 2.0,
+                          (float(b["y_min"]) + float(b["y_max"])) / 2.0)
+            except (KeyError, TypeError, ValueError):
+                return None
+            label = str(found.get("label") or "").strip().lower()
+            radius = getattr(self, "pre_stop_unreachable_radius_m", 2.5)
+            dropped = [(o, "given up") for o in (getattr(self, "given_up_objects", None) or {}).values()]
+            for d in (getattr(self, "object_deferred", None) or {}).values():
+                obj = d.get("object") or {}
+                ob = obj.get("bbox") or {}
+                try:
+                    xyz = [(float(ob["x_min"]) + float(ob["x_max"])) / 2.0,
+                           (float(ob["y_min"]) + float(ob["y_max"])) / 2.0]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                dropped.append(({"object_id": obj.get("object_id"), "label": obj.get("label"), "xyz": xyz},
+                                "deferred"))
+            for o, how in dropped:
+                xyz = o.get("xyz") or []
+                if (o.get("object_id") == found.get("object_id") or len(xyz) < 2
+                        or str(o.get("label") or "").strip().lower() != label):
+                    continue
+                d = math.dist(centre, xyz[:2])
+                if d <= radius:
+                    return f"{d:.1f} m from {o.get('label')} {o.get('object_id')} ({how} as unreachable)"
+            return None
+
+        def needs_pre_stop(self, approach):
+            if not self.pre_stop_confirm:
+                return False
+            if "verify" in approach:
+                return bool(approach["verify"])
+            return (approach.get("initial_dist_m") or 0.0) >= self.pre_stop_min_approach_m
+
         def _check_pre_stop_confirm(self, approach, found, active):
-            """Confirmation view before STOP for far-away (>= pre_stop_min_approach_m) detections.
+            """Confirmation view before STOP for far-away (>= pre_stop_min_approach_m) detections and, since
+            2026-12-18, for near ones whose position is suspect (pre_stop_reason).
 
             Returns 'allow' to proceed to task_done, 'wait' while turning or awaiting the verdict, or 'reject' to
             give up this false positive and resume exploration. 2026-12-18 WangZX: Sara's confirmation view
             (target-focused VLM in perception) replaces the controller's own live-frame VLM call.
             """
-            if not self.pre_stop_confirm:
-                return "allow"
-            if (approach.get("initial_dist_m") or 0.0) < self.pre_stop_min_approach_m:
+            if not self.needs_pre_stop(approach):
                 return "allow"
             # Wait until the approach goto finishes rotating to face_yaw before requesting the view frame.
             if active:
@@ -1550,7 +1688,8 @@ def _node_class():
                                        "object_id": oid, "label": label})
                 self.pub_confirm_view.publish(msg)
                 self.get_logger().info(f"[PRE-STOP-CONFIRM] confirmation view requested for {label} {oid} "
-                                       f"(from {float(approach.get('initial_dist_m') or 0.0):.1f} m)")
+                                       f"(from {float(approach.get('initial_dist_m') or 0.0):.1f} m"
+                                       + (f"; {approach['verify']}" if approach.get("verify") else "") + ")")
             if pre["state"] == "pending":
                 waited = time.monotonic() - pre["t0"]
                 result = self.confirm_results.pop(pre["request_id"], None)
